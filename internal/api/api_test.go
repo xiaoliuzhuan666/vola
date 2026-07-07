@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -203,6 +204,82 @@ func TestLocalLibraryMarkdownClassificationRecognizesCodexFiles(t *testing.T) {
 	}
 }
 
+func TestBuildLocalDocumentPreviewReadsSafeMarkdown(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	path := filepath.Join(root, "agent-review.md")
+	content := "# Agent Review\n\n## Source\n\nUse this as reviewed context.\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write markdown: %v", err)
+	}
+
+	preview, err := buildLocalDocumentPreview(path)
+	if err != nil {
+		t.Fatalf("buildLocalDocumentPreview: %v", err)
+	}
+	if preview.Title != "Agent Review" {
+		t.Fatalf("title = %q, want Agent Review", preview.Title)
+	}
+	if preview.Content != content {
+		t.Fatalf("content = %q, want %q", preview.Content, content)
+	}
+	if preview.SourceMode != "original" || preview.Truncated {
+		t.Fatalf("unexpected preview metadata: %+v", preview)
+	}
+	if len(preview.HeadingItems) == 0 {
+		t.Fatalf("expected heading items: %+v", preview)
+	}
+}
+
+func TestBuildLocalDocumentPreviewSkipsProtectedUserFolders(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "Music", "notes.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir music: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("# Private Media Notes\n"), 0o644); err != nil {
+		t.Fatalf("write markdown: %v", err)
+	}
+
+	_, err := buildLocalDocumentPreview(path)
+	if err == nil {
+		t.Fatal("expected protected folder preview error")
+	}
+	if !strings.Contains(err.Error(), "protected media or app folder") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBuildLocalDocumentPreviewRejectsSymlinkPath(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	target := filepath.Join(root, "target.md")
+	link := filepath.Join(root, "linked.md")
+	if err := os.WriteFile(target, []byte("# Linked\n"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	_, err := buildLocalDocumentPreview(link)
+	if err == nil {
+		t.Fatal("expected symlink preview error")
+	}
+	if !strings.Contains(err.Error(), "symlinked files") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func localPreviewTestTempDir(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", root, err)
+	}
+	return resolved
+}
+
 func TestBuildLocalKnowledgeIndexLinksConceptsAndBacklinks(t *testing.T) {
 	root := t.TempDir()
 	projectDir := filepath.Join(root, "knowledge-app")
@@ -280,6 +357,89 @@ func TestBuildLocalKnowledgeIndexLinksConceptsAndBacklinks(t *testing.T) {
 	if !strings.Contains(index.Compile.Prompt, readmePath) || !strings.Contains(index.Compile.Prompt, ".vola/index") {
 		t.Fatalf("compile prompt missing expected paths or output dir: %s", index.Compile.Prompt)
 	}
+}
+
+func TestLocalKnowledgeGitStatusAndStaging(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	repo := t.TempDir()
+	runGitTestCommand(t, repo, "init")
+	runGitTestCommand(t, repo, "config", "user.email", "test@example.com")
+	runGitTestCommand(t, repo, "config", "user.name", "Vola Test")
+
+	if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte(`{"name":"docs-git-test"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+	runGitTestCommand(t, repo, "add", "package.json")
+	runGitTestCommand(t, repo, "commit", "-m", "initial")
+
+	docsDir := filepath.Join(repo, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	docPath := filepath.Join(docsDir, "notes.md")
+	if err := os.WriteFile(docPath, []byte("# Notes\n\nDraft project notes.\n"), 0o644); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+
+	index, err := buildLocalKnowledgeIndex(context.Background(), []string{repo}, 20, 20)
+	if err != nil {
+		t.Fatalf("buildLocalKnowledgeIndex: %v", err)
+	}
+	var doc *localKnowledgeDocument
+	for i := range index.Documents {
+		if index.Documents[i].Path == docPath {
+			doc = &index.Documents[i]
+			break
+		}
+	}
+	if doc == nil {
+		t.Fatalf("expected notes doc in index: %+v", index.Documents)
+	}
+	if !sameGitTestPath(doc.GitRoot, repo) || doc.GitRelativePath != "docs/notes.md" {
+		t.Fatalf("unexpected git location: root=%q rel=%q", doc.GitRoot, doc.GitRelativePath)
+	}
+	if doc.GitTracked || doc.GitStaged || doc.GitIgnored {
+		t.Fatalf("new markdown should start untracked and unstaged: %+v", doc)
+	}
+
+	if err := runLocalLibraryGitStageCommand(context.Background(), repo, []string{"docs/notes.md"}, localLibraryGitActionStage); err != nil {
+		t.Fatalf("stage markdown: %v", err)
+	}
+	staged := inspectLocalKnowledgeGitStatus(context.Background(), docPath)
+	if !staged.GitTracked || !staged.GitStaged || staged.GitIgnored {
+		t.Fatalf("expected staged markdown, got %+v", staged)
+	}
+
+	if err := runLocalLibraryGitStageCommand(context.Background(), repo, []string{"docs/notes.md"}, localLibraryGitActionUnstage); err != nil {
+		t.Fatalf("unstage markdown: %v", err)
+	}
+	unstaged := inspectLocalKnowledgeGitStatus(context.Background(), docPath)
+	if unstaged.GitStaged || unstaged.GitTracked || unstaged.GitIgnored {
+		t.Fatalf("expected markdown back to untracked and unstaged, got %+v", unstaged)
+	}
+}
+
+func runGitTestCommand(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(output))
+	}
+}
+
+func sameGitTestPath(left, right string) bool {
+	left = filepath.Clean(left)
+	right = filepath.Clean(right)
+	if resolved, err := filepath.EvalSymlinks(left); err == nil {
+		left = filepath.Clean(resolved)
+	}
+	if resolved, err := filepath.EvalSymlinks(right); err == nil {
+		right = filepath.Clean(resolved)
+	}
+	return left == right
 }
 
 func TestArchivedAgentProfileRulesSummaryFitsMemoryLimit(t *testing.T) {

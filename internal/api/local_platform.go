@@ -426,6 +426,10 @@ func (s *Server) importLocalPlatformAgentPayload(ctx context.Context, userID uui
 		}
 		contextBody := renderAgentProjectContext(project)
 		if err := s.ProjectService.UpdateContext(ctx, userID, name, contextBody); err != nil {
+			if errors.Is(err, services.ErrStorageQuotaExceeded) {
+				result.Blocked++
+				continue
+			}
 			return nil, err
 		}
 		if _, err := s.FileTreeService.WriteEntry(ctx, userID, hubpath.ProjectContextPath(name), contextBody, "text/markdown", models.FileTreeWriteOptions{
@@ -438,6 +442,10 @@ func (s *Server) importLocalPlatformAgentPayload(ctx context.Context, userID uui
 				"source_paths":    project.SourcePaths,
 			},
 		}); err != nil {
+			if errors.Is(err, services.ErrStorageQuotaExceeded) {
+				result.Blocked++
+				continue
+			}
 			return nil, err
 		}
 		result.Projects++
@@ -552,6 +560,10 @@ func (s *Server) importAgentMemoryItem(ctx context.Context, userID uuid.UUID, pl
 			"memory_title":    title,
 		},
 	}); err != nil {
+		if errors.Is(err, services.ErrStorageQuotaExceeded) {
+			result.Blocked++
+			return nil, nil
+		}
 		return nil, err
 	}
 	result.Artifacts++
@@ -588,6 +600,10 @@ func (s *Server) importAgentProfileRules(ctx context.Context, userID uuid.UUID, 
 			"original_bytes":   len(content),
 		},
 	}); err != nil {
+		if errors.Is(err, services.ErrStorageQuotaExceeded) {
+			result.Blocked++
+			return nil
+		}
 		return err
 	}
 

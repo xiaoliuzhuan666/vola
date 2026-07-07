@@ -81,6 +81,7 @@ type Server struct {
 	MCPGateway               *mcp.MCPGateway
 	mcpSessionSources        sync.Map
 	localPlatformPreviewJobs sync.Map
+	localKnowledgeIndexJobs  sync.Map
 }
 
 type ServerDeps struct {
@@ -256,6 +257,7 @@ func (s *Server) setupRoutes() {
 	// Health + public config
 	r.Get("/api/health", s.healthCheck)
 	r.Get("/api/config", s.handlePublicConfig)
+	r.Get("/api/public/document-shares/{owner_slug}/{share_id}", s.handlePublicDocumentShare)
 	r.Post("/api/local/owner-token", s.handleBootstrapLocalOwnerToken)
 	// 容错：兼容支持前端可能因 API_BASE 缺 /api 路径发起的直接配置与 owner Token 获取，杜绝返回 SPA 网页 HTML 的崩溃。
 	r.Get("/config", s.handlePublicConfig)
@@ -446,6 +448,7 @@ func (s *Server) setupRoutes() {
 		r.Post("/api/local/cloud/login", s.handleLocalCloudLogin)
 		r.Post("/api/local/cloud/register", s.handleLocalCloudRegister)
 		r.Post("/api/local/cloud/push", s.handleLocalCloudPush)
+		r.Post("/api/local/cloud/pull", s.handleLocalCloudPull)
 		r.Post("/api/local/cloud/disconnect", s.handleLocalCloudDisconnect)
 		r.Get("/api/local/git-mirror", s.handleLocalGitMirrorGet)
 		r.Put("/api/local/git-mirror", s.handleLocalGitMirrorUpdate)
@@ -455,9 +458,21 @@ func (s *Server) setupRoutes() {
 		r.Get("/api/local/platform/preview-cache", s.handleLocalPlatformPreviewCache)
 		r.Post("/api/local/platform/preview", s.handleLocalPlatformPreview)
 		r.Post("/api/local/platform/import", s.handleLocalPlatformImport)
+		r.Post("/api/local/codex/project-docs/import", s.handleLocalCodexProjectDocsImport)
+		r.Get("/api/local/library/roots", s.handleLocalLibraryTrackedRootsGet)
+		r.Put("/api/local/library/roots", s.handleLocalLibraryTrackedRootsUpdate)
+		r.Get("/api/local/library/document-read-status", s.handleLocalDocumentReadStatus)
+		r.Get("/api/local/library/document-preview", s.handleLocalDocumentPreview)
 		r.Post("/api/local/library/scan", s.handleLocalLibraryScan)
 		r.Post("/api/local/library/index", s.handleLocalKnowledgeIndex)
+		r.Post("/api/local/library/index-task", s.handleLocalKnowledgeIndexTaskStart)
+		r.Get("/api/local/library/index-task/latest", s.handleLocalKnowledgeIndexTaskLatest)
+		r.Get("/api/local/library/index-task/{id}", s.handleLocalKnowledgeIndexTaskGet)
+		r.Post("/api/local/library/index-task/{id}/cancel", s.handleLocalKnowledgeIndexTaskCancel)
+		r.Get("/api/local/library/index-task/{id}/page", s.handleLocalKnowledgeIndexTaskPage)
+		r.Post("/api/local/library/git-stage", s.handleLocalLibraryGitStage)
 		r.Post("/api/local/library/import", s.handleLocalLibraryImport)
+		r.Post("/api/local/library/upload", s.handleLocalLibraryUpload)
 		r.Get("/api/local/codex-console", s.handleLocalCodexConsole)
 		r.Post("/api/local/codex-console/memory-sync", s.handleLocalCodexConsoleMemorySync)
 		r.Post("/api/local/codex-console/memory-review", s.handleLocalCodexConsoleMemoryReview)

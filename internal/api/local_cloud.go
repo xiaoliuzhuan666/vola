@@ -48,6 +48,12 @@ type localCloudPushResponse struct {
 	Warning      string                     `json:"warning,omitempty"`
 }
 
+type localCloudPullResponse struct {
+	Status       localCloudStatusResponse   `json:"status"`
+	BundleStats  models.BundleStats         `json:"bundle_stats"`
+	ImportResult *models.BundleImportResult `json:"import_result,omitempty"`
+}
+
 type localCloudClient struct {
 	baseURL string
 	token   string
@@ -221,6 +227,54 @@ func (s *Server) handleLocalCloudPush(w http.ResponseWriter, r *http.Request) {
 		ImportResult: imported,
 		Confirmed:    true,
 	})
+}
+
+func (s *Server) handleLocalCloudPull(w http.ResponseWriter, r *http.Request) {
+	if !s.isLocalMode() {
+		respondError(w, http.StatusNotImplemented, ErrCodeUnsupported, "local cloud account is only available in desktop local mode")
+		return
+	}
+	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
+		return
+	}
+	if s.SyncService == nil {
+		respondNotConfigured(w, "sync service")
+		return
+	}
+	userID, ok := userIDFromCtx(r.Context())
+	if !ok {
+		respondUnauthorized(w)
+		return
+	}
+	status, profile, err := s.localCloudStatusWithProfile(r.Context(), true)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	if !status.Connected {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "official cloud account is not connected")
+		return
+	}
+	bundle, err := newLocalCloudClient(status.APIBase, profile.Token).exportBundle(r.Context())
+	if err != nil {
+		respondError(w, http.StatusBadGateway, ErrCodeBadRequest, err.Error())
+		return
+	}
+	imported, err := s.SyncService.ImportBundleJSON(r.Context(), userID, *bundle)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	status, err = s.localCloudStatus(r.Context(), true)
+	if err != nil {
+		respondError(w, http.StatusBadGateway, ErrCodeBadRequest, err.Error())
+		return
+	}
+	respondOKWithLocalGitSync(w, localCloudPullResponse{
+		Status:       status,
+		BundleStats:  bundle.Stats,
+		ImportResult: imported,
+	}, s.syncLocalGitMirror(r.Context(), userID))
 }
 
 func storageUsedFromStatus(status localCloudStatusResponse) int64 {
@@ -499,6 +553,14 @@ func (c *localCloudClient) me(ctx context.Context) (map[string]interface{}, erro
 func (c *localCloudClient) importBundle(ctx context.Context, bundle models.Bundle) (*models.BundleImportResult, error) {
 	var out models.BundleImportResult
 	if err := c.withTimeout(localCloudImportHTTPTimeout).doJSON(ctx, http.MethodPost, "/agent/import/bundle", bundle, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *localCloudClient) exportBundle(ctx context.Context) (*models.Bundle, error) {
+	var out models.Bundle
+	if err := c.doJSON(ctx, http.MethodGet, "/agent/export/bundle", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

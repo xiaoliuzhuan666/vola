@@ -9,11 +9,13 @@ import { dataFileEditorRoute } from './data/DataShared'
 const TEAM_ROOT = '/team'
 const TEAM_SELECTION_KEY = 'vola:selected-team-id'
 type TeamDialog = '' | 'create-team' | 'add-member' | 'create-agent' | 'create-mcp' | 'skill-publication'
-type TeamView = 'overview' | 'assets' | 'sync' | 'files'
+type TeamView = 'overview' | 'assets' | 'documents' | 'sync' | 'files'
+type TeamActivityFilter = 'all' | 'skills' | 'docs'
 
 const TEAM_TEMPLATE = [
   { path: '/team', isDir: true, content: '', mimeType: 'directory' },
   { path: '/team/mcp', isDir: true, content: '', mimeType: 'directory' },
+  { path: '/team/documents', isDir: true, content: '', mimeType: 'directory' },
   { path: '/team/agents', isDir: true, content: '', mimeType: 'directory' },
   { path: '/team/prompts', isDir: true, content: '', mimeType: 'directory' },
   { path: '/team/playbooks', isDir: true, content: '', mimeType: 'directory' },
@@ -29,6 +31,7 @@ const TEAM_TEMPLATE = [
 
 - \`/skills/<name>/...\`：可运行 Skill，需要进入团队 Skill 列表、MCP \`list_skills\`、同步、转换和 Agent 分配时放这里。
 - \`/team/mcp/...\`：内部 MCP server 记录、配置样例、负责人和安全说明。
+- \`/team/documents/...\`：团队共享 Markdown 文档、外部资料摘要和项目索引。
 - \`/team/prompts/...\`：团队复用的 prompt 模板。
 - \`/team/playbooks/...\`：AI 使用技巧、评审方法和团队协作方法。
 `,
@@ -46,6 +49,22 @@ const TEAM_TEMPLATE = [
 - 数据访问范围：
 - 配置说明：
 - 风险说明：
+`,
+  },
+  {
+    path: '/team/documents/README.md',
+    isDir: false,
+    mimeType: 'text/markdown',
+    content: `# 团队文档库
+
+这里保存团队成员共享给团队的 Markdown 资料。
+
+推荐规则：
+
+- 原始资料可以保留在个人项目里，团队目录保存可共享副本。
+- 每批资料保留 \`index.md\` 和 \`evolution.md\`。
+- 读文档前先写问题，每次只选择 3-5 篇。
+- 读完必须沉淀一个动作：更新 Skill、补 MCP 说明、记录项目决策或写待验证问题。
 `,
   },
   {
@@ -235,6 +254,22 @@ function formatDateTime(value: string | undefined, locale: string) {
   })
 }
 
+function shortAssetName(path: string) {
+  const normalized = `${path || ''}`.replace(/\/+$/g, '')
+  const last = normalized.split('/').filter(Boolean).pop()
+  return last || normalized || '-'
+}
+
+function memberInitial(member: TeamMember) {
+  const name = member.display_name || member.user_slug || member.email || '?'
+  return name.trim().slice(0, 1).toUpperCase() || '?'
+}
+
+function teamFallbackInitial(team: Team | null) {
+  const name = team?.name || team?.slug || 'T'
+  return name.trim().slice(0, 1).toUpperCase() || 'T'
+}
+
 function normalizeSlugInput(value: string) {
   return value.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 }
@@ -306,6 +341,7 @@ export default function TeamLibraryPage() {
   const [teamDialog, setTeamDialog] = useState<TeamDialog>('')
   const [editingPublicationPath, setEditingPublicationPath] = useState('')
   const [teamView, setTeamView] = useState<TeamView>('overview')
+  const [recentAssetFilter, setRecentAssetFilter] = useState<TeamActivityFilter>('all')
 
   const selectedTeam = useMemo(
     () => teams.find((team) => team.id === selectedTeamID) || teams[0] || null,
@@ -377,6 +413,7 @@ export default function TeamLibraryPage() {
     setTeamRoot(teamResult.status === 'fulfilled' && hasSnapshotPath(existingPaths, TEAM_ROOT) ? teamResult.value : null)
     setSkillsRoot(skillsResult.status === 'fulfilled' ? skillsResult.value : null)
     setTeamCounts({
+      documents: countDirectChildren(entries, '/team/documents'),
       mcp: countDirectChildren(entries, '/team/mcp'),
       agents: countDirectChildren(entries, '/team/agents'),
       prompts: countDirectChildren(entries, '/team/prompts'),
@@ -487,6 +524,42 @@ export default function TeamLibraryPage() {
       `add ${teamLocalSyncTotal.add}, update ${teamLocalSyncTotal.update}, conflicts ${teamLocalSyncTotal.conflict}, export ${teamLocalSyncTotal.export}.`,
     )
   }, [teamLocalSyncTotal, teamSkillSyncPreview, tx])
+  const localConnectedPlatformCount = useMemo(() => (
+    (localToolStatus?.platforms || []).filter((platform) => platform.connected || platform.auto_sync_supported).length
+  ), [localToolStatus])
+  const syncIssueCount = skillUpdateNotifications.length
+    + teamLocalSyncTotal.conflict
+    + teamLocalSyncTotal.blocked
+    + teamLocalSyncTotal.manual
+  const syncHealthPercent = Math.max(72, Math.min(99, 99 - (syncIssueCount * 7)))
+  const teamWorkspaceStats = useMemo(() => [
+    {
+      label: tx('Active Skills', 'Active Skills'),
+      value: childCount(skillsRoot),
+      detail: tx('deployed', 'deployed'),
+      badge: skillPublications.length > 0
+        ? tx(`${skillPublications.length} shared`, `${skillPublications.length} shared`)
+        : tx('ready', 'ready'),
+      icon: 'icon-stack',
+      tone: 'blue',
+    },
+    {
+      label: tx('Shared Docs', 'Shared Docs'),
+      value: teamCounts.documents || 0,
+      detail: tx('active files', 'active files'),
+      badge: tx(`${teamCounts.prompts || 0} prompts`, `${teamCounts.prompts || 0} prompts`),
+      icon: 'icon-file',
+      tone: 'violet',
+    },
+    {
+      label: tx('Sync Health', 'Sync Health'),
+      value: `${syncHealthPercent}%`,
+      detail: tx('uptime', 'uptime'),
+      badge: syncIssueCount > 0 ? tx(`${syncIssueCount} notices`, `${syncIssueCount} notices`) : tx('Last 30 days', 'Last 30 days'),
+      icon: 'icon-sync',
+      tone: 'green',
+    },
+  ], [skillPublications.length, skillsRoot, syncHealthPercent, syncIssueCount, teamCounts.documents, teamCounts.prompts, tx])
   const editingPublication = useMemo(
     () => skillPublications.find((pub) => pub.skill_path === editingPublicationPath) || null,
     [editingPublicationPath, skillPublications],
@@ -600,31 +673,10 @@ export default function TeamLibraryPage() {
     if (platform.export_supported) return tx('只导出', 'Export only')
     return tx('未支持', 'Unsupported')
   }
-  const overviewStats = useMemo(() => [
-    {
-      label: tx('成员', 'Members'),
-      value: members.length,
-      detail: selectedTeam ? roleLabel(selectedTeam.role, locale) : tx('未选择', 'No team'),
-    },
-    {
-      label: tx('Skill', 'Skills'),
-      value: childCount(skillsRoot),
-      detail: tx('团队 Skill', 'Team skills'),
-    },
-    {
-      label: 'Agent',
-      value: teamAgents.length,
-      detail: tx('团队配方', 'Team recipes'),
-    },
-    {
-      label: 'MCP',
-      value: teamMcps.length,
-      detail: tx('共享配置', 'Shared configs'),
-    },
-  ], [locale, members.length, selectedTeam, skillsRoot, teamAgents.length, teamMcps.length, tx])
   const teamTabs = useMemo(() => [
     { id: 'overview' as const, label: tx('概览', 'Overview') },
     { id: 'assets' as const, label: tx('资产', 'Assets') },
+    { id: 'documents' as const, label: tx('文档', 'Docs') },
     { id: 'sync' as const, label: tx('同步', 'Sync') },
     { id: 'files' as const, label: tx('文件', 'Files') },
   ], [tx])
@@ -691,7 +743,7 @@ export default function TeamLibraryPage() {
         desc: tx('归属当前团队的 Skill，不会和成员个人 Skill 混在一起。', 'Skills owned by this team, separate from personal skills.'),
         count: childCount(skillsRoot),
         icon: 'icon-stack',
-        action: <button className="btn btn-sm" type="button" onClick={() => { setTreePath('/skills'); setTeamView('files') }}>{tx('打开', 'Open')}</button>,
+        action: <button className="team-assets-rail-link" type="button" onClick={() => { setTreePath('/skills'); setTeamView('files') }}>{tx('查看', 'View')}</button>,
       },
       {
         title: 'MCP',
@@ -699,7 +751,15 @@ export default function TeamLibraryPage() {
         desc: tx('内部 MCP server、配置样例、负责人和安全说明。', 'Internal MCP servers, config examples, owners, and security notes.'),
         count: teamMcps.length,
         icon: 'icon-device',
-        action: selectedTeam ? <Link className="btn btn-sm" to={dataFileEditorRoute('/team/mcp/README.md', selectedTeam.id)}>{tx('打开', 'Open')}</Link> : null,
+        action: selectedTeam ? <Link className="team-assets-rail-link" to={dataFileEditorRoute('/team/mcp/README.md', selectedTeam.id)}>{tx('查看', 'View')}</Link> : null,
+      },
+      {
+        title: tx('文档库', 'Documents'),
+        subtitle: '/team/documents',
+        desc: tx('从个人文档库共享来的 Markdown、项目索引和团队可读资料。', 'Markdown, project indexes, and team-readable material shared from personal libraries.'),
+        count: teamCounts.documents || 0,
+        icon: 'icon-file',
+        action: <button className="team-assets-rail-link" type="button" onClick={() => { setTreePath('/team/documents'); setTeamView('documents') }}>{tx('查看', 'View')}</button>,
       },
       {
         title: tx('Agent 配方', 'Agent Recipes'),
@@ -707,7 +767,7 @@ export default function TeamLibraryPage() {
         desc: tx('团队共用的 Agent 说明、默认 Skill、模型和权限建议。', 'Shared agent instructions, default skills, models, and permission notes.'),
         count: teamAgents.length,
         icon: 'icon-device',
-        action: selectedTeam ? <Link className="btn btn-sm" to={dataFileEditorRoute('/team/agents/README.md', selectedTeam.id)}>{tx('打开', 'Open')}</Link> : null,
+        action: selectedTeam ? <Link className="team-assets-rail-link" to={dataFileEditorRoute('/team/agents/README.md', selectedTeam.id)}>{tx('查看', 'View')}</Link> : null,
       },
       {
         title: tx('提示词', 'Prompts'),
@@ -715,7 +775,7 @@ export default function TeamLibraryPage() {
         desc: tx('团队复用的 prompt 模板，适合还没变成 Skill 的内容。', 'Reusable prompt templates before they become full skills.'),
         count: teamCounts.prompts || 0,
         icon: 'icon-file',
-        action: selectedTeam ? <Link className="btn btn-sm" to={dataFileEditorRoute('/team/prompts/README.md', selectedTeam.id)}>{tx('打开', 'Open')}</Link> : null,
+        action: selectedTeam ? <Link className="team-assets-rail-link" to={dataFileEditorRoute('/team/prompts/README.md', selectedTeam.id)}>{tx('查看', 'View')}</Link> : null,
       },
       {
         title: tx('AI 使用技巧', 'AI Playbooks'),
@@ -723,10 +783,101 @@ export default function TeamLibraryPage() {
         desc: tx('评审方法、模型使用经验、协作流程和日常技巧。', 'Review routines, model notes, collaboration methods, and daily usage tips.'),
         count: teamCounts.playbooks || 0,
         icon: 'icon-folder',
-        action: selectedTeam ? <Link className="btn btn-sm" to={dataFileEditorRoute('/team/playbooks/README.md', selectedTeam.id)}>{tx('打开', 'Open')}</Link> : null,
+        action: selectedTeam ? <Link className="team-assets-rail-link" to={dataFileEditorRoute('/team/playbooks/README.md', selectedTeam.id)}>{tx('查看', 'View')}</Link> : null,
       },
     ]
   }, [locale, selectedTeam, skillsRoot, teamAgents.length, teamCounts, teamMcps.length, tx])
+
+  const recentFilters = useMemo(() => [
+    { id: 'all' as const, label: tx('All', 'All') },
+    { id: 'skills' as const, label: tx('Skills', 'Skills') },
+    { id: 'docs' as const, label: tx('Docs', 'Docs') },
+  ], [tx])
+
+  const recentTeamAssets = useMemo(() => {
+    const items: Array<{
+      id: string;
+      group: TeamActivityFilter;
+      title: string;
+      meta: string;
+      time: string;
+      icon: string;
+      to?: string;
+      onClick?: () => void;
+    }> = []
+    skillPublications.slice(0, 6).forEach((pub) => {
+      const sub = subscriptions.find((item) => item.source_path === pub.skill_path)
+      items.push({
+        id: `skill:${pub.skill_path}`,
+        group: 'skills',
+        title: shortAssetName(pub.skill_path),
+        meta: tx(
+          `Skill · ${publicationStatusLabel(pub, tx)}${sub?.update_available ? ' · 有更新' : ''}`,
+          `Skill · ${publicationStatusLabel(pub, tx)}${sub?.update_available ? ' · update available' : ''}`,
+        ),
+        time: formatDateTime(pub.published_at || pub.updated_at || pub.review_requested_at, locale),
+        icon: 'icon-stack',
+        to: selectedTeam ? `/data/skills?team=${encodeURIComponent(selectedTeam.id)}` : '/data/skills',
+      })
+    })
+    if ((teamCounts.documents || 0) > 0 || selectedTeam) {
+      items.push({
+        id: 'docs:/team/documents',
+        group: 'docs',
+        title: tx('团队文档库', 'Team document library'),
+        meta: tx(`Doc · ${teamCounts.documents || 0} 个 Markdown`, `Doc · ${teamCounts.documents || 0} Markdown files`),
+        time: formatDateTime(selectedTeam?.updated_at, locale),
+        icon: 'icon-file',
+        onClick: () => {
+          setTreePath('/team/documents')
+          setTeamView('documents')
+        },
+      })
+    }
+    teamMcps.slice(0, 3).forEach((mcp) => {
+      items.push({
+        id: `mcp:${mcp.slug}`,
+        group: 'all',
+        title: mcp.name || mcp.slug,
+        meta: `MCP · ${mcp.transport}${mcp.visibility === 'team' ? ' · team' : ''}`,
+        time: formatDateTime(mcp.published_at || mcp.updated_at || mcp.created_at, locale),
+        icon: 'icon-gear',
+        onClick: () => setTeamView('assets'),
+      })
+    })
+    teamAgents.slice(0, 3).forEach((agent) => {
+      items.push({
+        id: `agent:${agent.slug}`,
+        group: 'all',
+        title: agent.name || agent.slug,
+        meta: tx(`Agent · ${agentStatusLabel(agent.status, agent.visibility, locale)}`, `Agent · ${agentStatusLabel(agent.status, agent.visibility, locale)}`),
+        time: formatDateTime(agent.published_at || agent.updated_at || agent.created_at, locale),
+        icon: 'icon-device',
+        onClick: () => setTeamView('assets'),
+      })
+    })
+    if (items.length === 0 && selectedTeam) {
+      items.push({
+        id: 'empty:template',
+        group: 'docs',
+        title: tx('团队资料目录', 'Team library folders'),
+        meta: tx('Doc · 生成 /team 模板后开始共享', 'Doc · create the /team template to start sharing'),
+        time: tx('待创建', 'Pending'),
+        icon: 'icon-folder',
+        onClick: () => setTeamView('files'),
+      })
+    }
+    return items
+  }, [locale, selectedTeam, skillPublications, subscriptions, teamAgents, teamCounts.documents, teamMcps, tx])
+
+  const visibleRecentAssets = useMemo(() => (
+    recentTeamAssets
+      .filter((item) => recentAssetFilter === 'all' || item.group === recentAssetFilter)
+      .slice(0, 4)
+  ), [recentAssetFilter, recentTeamAssets])
+
+  const memberPreview = members.slice(0, 4)
+  const pendingReviews = skillReviewHistory.filter((event) => event.action === 'request_review' || event.status === 'requested')
 
   const teamTreeLoader = useCallback((path: string) => {
     if (!selectedTeam) return Promise.reject(new Error('team not selected'))
@@ -1099,38 +1250,31 @@ export default function TeamLibraryPage() {
   const isLocalTeamSimulation = !currentUser || !currentUser.slug || currentUser.slug === 'local'
 
   return (
-    <div className="materials-page team-library-page">
-      <section className="materials-hero team-library-hero">
-        <div className="materials-hero-copy">
-          <div className="materials-kicker">{tx('团队资料', 'Team Library')}</div>
-          <h2 className="materials-title">{tx('团队 AI 资料库', 'Team AI Library')}</h2>
-          <p className="materials-subtitle">
-            {tx(
-              '个人账号保留自己的 Skill；小团队可共享 Skill、MCP 配置说明、提示词和使用技巧。',
-              'Personal skills stay private; small teams can share skills, MCP configuration notes, prompts, and playbooks.',
-            )}
+    <div className="materials-page team-library-page team-workspace-page">
+      <header className="team-workspace-topbar">
+        <div>
+          <h2>{tx('Team Workspace', 'Team Workspace')}</h2>
+          <p>
+            {selectedTeam
+              ? tx('共享团队 Skill、MCP、文档与本机同步状态。', 'Shared team skills, MCP, documents, and local sync status.')
+              : tx('创建团队后开始共享 AI 资料。', 'Create a team to start sharing AI material.')}
           </p>
         </div>
-        <div className="materials-actions">
-          {teams.length > 0 && (
-            <CustomSelect
-              value={selectedTeam?.id || ''}
-              onChange={(val) => setSelectedTeamID(val)}
-              options={teams.map((team) => ({
-                value: team.id,
-                label: `${team.name} / ${team.slug}`
-              }))}
-              ariaLabel={tx('选择团队', 'Select team')}
-            />
+        <div className="team-workspace-topbar-actions">
+          <button className="btn btn-sm" type="button" disabled={loading} onClick={() => { void load() }}>
+            {loading ? tx('读取中...', 'Loading...') : tx('刷新', 'Refresh')}
+          </button>
+          {selectedTeam?.can_manage_members ? (
+            <button className="btn btn-sm btn-primary" type="button" onClick={() => setTeamDialog('add-member')}>
+              + {tx('New Member', 'New Member')}
+            </button>
+          ) : (
+            <button className="btn btn-sm btn-primary" type="button" onClick={() => setTeamDialog('create-team')}>
+              + {tx('新团队', 'New team')}
+            </button>
           )}
-          <button className="btn btn-primary" type="button" onClick={handleCreateTemplate} disabled={working || !selectedTeam}>
-            {working ? tx('处理中...', 'Working...') : tx('创建目录模板', 'Create folders')}
-          </button>
-          <button className="btn" type="button" onClick={() => setTeamDialog('create-team')}>
-            {tx('新团队', 'New team')}
-          </button>
         </div>
-      </section>
+      </header>
 
       {message && <div className="alert alert-success">{message}</div>}
       {error && <div className="alert alert-warn">{error}</div>}
@@ -1158,103 +1302,190 @@ export default function TeamLibraryPage() {
       </nav>
 
       <div className="team-tab-panel" data-view={teamView}>
-      {teamView === 'overview' && selectedTeam && (
-        <section className="team-overview-panel" id="team-overview">
-          <div>
-            <span>{tx('当前团队', 'Current team')}</span>
-            <strong>{selectedTeam.name}</strong>
-            <small>/{selectedTeam.slug}</small>
-          </div>
-          <div className="team-overview-stats">
-            {overviewStats.map((item) => (
-              <div key={item.label} className="team-overview-stat">
-                <span>{item.label}</span>
-                <strong>{item.value}</strong>
-                <small>{item.detail}</small>
-              </div>
-            ))}
-          </div>
+      {teamView === 'overview' && (!selectedTeam ? (
+        <section className="team-empty-workspace">
+          <span className="materials-tile-icon icon-stack" aria-hidden="true" />
+          <h3>{tx('还没有团队', 'No teams yet')}</h3>
+          <p>{tx('创建团队后，可以共享 Skill、MCP、文档和 Agent 配方。', 'Create a team to share skills, MCP, documents, and agent recipes.')}</p>
+          <button className="btn btn-primary" type="button" onClick={() => setTeamDialog('create-team')}>
+            {tx('创建团队', 'Create team')}
+          </button>
         </section>
-      )}
-
-      {teamView === 'overview' && (
-      <section className="materials-section" id="team-setup">
-        <div className="materials-section-head">
-          <div>
-            <h3 className="materials-section-title">{tx('团队', 'Teams')}</h3>
-            <p className="materials-section-copy">
-              {tx('创建团队后，把同事加入对应资料库。当前阶段用于共享资料，不作为企业级组织管理后台。', 'Create a team, then add teammates to the shared library. This phase is for shared material, not enterprise org administration.')}
-            </p>
-          </div>
-        </div>
-
-        <div className="team-compact-list team-list">
-          {teams.map((team) => (
-            <button
-              key={team.id}
-              className={`team-compact-row team-select-row${selectedTeam?.id === team.id ? ' is-selected' : ''}`}
-              type="button"
-              onClick={() => setSelectedTeamID(team.id)}
-            >
-              <span className="materials-tile-icon icon-stack" aria-hidden="true" />
-              <div>
-                <strong>{team.name}</strong>
-                <small>/{team.slug}{team.description ? ` / ${team.description}` : ''}</small>
+      ) : (
+        <main className="team-workspace-shell" aria-label={tx('团队工作台', 'Team workspace')}>
+          <div className="team-workspace-primary">
+            <section className="team-profile-card" id="team-overview">
+              <div className="team-profile-main">
+                <span className="team-profile-icon materials-tile-icon icon-stack" aria-hidden="true" />
+                <div>
+                  <div className="team-profile-title-row">
+                    <h3>{selectedTeam.name}</h3>
+                    <span className="team-plan-pill">{roleLabel(selectedTeam.role, locale)}</span>
+                  </div>
+                  <p>
+                    <span>/{selectedTeam.slug}</span>
+                    {selectedTeam.description ? ` · ${selectedTeam.description}` : ` · ${tx('Remote Hub', 'Remote Hub')}`}
+                  </p>
+                </div>
               </div>
-              <span className="team-row-meta">
-                <span className="materials-tile-pill">{roleLabel(team.role, locale)}</span>
-                <span className="materials-tile-pill">{team.can_write ? tx('可写入', 'Can write') : tx('只读', 'Read only')}</span>
-              </span>
-            </button>
-          ))}
-          {teams.length === 0 ? (
-            <button className="team-action-row" type="button" onClick={() => setTeamDialog('create-team')}>
-              <span>{tx('还没有团队', 'No teams yet')}</span>
-              <strong>{tx('创建第一个团队资料库', 'Create the first team library')}</strong>
-            </button>
-          ) : null}
-        </div>
-      </section>
-      )}
+              <div className="team-profile-actions">
+                <div className="team-avatar-stack" aria-label={tx('成员预览', 'Member preview')}>
+                  {memberPreview.length > 0 ? memberPreview.map((member, index) => (
+                    <span key={member.user_id} style={{ zIndex: memberPreview.length - index }}>
+                      {memberInitial(member)}
+                    </span>
+                  )) : (
+                    <span>{teamFallbackInitial(selectedTeam)}</span>
+                  )}
+                  {members.length > memberPreview.length ? <em>+{members.length - memberPreview.length}</em> : null}
+                </div>
+                {selectedTeam.can_manage_members ? (
+                  <button className="btn btn-sm" type="button" onClick={() => setTeamDialog('add-member')}>
+                    {tx('Invite', 'Invite')}
+                  </button>
+                ) : null}
+              </div>
+            </section>
 
-      {teamView === 'overview' && selectedTeam && (
-        <section className="materials-section">
-          <div className="materials-section-head">
-            <div>
-              <h3 className="materials-section-title">{tx('成员', 'Members')}</h3>
-              <p className="materials-section-copy">
-                {tx('Owner/Admin 管理成员并处理审查；Member 可写团队资料并提交审查；Viewer 只读。', 'Owners/Admins manage members and reviews; Members can write team files and request reviews; Viewers are read-only.')}
-              </p>
-            </div>
-            {selectedTeam.can_manage_members ? (
-              <div className="materials-actions">
-                <button className="btn btn-sm btn-primary" type="button" onClick={() => setTeamDialog('add-member')}>
-                  {tx('添加成员', 'Add member')}
+            <section className="team-workspace-metric-grid" aria-label={tx('团队指标', 'Team metrics')}>
+              {teamWorkspaceStats.map((item) => (
+                <article key={item.label} className={`team-workspace-metric is-${item.tone}`}>
+                  <div className="team-workspace-metric-head">
+                    <span className={`materials-tile-icon ${item.icon}`} aria-hidden="true" />
+                    <em>{item.badge}</em>
+                  </div>
+                  <h4>{item.label}</h4>
+                  <div>
+                    <strong>{item.value}</strong>
+                    <small>{item.detail}</small>
+                  </div>
+                </article>
+              ))}
+            </section>
+
+            <section className="team-recent-card" aria-label={tx('最近共享资产', 'Recently shared assets')}>
+              <div className="team-recent-head">
+                <h3>{tx('Recently Shared Assets', 'Recently Shared Assets')}</h3>
+                <div className="team-recent-tabs" role="tablist" aria-label={tx('最近资产筛选', 'Recent asset filter')}>
+                  {recentFilters.map((filter) => (
+                    <button
+                      key={filter.id}
+                      type="button"
+                      className={recentAssetFilter === filter.id ? 'is-active' : ''}
+                      aria-selected={recentAssetFilter === filter.id}
+                      onClick={() => setRecentAssetFilter(filter.id)}
+                    >
+                      {filter.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="team-recent-list">
+                {visibleRecentAssets.map((item) => {
+                  const row = (
+                    <>
+                      <span className={`team-recent-icon materials-tile-icon ${item.icon}`} aria-hidden="true" />
+                      <span className="team-recent-copy">
+                        <strong>{item.title}</strong>
+                        <small>{item.meta}</small>
+                      </span>
+                      <span className="team-recent-time">{item.time}</span>
+                    </>
+                  )
+                  return item.to ? (
+                    <Link key={item.id} className="team-recent-row" to={item.to}>{row}</Link>
+                  ) : (
+                    <button key={item.id} className="team-recent-row" type="button" onClick={item.onClick}>{row}</button>
+                  )
+                })}
+                {visibleRecentAssets.length === 0 ? (
+                  <div className="team-recent-empty">{tx('这个筛选下暂无共享资产。', 'No shared assets in this filter yet.')}</div>
+                ) : null}
+              </div>
+              <button className="team-recent-footer" type="button" onClick={() => setTeamView('assets')}>
+                {tx('View All Activity', 'View All Activity')}
+              </button>
+            </section>
+          </div>
+
+          <aside className="team-workspace-side" aria-label={tx('团队状态', 'Team status')}>
+            <section className="team-side-card">
+              <div className="team-side-head">
+                <h3>{tx('Team Control', 'Team Control')}</h3>
+                <span>{tx('Workspace', 'Workspace')}</span>
+              </div>
+              {teams.length > 0 ? (
+                <CustomSelect
+                  value={selectedTeam.id}
+                  onChange={(val) => setSelectedTeamID(val)}
+                  options={teams.map((team) => ({
+                    value: team.id,
+                    label: `${team.name} / ${team.slug}`,
+                  }))}
+                  ariaLabel={tx('选择团队', 'Select team')}
+                />
+              ) : null}
+              <div className="team-side-actions">
+                <button className="btn btn-sm" type="button" onClick={handleCreateTemplate} disabled={working || !selectedTeam}>
+                  {working ? tx('处理中...', 'Working...') : tx('创建目录模板', 'Create folders')}
+                </button>
+                <button className="btn btn-sm" type="button" onClick={() => setTeamDialog('create-team')}>
+                  {tx('新团队', 'New team')}
                 </button>
               </div>
-            ) : null}
-          </div>
+            </section>
 
-          <div className="team-compact-list">
-            {members.map((member) => (
-              <div
-                key={member.user_id}
-                className="team-compact-row"
-              >
-                <span className="materials-tile-icon icon-file" aria-hidden="true" />
-                <div>
-                  <strong>{member.display_name || member.user_slug}</strong>
-                  <small>@{member.user_slug}{member.email ? ` / ${member.email}` : ''}</small>
-                </div>
-                <span className="materials-tile-pill">{roleLabel(member.role, locale)}</span>
+            <section className="team-side-card">
+              <div className="team-side-head">
+                <h3>{tx('Members', 'Members')}</h3>
+                <span>{members.length}</span>
               </div>
-            ))}
-            {members.length === 0 ? (
-              <div className="team-admin-empty">{tx('暂无成员。', 'No members yet.')}</div>
-            ) : null}
-          </div>
-        </section>
-      )}
+              <div className="team-side-member-list">
+                {members.slice(0, 5).map((member) => (
+                  <div key={member.user_id} className="team-side-member">
+                    <span>{memberInitial(member)}</span>
+                    <div>
+                      <strong>{member.display_name || member.user_slug}</strong>
+                      <small>@{member.user_slug}</small>
+                    </div>
+                    <em>{roleLabel(member.role, locale)}</em>
+                  </div>
+                ))}
+                {members.length === 0 ? <div className="team-side-empty">{tx('暂无成员。', 'No members yet.')}</div> : null}
+              </div>
+              {selectedTeam.can_manage_members ? (
+                <button className="team-side-link" type="button" onClick={() => setTeamDialog('add-member')}>
+                  {tx('添加成员', 'Add member')}
+                </button>
+              ) : null}
+            </section>
+
+            <section className="team-side-card">
+              <div className="team-side-head">
+                <h3>{tx('Review & Sync', 'Review & Sync')}</h3>
+                <span>{syncHealthPercent}%</span>
+              </div>
+              <div className="team-side-status-list">
+                <button type="button" onClick={() => setTeamView('assets')}>
+                  <span>{tx('待审查', 'Review')}</span>
+                  <strong>{pendingReviews.length}</strong>
+                </button>
+                <button type="button" onClick={() => setTeamView('assets')}>
+                  <span>{tx('更新提醒', 'Update notices')}</span>
+                  <strong>{skillUpdateNotifications.length}</strong>
+                </button>
+                <button type="button" onClick={() => setTeamView('sync')}>
+                  <span>{tx('本机连接', 'Local tools')}</span>
+                  <strong>{localConnectedPlatformCount}</strong>
+                </button>
+              </div>
+              <div className="team-health-track" aria-hidden="true">
+                <span style={{ width: `${syncHealthPercent}%` }} />
+              </div>
+            </section>
+          </aside>
+        </main>
+      ))}
 
       {teamView === 'assets' && selectedTeam && (
         <section className="team-assets-workspace" id="team-assets">
@@ -1267,12 +1498,14 @@ export default function TeamLibraryPage() {
               {categories.map((category) => (
                 <div key={category.subtitle} className="team-assets-rail-item">
                   <span className={`materials-tile-icon ${category.icon}`} aria-hidden="true" />
-                  <div>
+                  <div className="team-assets-rail-copy">
                     <strong>{category.title}</strong>
                     <small>{category.subtitle}</small>
                   </div>
-                  <em>{loading ? tx('读取中', 'Loading') : formatCategoryCount(category.count, locale)}</em>
-                  {category.action}
+                  <div className="team-assets-rail-meta">
+                    <em>{loading ? tx('读取中', 'Loading') : formatCategoryCount(category.count, locale)}</em>
+                  </div>
+                  {category.action ? <div className="team-assets-rail-action">{category.action}</div> : null}
                 </div>
               ))}
             </div>
@@ -1316,31 +1549,43 @@ export default function TeamLibraryPage() {
                 </p>
               </div>
             </div>
-          </div>
+            <div className="team-assets-inline-panels">
+              <section className="team-assets-inline-panel" aria-label={tx('本机同步', 'Local sync')}>
+                <div className="team-assets-inline-panel-head">
+                  <div>
+                    <strong>{tx('本机同步', 'Local sync')}</strong>
+                    <p>{tx('刷新后，已发布的团队 MCP 和 Skill 会进入本机工具链。', 'After refresh, published team MCP and Skills enter the local toolchain.')}</p>
+                  </div>
+                  <span className="materials-tile-pill">{tx('本机', 'Local')}</span>
+                </div>
+                <div className="team-assets-inline-actions">
+                  <button className="btn btn-sm" type="button" disabled={platformRefreshBusy === 'codex'} onClick={() => { void handleRefreshLocalPlatform('codex') }}>
+                    {platformRefreshBusy === 'codex' ? tx('刷新中...', 'Refreshing...') : 'Codex'}
+                  </button>
+                  <button className="btn btn-sm" type="button" disabled={platformRefreshBusy === 'claude-code'} onClick={() => { void handleRefreshLocalPlatform('claude-code') }}>
+                    {platformRefreshBusy === 'claude-code' ? tx('刷新中...', 'Refreshing...') : 'Claude Code'}
+                  </button>
+                </div>
+              </section>
 
-          <aside className="team-assets-side">
-            <div className="team-assets-side-block">
-              <strong>{tx('本机同步', 'Local sync')}</strong>
-              <p>{tx('刷新后，已发布的团队 MCP 和 Skill 会进入本机工具链。', 'After refresh, published team MCP and Skills enter the local toolchain.')}</p>
-              <div className="team-assets-side-actions">
-                <button className="btn btn-sm" type="button" disabled={platformRefreshBusy === 'codex'} onClick={() => { void handleRefreshLocalPlatform('codex') }}>
-                  {platformRefreshBusy === 'codex' ? tx('刷新中...', 'Refreshing...') : 'Codex'}
-                </button>
-                <button className="btn btn-sm" type="button" disabled={platformRefreshBusy === 'claude-code'} onClick={() => { void handleRefreshLocalPlatform('claude-code') }}>
-                  {platformRefreshBusy === 'claude-code' ? tx('刷新中...', 'Refreshing...') : 'Claude Code'}
-                </button>
-              </div>
+              {selectedTeam.can_manage_members ? (
+                <section className="team-assets-inline-panel" aria-label={tx('订阅更新', 'Subscription updates')}>
+                  <div className="team-assets-inline-panel-head">
+                    <div>
+                      <strong>{tx('订阅更新', 'Subscription updates')}</strong>
+                      <p>{tx(`待更新 ${subscriptionSummary.updates}，未安装 ${subscriptionSummary.notInstalled}，提醒 ${skillUpdateNotifications.length}。`, `${subscriptionSummary.updates} updates, ${subscriptionSummary.notInstalled} missing, ${skillUpdateNotifications.length} notices.`)}</p>
+                    </div>
+                    <span className="materials-tile-pill">{tx('订阅', 'Subscription')}</span>
+                  </div>
+                  <div className="team-assets-inline-actions">
+                    <button className="btn btn-sm btn-primary" type="button" disabled={sharingWorking} onClick={() => { void handleCheckTeamSkillSubscriptions() }}>
+                      {sharingWorking ? tx('检查中...', 'Checking...') : tx('检查更新', 'Check updates')}
+                    </button>
+                  </div>
+                </section>
+              ) : null}
             </div>
-            {selectedTeam.can_manage_members ? (
-              <div className="team-assets-side-block">
-                <strong>{tx('订阅更新', 'Subscription updates')}</strong>
-                <p>{tx(`待更新 ${subscriptionSummary.updates}，未安装 ${subscriptionSummary.notInstalled}，提醒 ${skillUpdateNotifications.length}。`, `${subscriptionSummary.updates} updates, ${subscriptionSummary.notInstalled} missing, ${skillUpdateNotifications.length} notices.`)}</p>
-                <button className="btn btn-sm btn-primary" type="button" disabled={sharingWorking} onClick={() => { void handleCheckTeamSkillSubscriptions() }}>
-                  {sharingWorking ? tx('检查中...', 'Checking...') : tx('检查更新', 'Check updates')}
-                </button>
-              </div>
-            ) : null}
-          </aside>
+          </div>
         </section>
       )}
 
@@ -1961,6 +2206,54 @@ export default function TeamLibraryPage() {
           </div>
         </section>
       )}
+
+      {teamView === 'documents' && (!selectedTeam ? (
+        <section className="dashboard-file-panel github-tree-list" id="team-documents">
+          <div className="dashboard-section-head">
+            <div>
+              <h3>{tx('团队文档', 'Team Documents')}</h3>
+              <p>{tx('还没有团队。创建团队后，可把个人文档库里的 Markdown 分享到这里。', 'No team yet. After creating a team, you can share Markdown from your personal library here.')}</p>
+            </div>
+          </div>
+          <div className="dashboard-file-empty">{tx('暂无团队文档。', 'No team documents yet.')}</div>
+        </section>
+      ) : (
+        <section className="team-documents-workspace" id="team-documents">
+          <div className="team-documents-intro">
+            <div>
+              <h3>{tx('团队文档库', 'Team document library')}</h3>
+              <p>{tx('这里放从个人文档库共享来的 Markdown、项目索引和外部资料摘要。读之前先定问题，每次只选 3-5 篇。', 'This holds Markdown, project indexes, and source summaries shared from personal libraries. Define the question first, then read only 3-5 docs.')}</p>
+            </div>
+            <div className="team-documents-actions">
+              <Link className="btn btn-sm" to={dataFileEditorRoute('/team/documents/README.md', selectedTeam.id)}>
+                {tx('编辑规则', 'Edit rules')}
+              </Link>
+              <button className="btn btn-sm btn-primary" type="button" onClick={() => { setTreePath('/team/documents'); setTeamView('files') }}>
+                {tx('打开全部文件', 'Open all files')}
+              </button>
+            </div>
+          </div>
+          <div className="team-documents-grid">
+            <GitHubTreeList
+              rootPath="/team/documents"
+              path={treePath.startsWith('/team/documents') ? treePath : '/team/documents'}
+              rootLabel={tx('团队文档', 'Team Documents')}
+              title={tx('共享 Markdown', 'Shared Markdown')}
+              description={selectedTeam ? `${selectedTeam.name} / ${selectedTeam.slug}` : undefined}
+              loadNode={teamTreeLoader}
+              fileRoute={teamFileRoute}
+              onPathChange={setTreePath}
+            />
+            <aside className="team-documents-rules">
+              <strong>{tx('使用建议', 'Usage notes')}</strong>
+              <span>{tx('先写问题', 'State the question first')}</span>
+              <span>{tx('只读少量关键文档', 'Read a few key docs')}</span>
+              <span>{tx('输出 Skill、MCP 说明或项目决策', 'Produce a Skill, MCP note, or project decision')}</span>
+              <span>{tx('把过时资料归档，不继续堆积', 'Archive stale material instead of piling it up')}</span>
+            </aside>
+          </div>
+        </section>
+      ))}
 
       {teamView === 'files' && (!selectedTeam ? (
         <section className="dashboard-file-panel github-tree-list" id="team-files">

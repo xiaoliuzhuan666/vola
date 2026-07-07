@@ -109,8 +109,12 @@ type codexConsoleAutomation struct {
 	Name       string `json:"name"`
 	Kind       string `json:"kind,omitempty"`
 	Status     string `json:"status,omitempty"`
+	Health     string `json:"health,omitempty"`
 	Schedule   string `json:"schedule,omitempty"`
 	Prompt     string `json:"prompt,omitempty"`
+	LastRunAt  string `json:"last_run_at,omitempty"`
+	NextRunAt  string `json:"next_run_at,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
 	SourcePath string `json:"source_path,omitempty"`
 }
 
@@ -144,10 +148,18 @@ type codexConsoleArtifact struct {
 	Name             string `json:"name"`
 	Kind             string `json:"kind"`
 	Role             string `json:"role,omitempty"`
+	ReviewStatus     string `json:"review_status,omitempty"`
+	ReviewNote       string `json:"review_note,omitempty"`
+	ReviewedAt       string `json:"reviewed_at,omitempty"`
+	MarkedAt         string `json:"marked_at,omitempty"`
 	ThreadID         string `json:"thread_id,omitempty"`
 	ThreadTitle      string `json:"thread_title,omitempty"`
 	Project          string `json:"project,omitempty"`
+	ArtifactPath     string `json:"artifact_path,omitempty"`
 	SourcePath       string `json:"source_path,omitempty"`
+	PreviewKind      string `json:"preview_kind,omitempty"`
+	OpenStatus       string `json:"open_status,omitempty"`
+	OpenReason       string `json:"open_reason,omitempty"`
 	Detail           string `json:"detail,omitempty"`
 	HandoffNote      string `json:"handoff_note,omitempty"`
 	AgentInstruction string `json:"agent_instruction,omitempty"`
@@ -159,6 +171,7 @@ type codexConsoleArtifactRegistrySummary struct {
 	SavedAt          string                               `json:"saved_at,omitempty"`
 	ArtifactCount    int                                  `json:"artifact_count,omitempty"`
 	ProjectCount     int                                  `json:"project_count,omitempty"`
+	ReviewedCount    int                                  `json:"reviewed_count,omitempty"`
 	ProjectSummaries []codexConsoleArtifactProjectSummary `json:"project_summaries,omitempty"`
 }
 
@@ -319,7 +332,14 @@ type codexConsoleSkillCandidateStatusRequest struct {
 }
 
 type codexConsoleArtifactRegistrySaveRequest struct {
-	Overwrite bool `json:"overwrite,omitempty"`
+	Overwrite       bool                                         `json:"overwrite,omitempty"`
+	ArtifactMarks   map[string]string                            `json:"artifact_marks,omitempty"`
+	ArtifactReviews map[string]codexConsoleArtifactReviewRequest `json:"artifact_reviews,omitempty"`
+}
+
+type codexConsoleArtifactReviewRequest struct {
+	ReviewStatus string `json:"review_status,omitempty"`
+	ReviewNote   string `json:"review_note,omitempty"`
 }
 
 type codexConsoleArtifactRegistrySaveResponse struct {
@@ -328,6 +348,7 @@ type codexConsoleArtifactRegistrySaveResponse struct {
 	SavedAt       string `json:"saved_at,omitempty"`
 	ArtifactCount int    `json:"artifact_count"`
 	ProjectCount  int    `json:"project_count"`
+	ReviewedCount int    `json:"reviewed_count,omitempty"`
 	Message       string `json:"message,omitempty"`
 }
 
@@ -459,6 +480,7 @@ type codexConsoleSavedArtifactRegistry struct {
 	SavedAt          string                               `json:"saved_at"`
 	ArtifactCount    int                                  `json:"artifact_count"`
 	ProjectCount     int                                  `json:"project_count"`
+	ReviewedCount    int                                  `json:"reviewed_count,omitempty"`
 	Projects         []string                             `json:"projects,omitempty"`
 	ProjectSummaries []codexConsoleArtifactProjectSummary `json:"project_summaries,omitempty"`
 	Artifacts        []codexConsoleArtifact               `json:"artifacts"`
@@ -467,6 +489,7 @@ type codexConsoleSavedArtifactRegistry struct {
 type codexConsoleArtifactProjectSummary struct {
 	Project          string                          `json:"project"`
 	ArtifactCount    int                             `json:"artifact_count"`
+	ReviewedCount    int                             `json:"reviewed_count,omitempty"`
 	Roles            []codexConsoleArtifactRoleCount `json:"roles,omitempty"`
 	PrimaryArtifacts []codexConsoleArtifactHandoff   `json:"primary_artifacts,omitempty"`
 }
@@ -480,16 +503,24 @@ type codexConsoleArtifactHandoff struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
 	Role             string `json:"role,omitempty"`
+	ReviewStatus     string `json:"review_status,omitempty"`
+	ReviewNote       string `json:"review_note,omitempty"`
+	ReviewedAt       string `json:"reviewed_at,omitempty"`
+	ArtifactPath     string `json:"artifact_path,omitempty"`
+	PreviewKind      string `json:"preview_kind,omitempty"`
+	OpenStatus       string `json:"open_status,omitempty"`
 	HandoffNote      string `json:"handoff_note,omitempty"`
 	AgentInstruction string `json:"agent_instruction,omitempty"`
 }
 
 var codexArtifactPathPattern = regexp.MustCompile(`(?m)(?:^|[\s"'(:]|\\r\\n|\\n|\\r|\\t)((?:/[^\\\s"')]+|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)\.(?:html|md|markdown|png|jpe?g|webp|pdf|pptx?|docx?|xlsx?|csv|json|txt))`)
+var codexWindowsAbsolutePathPattern = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 var codexHookEnvPattern = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{2,}\b`)
 var codexHookWriteCommandPattern = regexp.MustCompile(`(?:^|[;&|]\s*)(?:rm|mv|cp|mkdir|touch)\b`)
 
 const codexConsoleMemoryProfileMaxBytes = 64 * 1024
 const codexConsoleMemoryReviewPath = "/platforms/codex/console/memory-review.json"
+const codexConsolePeopleMemoryRoot = "/memory/people"
 const codexConsoleSkillCandidateVersion = "vola.codex-skill-candidate/v1"
 const codexConsoleSkillCandidateMetadataFile = "candidate.vola.json"
 const codexConsoleHandoverVersion = "vola.codex-handover/v1"
@@ -571,8 +602,13 @@ func (s *Server) handleLocalCodexConsoleMemorySync(w http.ResponseWriter, r *htt
 			respondValidationError(w, "project", "project is required when target is project")
 			return
 		}
+	} else if req.Target == "people" {
+		if s.FileTreeService == nil {
+			respondNotConfigured(w, "file tree service")
+			return
+		}
 	} else if req.Target != "profile" {
-		respondValidationError(w, "target", "target must be profile or project")
+		respondValidationError(w, "target", "target must be profile, project, or people")
 		return
 	}
 	if !req.All && len(req.IDs) == 0 {
@@ -931,7 +967,11 @@ func (s *Server) handleLocalCodexConsoleArtifactsSave(w http.ResponseWriter, r *
 		return
 	}
 	resp := buildCodexConsoleResponse(payload)
-	saveResp, err := s.saveCodexConsoleArtifactRegistry(s.requestSourceContext(r, "codex-console"), userID, resp.Artifacts, req.Overwrite)
+	if field, message := validateCodexConsoleArtifactReviewRequest(resp.Artifacts, req); field != "" {
+		respondValidationError(w, field, message)
+		return
+	}
+	saveResp, err := s.saveCodexConsoleArtifactRegistry(s.requestSourceContext(r, "codex-console"), userID, resp.Artifacts, req.Overwrite, req.ArtifactMarks, req.ArtifactReviews)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1776,38 +1816,52 @@ func (s *Server) applyCodexConsoleSkillCandidateState(ctx context.Context, userI
 	return nil
 }
 
-func (s *Server) saveCodexConsoleArtifactRegistry(ctx context.Context, userID uuid.UUID, artifacts []codexConsoleArtifact, overwrite bool) (codexConsoleArtifactRegistrySaveResponse, error) {
+func (s *Server) saveCodexConsoleArtifactRegistry(ctx context.Context, userID uuid.UUID, artifacts []codexConsoleArtifact, overwrite bool, artifactMarks map[string]string, artifactReviews map[string]codexConsoleArtifactReviewRequest) (codexConsoleArtifactRegistrySaveResponse, error) {
 	resp := codexConsoleArtifactRegistrySaveResponse{
 		Status:        "saved",
 		Path:          codexConsoleArtifactRegistryPath,
 		ArtifactCount: len(artifacts),
 		ProjectCount:  len(codexConsoleArtifactProjects(artifacts)),
+		ReviewedCount: codexConsoleReviewedArtifactCount(artifacts),
 	}
 	if len(artifacts) == 0 {
 		resp.Status = "failed"
 		resp.Message = "artifact registry is empty"
 		return resp, nil
 	}
-	if !overwrite {
-		if entry, err := s.FileTreeService.Read(ctx, userID, codexConsoleArtifactRegistryPath, models.TrustLevelFull); err == nil {
-			var registry codexConsoleSavedArtifactRegistry
-			if json.Unmarshal([]byte(entry.Content), &registry) == nil && registry.Version == codexConsoleArtifactRegistryVersion {
+	existingMarks := map[string]codexConsoleArtifact{}
+	if entry, err := s.FileTreeService.Read(ctx, userID, codexConsoleArtifactRegistryPath, models.TrustLevelFull); err == nil {
+		var registry codexConsoleSavedArtifactRegistry
+		if json.Unmarshal([]byte(entry.Content), &registry) == nil && registry.Version == codexConsoleArtifactRegistryVersion {
+			for _, artifact := range registry.Artifacts {
+				if artifact.ID != "" && codexConsoleArtifactHasReview(artifact) {
+					existingMarks[artifact.ID] = artifact
+				}
+			}
+			if !overwrite && len(artifactMarks) == 0 && len(artifactReviews) == 0 {
 				resp.Status = "saved"
 				resp.SavedAt = registry.SavedAt
 				resp.ArtifactCount = registry.ArtifactCount
 				resp.ProjectCount = registry.ProjectCount
+				resp.ReviewedCount = registry.ReviewedCount
+				if resp.ReviewedCount == 0 {
+					resp.ReviewedCount = codexConsoleReviewedArtifactCount(registry.Artifacts)
+				}
 				resp.Message = "artifact registry already saved"
 				return resp, nil
 			}
+		} else if !overwrite && len(artifactMarks) == 0 && len(artifactReviews) == 0 {
 			resp.Status = "exists"
 			resp.Message = "artifact registry already exists; review it before overwriting"
 			return resp, nil
-		} else if err != nil && !errors.Is(err, services.ErrEntryNotFound) {
-			return resp, err
 		}
+	} else if err != nil && !errors.Is(err, services.ErrEntryNotFound) {
+		return resp, err
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
+	artifacts = codexConsoleApplyArtifactReviews(artifacts, existingMarks, artifactMarks, artifactReviews, now)
+	reviewedCount := codexConsoleReviewedArtifactCount(artifacts)
 	registry := codexConsoleSavedArtifactRegistry{
 		Version:          codexConsoleArtifactRegistryVersion,
 		Source:           "codex-console",
@@ -1815,6 +1869,7 @@ func (s *Server) saveCodexConsoleArtifactRegistry(ctx context.Context, userID uu
 		SavedAt:          now,
 		ArtifactCount:    len(artifacts),
 		ProjectCount:     len(codexConsoleArtifactProjects(artifacts)),
+		ReviewedCount:    reviewedCount,
 		Projects:         codexConsoleArtifactProjects(artifacts),
 		ProjectSummaries: codexConsoleArtifactProjectSummaries(artifacts),
 		Artifacts:        append([]codexConsoleArtifact{}, artifacts...),
@@ -1830,6 +1885,7 @@ func (s *Server) saveCodexConsoleArtifactRegistry(ctx context.Context, userID uu
 		"version":         codexConsoleArtifactRegistryVersion,
 		"artifact_count":  len(artifacts),
 		"project_count":   registry.ProjectCount,
+		"reviewed_count":  reviewedCount,
 	}
 	if _, err := s.FileTreeService.WriteEntry(ctx, userID, codexConsoleArtifactRegistryPath, string(data), "application/json", models.FileTreeWriteOptions{
 		Kind:          "artifact_registry",
@@ -1839,8 +1895,103 @@ func (s *Server) saveCodexConsoleArtifactRegistry(ctx context.Context, userID uu
 		return resp, err
 	}
 	resp.SavedAt = now
+	resp.ReviewedCount = reviewedCount
 	resp.Message = "artifact registry saved as a Vola console file"
 	return resp, nil
+}
+
+func validateCodexConsoleArtifactReviewRequest(artifacts []codexConsoleArtifact, req codexConsoleArtifactRegistrySaveRequest) (string, string) {
+	known := map[string]bool{}
+	for _, artifact := range artifacts {
+		if artifact.ID != "" {
+			known[artifact.ID] = true
+		}
+	}
+	for id, status := range req.ArtifactMarks {
+		if !known[id] {
+			return "artifact_marks", fmt.Sprintf("unknown artifact id %q", id)
+		}
+		if strings.TrimSpace(status) != "" && normalizeCodexConsoleArtifactReviewStatus(status) == "" {
+			return "artifact_marks", fmt.Sprintf("unsupported artifact review status %q", status)
+		}
+	}
+	for id, review := range req.ArtifactReviews {
+		if !known[id] {
+			return "artifact_reviews", fmt.Sprintf("unknown artifact id %q", id)
+		}
+		if strings.TrimSpace(review.ReviewStatus) != "" && normalizeCodexConsoleArtifactReviewStatus(review.ReviewStatus) == "" {
+			return "artifact_reviews", fmt.Sprintf("unsupported artifact review status %q", review.ReviewStatus)
+		}
+	}
+	return "", ""
+}
+
+func codexConsoleApplyArtifactReviews(artifacts []codexConsoleArtifact, existing map[string]codexConsoleArtifact, marks map[string]string, reviews map[string]codexConsoleArtifactReviewRequest, reviewedAt string) []codexConsoleArtifact {
+	out := append([]codexConsoleArtifact{}, artifacts...)
+	for index := range out {
+		if saved, ok := existing[out[index].ID]; ok {
+			out[index].ReviewStatus = saved.ReviewStatus
+			out[index].ReviewNote = saved.ReviewNote
+			out[index].ReviewedAt = saved.ReviewedAt
+			out[index].MarkedAt = saved.MarkedAt
+		}
+		mark := normalizeCodexConsoleArtifactReviewStatus(marks[out[index].ID])
+		review, hasReview := reviews[out[index].ID]
+		reviewStatus := normalizeCodexConsoleArtifactReviewStatus(review.ReviewStatus)
+		reviewNote := strings.TrimSpace(review.ReviewNote)
+		if mark != "" {
+			out[index].ReviewStatus = mark
+			out[index].MarkedAt = reviewedAt
+			out[index].ReviewedAt = reviewedAt
+		}
+		if hasReview {
+			if reviewStatus != "" {
+				out[index].ReviewStatus = reviewStatus
+				out[index].MarkedAt = reviewedAt
+			}
+			out[index].ReviewNote = reviewNote
+			if reviewStatus != "" || reviewNote != "" {
+				out[index].ReviewedAt = reviewedAt
+			}
+		}
+	}
+	return out
+}
+
+func normalizeCodexConsoleArtifactReviewStatus(value string) string {
+	switch strings.TrimSpace(strings.ToLower(value)) {
+	case "final", "final-deliverable", "final_deliverable":
+		return "final"
+	case "handoff", "handoff-material", "handoff_material", "handover", "handover-material", "handover_material":
+		return "handoff"
+	case "intermediate", "draft", "working":
+		return "intermediate"
+	case "evidence", "verification", "verification-evidence":
+		return "evidence"
+	case "log", "log-reference", "run-log":
+		return "log"
+	case "ignore", "ignored":
+		return "ignored"
+	default:
+		return ""
+	}
+}
+
+func codexConsoleArtifactHasReview(artifact codexConsoleArtifact) bool {
+	return strings.TrimSpace(artifact.ReviewStatus) != "" ||
+		strings.TrimSpace(artifact.ReviewNote) != "" ||
+		strings.TrimSpace(artifact.ReviewedAt) != "" ||
+		strings.TrimSpace(artifact.MarkedAt) != ""
+}
+
+func codexConsoleReviewedArtifactCount(artifacts []codexConsoleArtifact) int {
+	count := 0
+	for _, artifact := range artifacts {
+		if codexConsoleArtifactHasReview(artifact) {
+			count++
+		}
+	}
+	return count
 }
 
 func (s *Server) applyCodexConsoleArtifactRegistryState(ctx context.Context, userID uuid.UUID, resp *codexConsoleResponse) error {
@@ -1849,6 +2000,7 @@ func (s *Server) applyCodexConsoleArtifactRegistryState(ctx context.Context, use
 		Path:          codexConsoleArtifactRegistryPath,
 		ArtifactCount: len(resp.Artifacts),
 		ProjectCount:  len(codexConsoleArtifactProjects(resp.Artifacts)),
+		ReviewedCount: codexConsoleReviewedArtifactCount(resp.Artifacts),
 	}
 	if s.FileTreeService == nil {
 		return nil
@@ -1875,7 +2027,25 @@ func (s *Server) applyCodexConsoleArtifactRegistryState(ctx context.Context, use
 	resp.ArtifactRegistry.SavedAt = firstNonEmptyConsoleString(registry.SavedAt, entry.UpdatedAt.UTC().Format(time.RFC3339))
 	resp.ArtifactRegistry.ArtifactCount = registry.ArtifactCount
 	resp.ArtifactRegistry.ProjectCount = registry.ProjectCount
+	resp.ArtifactRegistry.ReviewedCount = registry.ReviewedCount
+	if resp.ArtifactRegistry.ReviewedCount == 0 {
+		resp.ArtifactRegistry.ReviewedCount = codexConsoleReviewedArtifactCount(registry.Artifacts)
+	}
 	resp.ArtifactRegistry.ProjectSummaries = registry.ProjectSummaries
+	byID := map[string]codexConsoleArtifact{}
+	for _, artifact := range registry.Artifacts {
+		if artifact.ID != "" {
+			byID[artifact.ID] = artifact
+		}
+	}
+	for index := range resp.Artifacts {
+		if saved, ok := byID[resp.Artifacts[index].ID]; ok {
+			resp.Artifacts[index].ReviewStatus = saved.ReviewStatus
+			resp.Artifacts[index].ReviewNote = saved.ReviewNote
+			resp.Artifacts[index].ReviewedAt = saved.ReviewedAt
+			resp.Artifacts[index].MarkedAt = saved.MarkedAt
+		}
+	}
 	return nil
 }
 
@@ -1915,12 +2085,16 @@ func codexConsoleArtifactProjectSummaries(artifacts []codexConsoleArtifact) []co
 	for _, project := range projects {
 		items := byProject[project]
 		roleCounts := map[string]int{}
+		reviewedCount := 0
 		for _, item := range items {
 			role := strings.TrimSpace(item.Role)
 			if role == "" {
 				role = "file-reference"
 			}
 			roleCounts[role]++
+			if codexConsoleArtifactHasReview(item) {
+				reviewedCount++
+			}
 		}
 		roles := make([]codexConsoleArtifactRoleCount, 0, len(roleCounts))
 		for role, count := range roleCounts {
@@ -1936,6 +2110,7 @@ func codexConsoleArtifactProjectSummaries(artifacts []codexConsoleArtifact) []co
 		summaries = append(summaries, codexConsoleArtifactProjectSummary{
 			Project:          project,
 			ArtifactCount:    len(items),
+			ReviewedCount:    reviewedCount,
 			Roles:            roles,
 			PrimaryArtifacts: codexConsoleArtifactPrimaryHandoffs(items),
 		})
@@ -1946,6 +2121,11 @@ func codexConsoleArtifactProjectSummaries(artifacts []codexConsoleArtifact) []co
 func codexConsoleArtifactPrimaryHandoffs(artifacts []codexConsoleArtifact) []codexConsoleArtifactHandoff {
 	items := append([]codexConsoleArtifact{}, artifacts...)
 	sort.SliceStable(items, func(i, j int) bool {
+		leftReviewRank := codexConsoleArtifactReviewStatusRank(items[i].ReviewStatus)
+		rightReviewRank := codexConsoleArtifactReviewStatusRank(items[j].ReviewStatus)
+		if leftReviewRank != rightReviewRank {
+			return leftReviewRank < rightReviewRank
+		}
 		leftRank := codexConsoleArtifactRoleRank(items[i].Role)
 		rightRank := codexConsoleArtifactRoleRank(items[j].Role)
 		if leftRank == rightRank {
@@ -1960,11 +2140,36 @@ func codexConsoleArtifactPrimaryHandoffs(artifacts []codexConsoleArtifact) []cod
 			ID:               item.ID,
 			Name:             item.Name,
 			Role:             item.Role,
+			ReviewStatus:     item.ReviewStatus,
+			ReviewNote:       item.ReviewNote,
+			ReviewedAt:       item.ReviewedAt,
+			ArtifactPath:     item.ArtifactPath,
+			PreviewKind:      item.PreviewKind,
+			OpenStatus:       item.OpenStatus,
 			HandoffNote:      item.HandoffNote,
 			AgentInstruction: item.AgentInstruction,
 		})
 	}
 	return handoffs
+}
+
+func codexConsoleArtifactReviewStatusRank(status string) int {
+	switch strings.TrimSpace(strings.ToLower(status)) {
+	case "final":
+		return 0
+	case "evidence":
+		return 1
+	case "handoff":
+		return 2
+	case "intermediate":
+		return 3
+	case "log":
+		return 4
+	case "ignored":
+		return 9
+	default:
+		return 5
+	}
 }
 
 func codexConsoleArtifactRoleRank(role string) int {
@@ -2260,10 +2465,14 @@ func isCodexConsoleMemoryConflictResolution(value string) bool {
 
 func (s *Server) syncCodexConsoleMemoryCandidate(ctx context.Context, userID uuid.UUID, item sqlitestorage.AgentMemoryItem, candidate codexConsoleMemoryCandidate, req codexConsoleMemorySyncRequest) codexConsoleMemorySyncResult {
 	item, edited := codexConsoleMemorySyncItem(item, candidate.ID, req)
-	if codexConsoleMemorySyncTarget(req.Target) == "project" {
+	switch codexConsoleMemorySyncTarget(req.Target) {
+	case "project":
 		return s.syncCodexConsoleMemoryCandidateToProject(ctx, userID, item, candidate, req.Project, edited)
+	case "people":
+		return s.syncCodexConsoleMemoryCandidateToPeople(ctx, userID, item, candidate, edited)
+	default:
+		return s.syncCodexConsoleMemoryCandidateToProfile(ctx, userID, item, candidate, edited)
 	}
-	return s.syncCodexConsoleMemoryCandidateToProfile(ctx, userID, item, candidate, edited)
 }
 
 func (s *Server) syncCodexConsoleMemoryCandidateToProfile(ctx context.Context, userID uuid.UUID, item sqlitestorage.AgentMemoryItem, candidate codexConsoleMemoryCandidate, edited bool) codexConsoleMemorySyncResult {
@@ -2358,6 +2567,73 @@ func (s *Server) syncCodexConsoleMemoryCandidateToProject(ctx context.Context, u
 	}
 	next += content
 	if err := s.ProjectService.UpdateContext(ctx, userID, projectName, next); err != nil {
+		result.Status = "failed"
+		result.Message = err.Error()
+		return result
+	}
+	result.Status = "synced"
+	return result
+}
+
+func (s *Server) syncCodexConsoleMemoryCandidateToPeople(ctx context.Context, userID uuid.UUID, item sqlitestorage.AgentMemoryItem, candidate codexConsoleMemoryCandidate, edited bool) codexConsoleMemorySyncResult {
+	slug := codexConsolePeopleMemorySlug(candidate)
+	targetPath := path.Join(codexConsolePeopleMemoryRoot, slug+".md")
+	result := codexConsoleMemorySyncResult{
+		ID:       candidate.ID,
+		Title:    candidate.Title,
+		Category: slug,
+		Path:     targetPath,
+		Target:   "people",
+		Edited:   edited,
+	}
+	content := renderCodexConsolePeopleMemorySection(item, candidate)
+	if strings.TrimSpace(cleanCodexConsoleText(item.Content)) == "" || strings.TrimSpace(content) == "" {
+		result.Status = "skipped"
+		result.Message = "memory candidate is empty"
+		return result
+	}
+	if len([]byte(content)) > codexConsoleMemoryProfileMaxBytes {
+		result.Status = "skipped"
+		result.Message = "memory candidate is too large for people memory"
+		return result
+	}
+	if s.FileTreeService == nil {
+		result.Status = "failed"
+		result.Message = "file tree service is not configured"
+		return result
+	}
+	current := ""
+	if entry, err := s.FileTreeService.Read(ctx, userID, targetPath, models.TrustLevelFull); err == nil {
+		current = strings.TrimSpace(entry.Content)
+	} else if err != nil && !errors.Is(err, services.ErrEntryNotFound) {
+		result.Status = "failed"
+		result.Message = err.Error()
+		return result
+	}
+	marker := codexConsolePeopleMemoryMarker(candidate.ID)
+	if strings.Contains(current, marker) {
+		result.Status = "skipped"
+		result.Message = "memory candidate already exists in people memory"
+		return result
+	}
+	next := strings.TrimSpace(current)
+	if next == "" {
+		next = "# People memory: " + strings.TrimSpace(candidate.Title)
+	}
+	if next != "" {
+		next += "\n\n"
+	}
+	next += content
+	if _, err := s.FileTreeService.WriteEntry(ctx, userID, targetPath, strings.TrimSpace(next)+"\n", "text/markdown", models.FileTreeWriteOptions{
+		Kind:          "memory_people",
+		MinTrustLevel: models.TrustLevelFull,
+		Metadata: map[string]interface{}{
+			"source":       "codex-console",
+			"target":       "people",
+			"candidate_id": candidate.ID,
+			"title":        candidate.Title,
+		},
+	}); err != nil {
 		result.Status = "failed"
 		result.Message = err.Error()
 		return result
@@ -2537,16 +2813,22 @@ func codexConsoleMemorySyncTarget(value string) string {
 		return "profile"
 	case "project", "project_context", "project-context":
 		return "project"
+	case "people", "person", "/memory/people":
+		return "people"
 	default:
 		return value
 	}
 }
 
 func codexConsoleMemorySyncResponseTarget(req codexConsoleMemorySyncRequest) string {
-	if codexConsoleMemorySyncTarget(req.Target) == "project" {
+	switch codexConsoleMemorySyncTarget(req.Target) {
+	case "project":
 		return hubpath.ProjectContextPath(req.Project)
+	case "people":
+		return codexConsolePeopleMemoryRoot
+	default:
+		return "/memory/profile"
 	}
-	return "/memory/profile"
 }
 
 func codexConsoleMemorySyncItem(item sqlitestorage.AgentMemoryItem, id string, req codexConsoleMemorySyncRequest) (sqlitestorage.AgentMemoryItem, bool) {
@@ -2613,6 +2895,51 @@ func renderCodexConsoleMemoryItem(item sqlitestorage.AgentMemoryItem) string {
 
 func codexConsoleMemoryProjectMarker(id string) string {
 	return fmt.Sprintf("<!-- codex-console-memory:%s -->", normalizeCodexConsoleID(id))
+}
+
+func renderCodexConsolePeopleMemorySection(item sqlitestorage.AgentMemoryItem, candidate codexConsoleMemoryCandidate) string {
+	title := cleanCodexConsoleText(candidate.Title)
+	if title == "" {
+		title = "memory"
+	}
+	content := strings.TrimSpace(renderCodexConsoleMemoryItem(item))
+	lines := []string{
+		codexConsolePeopleMemoryMarker(candidate.ID),
+		"## Codex people memory: " + title,
+		"",
+		content,
+		"",
+		"- Source: Codex Console",
+		"- Memory candidate: " + candidate.ID,
+		"- Kind: " + candidate.Kind,
+		fmt.Sprintf("- Exactness: %s", fallbackAgentExactness(item.Exactness)),
+	}
+	if len(item.SourcePaths) > 0 {
+		lines = append(lines, "- Source paths:")
+		for _, source := range item.SourcePaths {
+			if strings.TrimSpace(source) != "" {
+				lines = append(lines, "  - "+strings.TrimSpace(source))
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func codexConsolePeopleMemoryMarker(id string) string {
+	return fmt.Sprintf("<!-- codex-console-people-memory:%s -->", normalizeCodexConsoleID(id))
+}
+
+func codexConsolePeopleMemorySlug(candidate codexConsoleMemoryCandidate) string {
+	title := strings.TrimSpace(candidate.Title)
+	title = strings.TrimPrefix(strings.TrimPrefix(title, "chronicle/"), "Chronicle/")
+	slug := normalizeCodexConsoleID(title)
+	if slug == "" {
+		slug = normalizeCodexConsoleID(candidate.ID)
+	}
+	if slug == "" {
+		return "codex-memory"
+	}
+	return slug
 }
 
 func buildCodexConsoleThread(index int, convo sqlitestorage.ClaudeConversation) codexConsoleThread {
@@ -2697,6 +3024,9 @@ func buildCodexConsoleAutomation(record sqlitestorage.AgentRecord) codexConsoleA
 		Status:     firstNonEmptyInterface(meta["status"]),
 		Schedule:   firstNonEmptyInterface(meta["schedule"]),
 		Prompt:     truncateCodexConsoleText(firstNonEmptyInterface(meta["prompt"]), 360),
+		LastRunAt:  firstNonEmptyInterface(meta["last_run_at"], meta["last_run"], meta["last_executed_at"]),
+		NextRunAt:  firstNonEmptyInterface(meta["next_run_at"], meta["next_run"], meta["next_scheduled_at"]),
+		LastError:  truncateCodexConsoleText(firstNonEmptyInterface(meta["last_error"], meta["error"]), 240),
 		SourcePath: firstString(record.SourcePaths),
 	}
 	if automation.ID == "" {
@@ -2705,7 +3035,25 @@ func buildCodexConsoleAutomation(record sqlitestorage.AgentRecord) codexConsoleA
 	if automation.Name == "" {
 		automation.Name = automation.ID
 	}
+	automation.Health = codexConsoleAutomationHealth(automation)
 	return automation
+}
+
+func codexConsoleAutomationHealth(automation codexConsoleAutomation) string {
+	status := strings.ToLower(strings.TrimSpace(automation.Status))
+	if strings.TrimSpace(automation.LastError) != "" || strings.Contains(status, "fail") || strings.Contains(status, "error") {
+		return "needs_attention"
+	}
+	if strings.Contains(status, "disabled") || strings.Contains(status, "paused") || strings.Contains(status, "off") {
+		return "paused"
+	}
+	if strings.TrimSpace(automation.LastRunAt) != "" {
+		return "observed"
+	}
+	if strings.TrimSpace(automation.Schedule) != "" || strings.TrimSpace(automation.NextRunAt) != "" {
+		return "scheduled_unverified"
+	}
+	return "unknown"
 }
 
 func buildCodexConsoleRun(thread codexConsoleThread, convo sqlitestorage.ClaudeConversation, artifacts int) codexConsoleRun {
@@ -2873,8 +3221,70 @@ func enrichCodexConsoleArtifact(artifact codexConsoleArtifact) codexConsoleArtif
 	role, note := codexConsoleArtifactRoleAndNote(artifact)
 	artifact.Role = role
 	artifact.HandoffNote = note
+	if strings.TrimSpace(artifact.ArtifactPath) == "" {
+		artifact.ArtifactPath = codexConsoleArtifactPathFromName(artifact.Name)
+	}
+	artifact.PreviewKind = codexConsoleArtifactPreviewKind(artifact)
+	artifact.OpenStatus, artifact.OpenReason = codexConsoleArtifactOpenStatusAndReason(artifact)
 	artifact.AgentInstruction = codexConsoleArtifactAgentInstruction(artifact, role, note)
 	return artifact
+}
+
+func codexConsoleArtifactPathFromName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if strings.HasPrefix(name, "/") || codexWindowsAbsolutePathPattern.MatchString(name) {
+		return name
+	}
+	if strings.Contains(name, "/") || strings.Contains(name, "\\") {
+		return name
+	}
+	return ""
+}
+
+func codexConsoleArtifactPreviewKind(artifact codexConsoleArtifact) string {
+	name := strings.ToLower(strings.TrimSpace(firstNonEmptyConsoleString(artifact.ArtifactPath, artifact.Name)))
+	kind := strings.ToLower(strings.TrimSpace(artifact.Kind))
+	ext := strings.ToLower(path.Ext(name))
+	switch {
+	case strings.HasPrefix(kind, "image/") || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif":
+		return "image"
+	case ext == ".html" || ext == ".htm":
+		return "html"
+	case ext == ".md" || ext == ".markdown":
+		return "markdown"
+	case ext == ".pdf":
+		return "pdf"
+	case ext == ".doc" || ext == ".docx":
+		return "document"
+	case ext == ".ppt" || ext == ".pptx":
+		return "presentation"
+	case ext == ".csv" || ext == ".xlsx" || ext == ".xls":
+		return "spreadsheet"
+	case ext == ".json":
+		return "data"
+	case ext == ".txt" || ext == ".log":
+		return "text"
+	default:
+		return "unknown"
+	}
+}
+
+func codexConsoleArtifactOpenStatusAndReason(artifact codexConsoleArtifact) (string, string) {
+	artifactPath := strings.TrimSpace(artifact.ArtifactPath)
+	sourcePath := strings.TrimSpace(artifact.SourcePath)
+	if artifactPath != "" {
+		if strings.HasPrefix(artifactPath, "/") || codexWindowsAbsolutePathPattern.MatchString(artifactPath) {
+			return "copy_path", "Vola records this local artifact path; copy it and open it with the appropriate local app."
+		}
+		return "copy_relative_path", "Vola only captured a project-relative artifact path; copy it and open it from the Codex project checkout."
+	}
+	if sourcePath != "" {
+		return "source_record_only", "Vola only captured the Codex source record path for this artifact; copy the source record path before tracing the file manually."
+	}
+	return "unavailable", "Codex did not provide a local artifact path for this item."
 }
 
 func codexConsoleArtifactRoleAndNote(artifact codexConsoleArtifact) (string, string) {
@@ -2910,6 +3320,9 @@ func codexConsoleArtifactAgentInstruction(artifact codexConsoleArtifact, role st
 	}
 	if strings.TrimSpace(artifact.Project) != "" {
 		lines = append(lines, "Project: "+strings.TrimSpace(artifact.Project)+".")
+	}
+	if strings.TrimSpace(artifact.ArtifactPath) != "" {
+		lines = append(lines, "Artifact path: "+strings.TrimSpace(artifact.ArtifactPath)+".")
 	}
 	if strings.TrimSpace(artifact.ThreadTitle) != "" {
 		lines = append(lines, "Source Codex thread: "+strings.TrimSpace(artifact.ThreadTitle)+".")

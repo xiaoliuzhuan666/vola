@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1506,7 +1507,7 @@ func TestHostedSharedServerRegisterLoginRefresh(t *testing.T) {
 	}
 }
 
-func TestLocalCloudRegisterStatusAndPushUsesOfficialCloud(t *testing.T) {
+func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.json")
 	t.Setenv(runtimecfg.ConfigEnv, configPath)
@@ -1515,6 +1516,49 @@ func TestLocalCloudRegisterStatusAndPushUsesOfficialCloud(t *testing.T) {
 	var importedBundle models.Bundle
 	importCalls := 0
 	cloudUsedBytes := int64(0)
+	exportedBundle := models.Bundle{
+		Version:   models.BundleVersionV1,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Source:    "official-cloud-test",
+		Mode:      "merge",
+		Profile: map[string]string{
+			"preferences": "cloud profile preference",
+		},
+		Memory: []models.BundleMemoryItem{
+			{
+				Content:   "remember cloud pull",
+				Title:     "cloud pull note",
+				Source:    "cloud-test",
+				CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			},
+		},
+		Skills: map[string]models.BundleSkill{
+			"cloud-pulled": {
+				Files: map[string]string{
+					"SKILL.md": "# Cloud Pulled\n",
+				},
+			},
+		},
+		Documents: map[string]models.BundleDocumentFile{
+			"/projects/private-doc-library/cloud-import.md": {
+				Content:     "# Cloud Import\n",
+				ContentType: "text/markdown",
+				Kind:        "project_file",
+				Metadata: map[string]interface{}{
+					"sync_channel":     "vola-cloud",
+					"exclude_from_git": true,
+				},
+			},
+		},
+		Stats: models.BundleStats{
+			TotalSkills:   1,
+			TotalFiles:    2,
+			TotalBytes:    int64(len("# Cloud Pulled\n") + len("# Cloud Import\n") + len("remember cloud pull") + len("cloud profile preference")),
+			ProfileItems:  1,
+			MemoryItems:   1,
+			DocumentFiles: 1,
+		},
+	}
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -1560,6 +1604,11 @@ func TestLocalCloudRegisterStatusAndPushUsesOfficialCloud(t *testing.T) {
 				FilesWritten:   importedBundle.Stats.TotalFiles,
 				MemoryImported: importedBundle.Stats.MemoryItems,
 			})
+		case "/agent/export/bundle":
+			if got := r.Header.Get("Authorization"); got != "Bearer cloud-access" {
+				t.Fatalf("unexpected auth header for export: %q", got)
+			}
+			respondOK(w, exportedBundle)
 		default:
 			t.Fatalf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
 		}
@@ -1590,6 +1639,15 @@ func TestLocalCloudRegisterStatusAndPushUsesOfficialCloud(t *testing.T) {
 	}
 	if _, err := store.WriteScratchWithTitle(ctx, user.ID, "remember cloud sync", "test", "sync note"); err != nil {
 		t.Fatalf("WriteScratchWithTitle: %v", err)
+	}
+	if _, err := store.WriteEntry(ctx, user.ID, "/projects/private-doc-library/local-source.md", "# Local Source\n", "text/markdown", models.FileTreeWriteOptions{
+		Kind: "project_file",
+		Metadata: map[string]interface{}{
+			"sync_channel":     "vola-cloud",
+			"exclude_from_git": true,
+		},
+	}); err != nil {
+		t.Fatalf("WriteEntry local document library file: %v", err)
 	}
 
 	status, registered := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/register", adminToken, []byte(`{
@@ -1623,13 +1681,55 @@ func TestLocalCloudRegisterStatusAndPushUsesOfficialCloud(t *testing.T) {
 	if importCalls != 1 {
 		t.Fatalf("import calls = %d, want 1", importCalls)
 	}
-	if importedBundle.Version != models.BundleVersionV1 || importedBundle.Stats.TotalFiles == 0 || importedBundle.Stats.MemoryItems == 0 {
+	if importedBundle.Version != models.BundleVersionV1 || importedBundle.Stats.TotalFiles == 0 || importedBundle.Stats.MemoryItems == 0 || importedBundle.Stats.DocumentFiles == 0 {
 		t.Fatalf("unexpected imported bundle: %+v", importedBundle)
 	}
+	if importedBundle.Documents["/projects/private-doc-library/local-source.md"].Content != "# Local Source\n" {
+		t.Fatalf("local document library file was not included in cloud push: %+v", importedBundle.Documents)
+	}
 	if !bytes.Contains(pushed.Data, []byte(`"storage_used_bytes":`)) ||
-		!bytes.Contains(pushed.Data, []byte(`"files_written":1`)) ||
-		!bytes.Contains(pushed.Data, []byte(`"memory_imported":1`)) {
+		!bytes.Contains(pushed.Data, []byte(`"files_written":2`)) ||
+		!bytes.Contains(pushed.Data, []byte(`"memory_imported":1`)) ||
+		!bytes.Contains(pushed.Data, []byte(`"document_files":1`)) {
 		t.Fatalf("unexpected push payload: %s", string(pushed.Data))
+	}
+
+	status, pulled := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/pull", adminToken, []byte(`{}`))
+	if status != http.StatusOK || !pulled.OK {
+		t.Fatalf("local cloud pull failed: status=%d body=%+v", status, pulled)
+	}
+	if !bytes.Contains(pulled.Data, []byte(`"files_written":2`)) ||
+		!bytes.Contains(pulled.Data, []byte(`"memory_imported":1`)) ||
+		!bytes.Contains(pulled.Data, []byte(`"total_files":2`)) ||
+		!bytes.Contains(pulled.Data, []byte(`"document_files":1`)) {
+		t.Fatalf("unexpected pull payload: %s", string(pulled.Data))
+	}
+	pulledEntry, err := store.Read(ctx, user.ID, "/skills/cloud-pulled/SKILL.md", models.TrustLevelWork)
+	if err != nil {
+		t.Fatalf("Read pulled skill: %v", err)
+	}
+	if pulledEntry.Content != "# Cloud Pulled\n" {
+		t.Fatalf("unexpected pulled skill content: %q", pulledEntry.Content)
+	}
+	pulledDocEntry, err := store.Read(ctx, user.ID, "/projects/private-doc-library/cloud-import.md", models.TrustLevelWork)
+	if err != nil {
+		t.Fatalf("Read pulled document library file: %v", err)
+	}
+	if pulledDocEntry.Content != "# Cloud Import\n" || pulledDocEntry.Metadata["exclude_from_git"] != true {
+		t.Fatalf("unexpected pulled document entry: %+v", pulledDocEntry)
+	}
+	scratch, err := store.GetScratchActive(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetScratchActive: %v", err)
+	}
+	foundMemory := false
+	for _, item := range scratch {
+		if item.Content == "remember cloud pull" {
+			foundMemory = true
+		}
+	}
+	if !foundMemory {
+		t.Fatalf("pulled memory was not imported: %+v", scratch)
 	}
 }
 
@@ -4423,6 +4523,280 @@ func TestSQLiteSharedServerLocalLibraryScanAndImport(t *testing.T) {
 	}
 	if !bytes.Contains(jsonFile.Data, []byte("local_library_scan")) && !bytes.Contains(jsonFile.Data, []byte("vola.local_library_scan/v1")) {
 		t.Fatalf("index json missing scan marker: %s", string(jsonFile.Data))
+	}
+}
+
+func TestSQLiteSharedServerLocalLibraryTrackedRoots(t *testing.T) {
+	ts, _, adminToken, _, _ := newTestHTTPServer(t)
+	projectDir := filepath.Join(t.TempDir(), "tracked-app")
+	docsDir := filepath.Join(projectDir, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "package.json"), []byte(`{"name":"tracked-app"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte("# Tracked App\n\nOverview.\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "release.md"), []byte("# Release Notes\n\nVola keeps this path for Codex.\n"), 0o644); err != nil {
+		t.Fatalf("write release notes: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"roots": []map[string]interface{}{
+			{
+				"path":  projectDir,
+				"label": "Tracked App",
+			},
+		},
+	})
+	status, saved := doJSON(t, http.MethodPut, ts.URL+"/api/local/library/roots", adminToken, body)
+	if status != http.StatusOK || !saved.OK {
+		t.Fatalf("save tracked roots failed: status=%d body=%+v", status, saved)
+	}
+	var savedResp localLibraryTrackedRootsResponse
+	if err := json.Unmarshal(saved.Data, &savedResp); err != nil {
+		t.Fatalf("decode tracked roots save response: %v", err)
+	}
+	if len(savedResp.Roots) != 1 || savedResp.Roots[0].Path != projectDir || !savedResp.Roots[0].Exists {
+		t.Fatalf("unexpected tracked roots save response: %+v", savedResp)
+	}
+
+	status, scanned := doJSON(t, http.MethodPost, ts.URL+"/api/local/library/scan", adminToken, []byte(`{}`))
+	if status != http.StatusOK || !scanned.OK {
+		t.Fatalf("scan with tracked roots failed: status=%d body=%+v", status, scanned)
+	}
+	var scan localLibraryScanResponse
+	if err := json.Unmarshal(scanned.Data, &scan); err != nil {
+		t.Fatalf("decode scan response: %v", err)
+	}
+	if scan.Stats.RootsRequested != 1 || scan.Stats.RootsScanned != 1 {
+		t.Fatalf("unexpected scan stats: %+v", scan.Stats)
+	}
+	if len(scan.Roots) != 1 || scan.Roots[0].Path != projectDir {
+		t.Fatalf("scan used wrong root set: %+v", scan.Roots)
+	}
+	if scan.Stats.MarkdownFound != 2 {
+		t.Fatalf("markdown found = %d, want 2", scan.Stats.MarkdownFound)
+	}
+
+	status, listed := doJSON(t, http.MethodGet, ts.URL+"/api/local/library/roots", adminToken, nil)
+	if status != http.StatusOK || !listed.OK {
+		t.Fatalf("list tracked roots failed: status=%d body=%+v", status, listed)
+	}
+	var listedResp localLibraryTrackedRootsResponse
+	if err := json.Unmarshal(listed.Data, &listedResp); err != nil {
+		t.Fatalf("decode tracked roots list response: %v", err)
+	}
+	if len(listedResp.Roots) != 1 || listedResp.Roots[0].LastScannedAt == "" || listedResp.Roots[0].LastMarkdown != 2 {
+		t.Fatalf("tracked roots scan stats not updated: %+v", listedResp)
+	}
+
+	status, trackedFile := doJSON(t, http.MethodGet, ts.URL+"/api/tree/projects/local-knowledge-index/tracked-roots.json", adminToken, nil)
+	if status != http.StatusOK || !trackedFile.OK {
+		t.Fatalf("read tracked roots file failed: status=%d body=%+v", status, trackedFile)
+	}
+	if !bytes.Contains(trackedFile.Data, []byte(projectDir)) {
+		t.Fatalf("tracked roots file missing saved path: %s", string(trackedFile.Data))
+	}
+}
+
+func TestSQLiteSharedServerLocalLibraryScanLimitsWarnings(t *testing.T) {
+	ts, _, adminToken, _, _ := newTestHTTPServer(t)
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "large-notes")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "package.json"), []byte(`{"name":"large-notes"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+	for index := 0; index < 6; index++ {
+		path := filepath.Join(projectDir, fmt.Sprintf("note-%02d.md", index))
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("# Note %02d\n\nContext.\n", index)), 0o644); err != nil {
+			t.Fatalf("write note: %v", err)
+		}
+	}
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"roots":        []string{root},
+		"max_markdown": 3,
+		"max_projects": 3,
+	})
+	status, scanned := doJSON(t, http.MethodPost, ts.URL+"/api/local/library/scan", adminToken, body)
+	if status != http.StatusOK || !scanned.OK {
+		t.Fatalf("scan failed: status=%d body=%+v", status, scanned)
+	}
+	var scan localLibraryScanResponse
+	if err := json.Unmarshal(scanned.Data, &scan); err != nil {
+		t.Fatalf("unmarshal scan: %v", err)
+	}
+	if scan.Stats.MarkdownFound != 6 || scan.Stats.MarkdownShown != 3 || len(scan.Markdown) != 3 {
+		t.Fatalf("unexpected limited scan stats: %+v markdown=%d", scan.Stats, len(scan.Markdown))
+	}
+	warnings := strings.Join(scan.Warnings, "\n")
+	if !strings.Contains(warnings, "Found 6 Markdown files; showing 3") {
+		t.Fatalf("expected limit warning, got %+v", scan.Warnings)
+	}
+}
+
+func TestSQLiteSharedServerLocalDocumentLibraryUploadSharing(t *testing.T) {
+	ts, store, adminToken, _, _ := newTestHTTPServer(t)
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "notes-app")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	hasGit := false
+	if _, err := exec.LookPath("git"); err == nil {
+		hasGit = true
+		runGitTestCommand(t, projectDir, "init")
+		runGitTestCommand(t, projectDir, "config", "user.email", "test@example.com")
+		runGitTestCommand(t, projectDir, "config", "user.name", "Vola Test")
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "go.mod"), []byte("module notes-app\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if hasGit {
+		runGitTestCommand(t, projectDir, "add", "go.mod")
+		runGitTestCommand(t, projectDir, "commit", "-m", "initial")
+	}
+	sourcePath := filepath.Join(projectDir, "agent-notes.md")
+	if err := os.WriteFile(sourcePath, []byte("# Agent Notes\n\nUse Vola to keep Markdown paths available across machines.\n"), 0o644); err != nil {
+		t.Fatalf("write markdown: %v", err)
+	}
+
+	status, teamResp := doJSON(t, http.MethodPost, ts.URL+"/api/teams", adminToken, []byte(`{
+		"slug": "docs-team",
+		"name": "Docs Team"
+	}`))
+	if status != http.StatusCreated || !teamResp.OK {
+		t.Fatalf("create team failed: status=%d body=%+v", status, teamResp)
+	}
+	var teamPayload struct {
+		Team models.Team `json:"team"`
+	}
+	if err := json.Unmarshal(teamResp.Data, &teamPayload); err != nil {
+		t.Fatalf("decode team: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"paths":               []string{sourcePath},
+		"share_to_team":       true,
+		"team_id":             teamPayload.Team.ID.String(),
+		"create_public_share": true,
+		"share_title":         "Agent notes",
+	})
+	status, uploaded := doJSON(t, http.MethodPost, ts.URL+"/api/local/library/upload", adminToken, body)
+	if status != http.StatusOK || !uploaded.OK {
+		t.Fatalf("upload failed: status=%d body=%+v", status, uploaded)
+	}
+	var uploadResp localLibraryUploadResponse
+	if err := json.Unmarshal(uploaded.Data, &uploadResp); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	if len(uploadResp.Files) != 1 || uploadResp.IndexPath == "" || uploadResp.EvolutionPath == "" {
+		t.Fatalf("unexpected upload response: %+v", uploadResp)
+	}
+	if hasGit {
+		if !sameGitTestPath(uploadResp.Files[0].GitRoot, projectDir) || uploadResp.Files[0].GitRelativePath != "agent-notes.md" {
+			t.Fatalf("expected uploaded file git metadata: %+v", uploadResp.Files[0])
+		}
+		if uploadResp.Files[0].GitTracked || uploadResp.Files[0].GitStaged || uploadResp.Files[0].GitIgnored {
+			t.Fatalf("new uploaded markdown should be untracked and unstaged: %+v", uploadResp.Files[0])
+		}
+	}
+	if uploadResp.WikiRootPath == "" || uploadResp.WikiIndexPath == "" || uploadResp.WikiLogPath == "" || uploadResp.WikiReadmePath == "" {
+		t.Fatalf("expected wiki output paths in upload response: %+v", uploadResp)
+	}
+	if uploadResp.Files[0].IndexSourcePath == "" || uploadResp.Files[0].IndexDocPath == "" {
+		t.Fatalf("expected wiki source paths in uploaded file: %+v", uploadResp.Files[0])
+	}
+	if uploadResp.Files[0].TeamPath == "" || uploadResp.TeamRoot != localDocumentTeamRoot {
+		t.Fatalf("expected team document path in upload response: %+v", uploadResp)
+	}
+	if uploadResp.PublicShare == nil || uploadResp.PublicShare.ID == "" {
+		t.Fatalf("expected public share response: %+v", uploadResp.PublicShare)
+	}
+
+	status, personalIndex := doJSON(t, http.MethodGet, ts.URL+"/api/tree/projects/private-doc-library/index.md", adminToken, nil)
+	if status != http.StatusOK || !personalIndex.OK {
+		t.Fatalf("read personal index failed: status=%d body=%+v", status, personalIndex)
+	}
+	if !bytes.Contains(personalIndex.Data, []byte("Agent Notes")) || !bytes.Contains(personalIndex.Data, []byte(sourcePath)) {
+		t.Fatalf("personal index missing uploaded document: %s", string(personalIndex.Data))
+	}
+	if hasGit && !bytes.Contains(personalIndex.Data, []byte("Untracked in project Git")) {
+		t.Fatalf("personal index missing git state: %s", string(personalIndex.Data))
+	}
+
+	ctx := context.Background()
+	user, err := store.EnsureOwner(ctx)
+	if err != nil {
+		t.Fatalf("EnsureOwner: %v", err)
+	}
+	sourceEntry, err := store.Read(ctx, user.ID, uploadResp.Files[0].HubPath, models.TrustLevelFull)
+	if err != nil {
+		t.Fatalf("Read uploaded source entry: %v", err)
+	}
+	if sourceEntry.Metadata["exclude_from_git"] != true || sourceEntry.Metadata["sync_channel"] != "vola-cloud" {
+		t.Fatalf("uploaded source metadata missing sync boundary: %+v", sourceEntry.Metadata)
+	}
+	if hasGit {
+		if sourceEntry.Metadata["git_relative_path"] != "agent-notes.md" || sourceEntry.Metadata["git_tracked"] != false {
+			t.Fatalf("uploaded source metadata missing git state: %+v", sourceEntry.Metadata)
+		}
+	}
+
+	status, teamIndex := doJSON(t, http.MethodGet, ts.URL+"/api/teams/"+teamPayload.Team.ID.String()+"/tree/team/documents/index.md", adminToken, nil)
+	if status != http.StatusOK || !teamIndex.OK {
+		t.Fatalf("read team index failed: status=%d body=%+v", status, teamIndex)
+	}
+	if !bytes.Contains(teamIndex.Data, []byte("Agent Notes")) {
+		t.Fatalf("team index missing uploaded document: %s", string(teamIndex.Data))
+	}
+
+	status, wikiIndex := doJSON(t, http.MethodGet, ts.URL+"/api/tree"+uploadResp.WikiIndexPath, adminToken, nil)
+	if status != http.StatusOK || !wikiIndex.OK {
+		t.Fatalf("read wiki index failed: status=%d body=%+v", status, wikiIndex)
+	}
+	if !bytes.Contains(wikiIndex.Data, []byte("Document Library Index")) || !bytes.Contains(wikiIndex.Data, []byte("[[Agent Notes]]")) {
+		t.Fatalf("wiki index missing expected content: %s", string(wikiIndex.Data))
+	}
+
+	status, wikiLog := doJSON(t, http.MethodGet, ts.URL+"/api/tree"+uploadResp.WikiLogPath, adminToken, nil)
+	if status != http.StatusOK || !wikiLog.OK {
+		t.Fatalf("read wiki log failed: status=%d body=%+v", status, wikiLog)
+	}
+	if !bytes.Contains(wikiLog.Data, []byte("Document Library Log")) || !bytes.Contains(wikiLog.Data, []byte("Imported 1 Markdown files.")) {
+		t.Fatalf("wiki log missing expected content: %s", string(wikiLog.Data))
+	}
+
+	status, wikiSource := doJSON(t, http.MethodGet, ts.URL+"/api/tree"+uploadResp.Files[0].IndexSourcePath, adminToken, nil)
+	if status != http.StatusOK || !wikiSource.OK {
+		t.Fatalf("read wiki source doc failed: status=%d body=%+v", status, wikiSource)
+	}
+	if !bytes.Contains(wikiSource.Data, []byte("Original path")) || !bytes.Contains(wikiSource.Data, []byte(sourcePath)) {
+		t.Fatalf("wiki source doc missing original path: %s", string(wikiSource.Data))
+	}
+	if hasGit && !bytes.Contains(wikiSource.Data, []byte("Git state when saved")) {
+		t.Fatalf("wiki source doc missing git state: %s", string(wikiSource.Data))
+	}
+
+	shareURL, err := url.Parse(uploadResp.PublicShare.URL)
+	if err != nil {
+		t.Fatalf("parse public share URL: %v", err)
+	}
+	status, publicShare := doJSON(t, http.MethodGet, ts.URL+shareURL.Path, "", nil)
+	if status != http.StatusOK || !publicShare.OK {
+		t.Fatalf("read public share failed: status=%d body=%+v", status, publicShare)
+	}
+	if !bytes.Contains(publicShare.Data, []byte("Agent Notes")) || !bytes.Contains(publicShare.Data, []byte("available across machines")) {
+		t.Fatalf("public share missing content: %s", string(publicShare.Data))
+	}
+	if bytes.Contains(publicShare.Data, []byte(sourcePath)) {
+		t.Fatalf("public share leaked local source path: %s", string(publicShare.Data))
 	}
 }
 

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { useLocation } from 'react-router-dom'
-import { api, isTauri, type FileNode, type LocalCloudPushResponse, type LocalCloudStatus, type MemoryConflict } from '../api'
+import { Link, useLocation } from 'react-router-dom'
+import { api, isTauri, type FileNode, type LocalCloudPullResponse, type LocalCloudPushResponse, type LocalCloudStatus, type MemoryConflict } from '../api'
 import { useI18n } from '../i18n'
 import CustomSelect from '../components/CustomSelect'
 
@@ -56,6 +56,67 @@ function quotaPercent(status: LocalCloudStatus | null) {
   return Math.min(100, Math.max(0, (used / limit) * 100))
 }
 
+function initialsFromName(value: string) {
+  const parts = value.trim().split(/\s+/).filter(Boolean)
+  if (!parts.length) return 'VO'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0][0] || ''}${parts[1][0] || ''}`.toUpperCase()
+}
+
+function formatStatusTime(value: string | undefined, locale: string) {
+  if (!value) return locale === 'zh-CN' ? '当前会话' : 'Current session'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function matchAnyPrefix(path: string, prefixes: string[]) {
+  return prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))
+}
+
+function summarizeLocalInventory(entries: FileNode[]) {
+  const files = entries.filter((entry) => !entry.deleted_at && !entry.is_dir)
+  const groups = {
+    skills: { count: 0, bytes: 0 },
+    docs: { count: 0, bytes: 0 },
+    memory: { count: 0, bytes: 0 },
+    other: { count: 0, bytes: 0 },
+  }
+
+  for (const entry of files) {
+    const size = Math.max(0, Number(entry.size || 0))
+    if (matchAnyPrefix(entry.path, ['/skills', '/mcp', '/prompts', '/playbooks'])) {
+      groups.skills.count += 1
+      groups.skills.bytes += size
+    } else if (matchAnyPrefix(entry.path, ['/projects', '/docs', '/project-docs', '/team'])) {
+      groups.docs.count += 1
+      groups.docs.bytes += size
+    } else if (matchAnyPrefix(entry.path, ['/memory', '/profile', '/conversations'])) {
+      groups.memory.count += 1
+      groups.memory.bytes += size
+    } else {
+      groups.other.count += 1
+      groups.other.bytes += size
+    }
+  }
+
+  return {
+    ...groups,
+    totalBytes: files.reduce((sum, entry) => sum + Math.max(0, Number(entry.size || 0)), 0),
+    totalCount: files.length,
+  }
+}
+
+function formatInventoryValue(item: { count: number; bytes: number }, locale: string) {
+  if (item.bytes > 0) return formatBytes(item.bytes, locale)
+  return locale === 'zh-CN' ? `${item.count} 项` : `${item.count} items`
+}
+
 export default function InfoPage() {
   const { locale, tx } = useI18n()
   const location = useLocation()
@@ -74,9 +135,11 @@ export default function InfoPage() {
   const [confirmPassword, setConfirmPassword] = useState('')
   const [syncLoading, setSyncLoading] = useState(false)
   const [pushLoading, setPushLoading] = useState(false)
+  const [pullLoading, setPullLoading] = useState(false)
   const [localMode, setLocalMode] = useState(false)
   const [cloudStatus, setCloudStatus] = useState<LocalCloudStatus | null>(null)
   const [lastPush, setLastPush] = useState<LocalCloudPushResponse | null>(null)
+  const [lastPull, setLastPull] = useState<LocalCloudPullResponse | null>(null)
   const [isSignUpMode, setIsSignUpMode] = useState(false)
   const [signupSlug, setSignupSlug] = useState('')
   const [signupDisplayName, setSignupDisplayName] = useState('')
@@ -128,7 +191,7 @@ export default function InfoPage() {
   }, [])
 
   useEffect(() => {
-    if (loading || location.hash !== '#cloud-account') return
+    if (loading || !['#cloud-account', '#sync-account'].includes(location.hash)) return
     const scrollToCloudAccount = () => {
       document.getElementById('cloud-account')?.scrollIntoView({ block: 'start', inline: 'nearest' })
     }
@@ -281,6 +344,7 @@ export default function InfoPage() {
       const status = await api.disconnectLocalCloud()
       setCloudStatus(status)
       setLastPush(null)
+      setLastPull(null)
       setCloudDialogOpen(false)
       setMessage(tx('已解除这台电脑上的官方云账号绑定。', 'Official cloud account disconnected on this computer.'))
     } catch (err: any) {
@@ -291,7 +355,7 @@ export default function InfoPage() {
   }
 
   const handleCloudPush = async () => {
-    if (pushLoading) return
+    if (pushLoading || pullLoading) return
     setPushLoading(true)
     setError('')
     setMessage('')
@@ -317,6 +381,32 @@ export default function InfoPage() {
       setError(err?.message || tx('上传到云端失败。', 'Failed to upload to cloud.'))
     } finally {
       setPushLoading(false)
+    }
+  }
+
+  const handleCloudPull = async () => {
+    if (pullLoading || pushLoading) return
+    setPullLoading(true)
+    setError('')
+    setMessage('')
+    try {
+      const result = await api.pullLocalCloud()
+      setLastPull(result)
+      setCloudStatus(result.status)
+      const imported = result.import_result
+      setMessage(tx(
+        `云端资料已同步到本机：写入 ${imported?.files_written || 0} 个文件、${imported?.memory_imported || 0} 条记忆。`,
+        `Cloud data synced to this device: wrote ${imported?.files_written || 0} files and ${imported?.memory_imported || 0} memories.`,
+      ))
+      await load()
+    } catch (err: any) {
+      try {
+        const status = await api.getLocalCloudStatus()
+        setCloudStatus(status)
+      } catch {}
+      setError(err?.message || tx('从云端同步到本机失败。', 'Failed to sync cloud data to this device.'))
+    } finally {
+      setPullLoading(false)
     }
   }
 
@@ -395,6 +485,65 @@ export default function InfoPage() {
   const cloudQuota = cloudStatus?.quota || null
   const cloudUsagePercent = quotaPercent(cloudStatus)
   const cloudAccountLabel = cloudAccount.email || cloudAccount.display_name || cloudAccount.slug || tx('未连接', 'Not connected')
+  const profileName = values.display_name || userProfile.display_name || cloudAccount.display_name || cloudAccount.email || userProfile.slug || tx('本地用户', 'Local User')
+  const profileInitials = initialsFromName(String(profileName))
+  const accountId = String(cloudAccount.slug || userProfile.slug || cloudAccount.email || (localMode ? 'local-owner' : 'vola-user'))
+  const cloudUpdatedLabel = formatStatusTime(cloudStatus?.updated_at, locale)
+  const localInventory = summarizeLocalInventory(entries)
+  const effectiveStorageUsed = cloudQuota ? Number(cloudQuota.storage_used_bytes || 0) : localInventory.totalBytes
+  const effectiveStorageLimit = cloudQuota ? Number(cloudQuota.effective_storage_quota_bytes || 0) : localInventory.totalBytes
+  const storageBreakdown = [
+    { key: 'skills', label: tx('Skill 与 MCP', 'Skills & MCP'), stat: localInventory.skills },
+    { key: 'docs', label: tx('项目文档', 'Project docs'), stat: localInventory.docs },
+    { key: 'memory', label: tx('Memory/Profile', 'Memory/Profile'), stat: localInventory.memory },
+    { key: 'other', label: tx('其他/日志', 'Other/logs'), stat: localInventory.other },
+  ]
+  const storageSegments = localInventory.totalBytes > 0
+    ? storageBreakdown.map((item) => ({
+        key: item.key,
+        percent: cloudQuota && effectiveStorageLimit > 0
+          ? (item.stat.bytes / localInventory.totalBytes) * cloudUsagePercent
+          : (item.stat.bytes / localInventory.totalBytes) * 100,
+      }))
+    : [{ key: 'skills', percent: cloudUsagePercent }]
+  const activityItems = [
+    {
+      tone: cloudConnected ? 'primary' : 'muted',
+      mark: 'C',
+      title: cloudConnected ? tx('官方云账号已连接', 'Official cloud account connected') : tx('本机离线模式可用', 'Local-only mode available'),
+      time: cloudUpdatedLabel,
+      detail: cloudConnected
+        ? tx(`账号 ${cloudAccountLabel} 可用于云端备份与团队同步。`, `Account ${cloudAccountLabel} can be used for cloud backup and team sync.`)
+        : tx('资料继续保存在本机，需要多人同步时再连接云账号。', 'Data remains local; connect a cloud account when multi-device sync is needed.'),
+    },
+    {
+      tone: lastPush ? 'primary' : 'muted',
+      mark: 'U',
+      title: lastPush ? tx('本机资料上传完成', 'Local upload completed') : tx('等待首次云端上传', 'Waiting for first cloud upload'),
+      time: lastPush ? tx('刚刚', 'Just now') : tx('待执行', 'Pending'),
+      detail: lastPush
+        ? tx(`上传 ${lastPush.bundle_stats.total_files || 0} 个文件，包含 ${lastPush.bundle_stats.memory_items || 0} 条记忆。`, `Uploaded ${lastPush.bundle_stats.total_files || 0} files, including ${lastPush.bundle_stats.memory_items || 0} memories.`)
+        : tx('连接账号后可以把当前 Hub 打包上传到官方云端。', 'After connecting an account, the current Hub can be uploaded to the official cloud.'),
+    },
+    {
+      tone: lastPull ? 'primary' : 'muted',
+      mark: 'D',
+      title: lastPull ? tx('云端资料已同步到本机', 'Cloud data synced locally') : tx('等待首次云端同步到本机', 'Waiting for first cloud download'),
+      time: lastPull ? tx('刚刚', 'Just now') : tx('待执行', 'Pending'),
+      detail: lastPull
+        ? tx(`写入 ${lastPull.import_result?.files_written || 0} 个文件，包含 ${lastPull.import_result?.memory_imported || 0} 条记忆。`, `Wrote ${lastPull.import_result?.files_written || 0} files, including ${lastPull.import_result?.memory_imported || 0} memories.`)
+        : tx('新电脑连接同一云账号后，可以把 Hub 资料同步到本机。', 'After connecting the same cloud account on a new device, sync Hub data locally.'),
+    },
+    {
+      tone: conflicts.length > 0 ? 'warn' : 'muted',
+      mark: 'M',
+      title: conflicts.length > 0 ? tx('有记忆冲突待处理', 'Memory conflicts need review') : tx('Memory 状态正常', 'Memory status is clear'),
+      time: conflicts.length > 0 ? tx(`${conflicts.length} 项`, `${conflicts.length} items`) : tx('已检查', 'Checked'),
+      detail: conflicts.length > 0
+        ? tx('上方的记忆冲突卡片可以选择保留哪一侧内容。', 'Use the memory conflict card above to choose which content to keep.')
+        : tx(`${localInventory.totalCount} 个本机 Hub 文件已纳入索引。`, `${localInventory.totalCount} local Hub files are indexed.`),
+    },
+  ]
 
   return (
     <div className="page profile-page">
@@ -448,86 +597,173 @@ export default function InfoPage() {
       )}
 
       {localMode && (
-        <section id="cloud-account" className="card cloud-sync-card">
-          <div className="card-header">
+        <section id="cloud-account" className="sync-status-section">
+          <div className="sync-status-hero">
             <div>
-              <h3 className="card-title">{tx('云同步与团队协作', 'Cloud Sync & Team Collaboration')}</h3>
+              <span className="sync-status-kicker">{tx('Vola Cloud', 'Vola Cloud')}</span>
+              <h3>{tx('同步与账号状态', 'Sync & account status')}</h3>
+              <p>{tx('管理云端存储、Git 备份入口以及当前工作区资源使用情况。', 'Manage cloud storage, Git backup access, and current workspace usage.')}</p>
             </div>
-            <button className={cloudConnected ? 'btn' : 'btn btn-primary'} type="button" onClick={() => setCloudDialogOpen(true)}>
-              {cloudConnected ? tx('管理云账号', 'Manage cloud account') : tx('连接云账号', 'Connect cloud account')}
-            </button>
+            <div className={cloudConnected ? 'sync-status-pill active' : 'sync-status-pill'}>
+              <span />
+              {cloudConnected ? tx('云账号已连接', 'Cloud connected') : tx('本机离线模式', 'Local-only mode')}
+            </div>
           </div>
-          <div className="card-body cloud-sync-body">
-            <div className="cloud-status-head">
-              <span className="cloud-status-icon">C</span>
-              <div>
-                <div className="cloud-status-title">
-                  {cloudConnected ? tx('已连接官方云账号', 'Official Cloud Connected') : tx('未连接云账号', 'Cloud account not connected')}
-                </div>
-                <div className="cloud-status-subtitle">
-                  {cloudConnected
-                    ? tx(`账号：${cloudAccountLabel}`, `Account: ${cloudAccountLabel}`)
-                    : tx('本机资料可以继续离线使用。', 'Local data remains available offline.')}
-                </div>
-              </div>
-            </div>
-            {cloudConnected ? (
-              <>
-                <div className="cloud-quota-panel">
-                  <div className="cloud-quota-row">
-                    <span>{tx('官方云额度', 'Cloud quota')}</span>
-                    <strong>
-                      {cloudQuota
-                        ? `${formatBytes(cloudQuota.storage_used_bytes, locale)} / ${formatBytes(cloudQuota.effective_storage_quota_bytes, locale)}`
-                        : tx('等待云端返回', 'Waiting for cloud')}
-                    </strong>
-                  </div>
-                  <div className="cloud-quota-bar" aria-hidden="true">
-                    <div className="cloud-quota-fill" style={{ width: `${cloudUsagePercent}%` }} />
-                  </div>
-                  <div className="cloud-quota-meta">
-                    <span>{cloudStatus?.api_base || ''}</span>
-                    <span>{cloudQuota ? `${cloudUsagePercent.toFixed(cloudUsagePercent >= 10 ? 0 : 1)}%` : ''}</span>
-                  </div>
-                </div>
-                {lastPush && (
-                  <div className="cloud-push-summary">
-                    <strong>{tx('上次上传', 'Last upload')}</strong>
-                    <span>
-                      {lastPush.import_result ? tx(
-                        `上传 ${lastPush.bundle_stats.total_files || 0} 个文件，导入 ${lastPush.import_result.files_written || 0} 个文件、${lastPush.import_result.memory_imported || 0} 条记忆。`,
-                        `Uploaded ${lastPush.bundle_stats.total_files || 0} files, imported ${lastPush.import_result.files_written || 0} files and ${lastPush.import_result.memory_imported || 0} memories.`
-                      ) : tx(
-                        `上传 ${lastPush.bundle_stats.total_files || 0} 个文件，云端用量已变化，导入明细等待确认。`,
-                        `Uploaded ${lastPush.bundle_stats.total_files || 0} files. Cloud usage changed; import details are pending confirmation.`
-                      )}
+
+          <div className="sync-status-grid">
+            <div className="sync-status-stack">
+              <article className="sync-panel sync-account-panel">
+                <div className="sync-account-head">
+                  <div className="sync-avatar">{profileInitials}</div>
+                  <div>
+                    <h4>{profileName}</h4>
+                    <span className={cloudConnected ? 'sync-plan-badge active' : 'sync-plan-badge'}>
+                      {cloudConnected ? tx('Cloud 账号', 'Cloud account') : tx('本地空间', 'Local workspace')}
                     </span>
                   </div>
-                )}
-
-                {cloudStatus?.error && <div className="alert alert-warn">{cloudStatus.error}</div>}
-
-                <div className="page-actions">
-                  <button className="btn btn-primary" type="button" onClick={() => { void handleCloudPush() }} disabled={pushLoading || syncLoading}>
-                    {pushLoading ? tx('上传中...', 'Uploading...') : tx('上传本机资料到云端', 'Upload Local Data')}
+                </div>
+                <div className="sync-panel-divider" />
+                <div className="sync-account-meta">
+                  <span>{tx('账户 ID', 'Account ID')}</span>
+                  <strong>{accountId}</strong>
+                  <span>{tx('最近状态', 'Last status')}</span>
+                  <strong>{cloudConnected ? cloudUpdatedLabel : tx('仅本机可用', 'Local only')}</strong>
+                </div>
+                <div className="sync-account-actions">
+                  <button className="btn btn-outline" type="button" onClick={() => setProfileDialogOpen(true)}>
+                    {tx('编辑个人资料', 'Edit profile')}
                   </button>
-                  <button className="btn btn-danger" type="button" onClick={handleCloudLogout} disabled={syncLoading || pushLoading}>
-                    {syncLoading ? tx('解除绑定中...', 'Disconnecting...') : tx('解除云账号绑定', 'Disconnect')}
+                  <button className={cloudConnected ? 'btn' : 'btn btn-primary'} type="button" onClick={() => setCloudDialogOpen(true)}>
+                    {cloudConnected ? tx('管理云账号', 'Manage cloud account') : tx('连接云账号', 'Connect cloud account')}
                   </button>
                 </div>
-              </>
-            ) : (
-              <>
-                {cloudStatus?.error && <div className="alert alert-warn">{cloudStatus.error}</div>}
-                <div className="cloud-compact-panel">
-                  <span>{tx('需要多人同步时，打开连接窗口即可。', 'Open the connection dialog when multi-device or team sync is needed.')}</span>
+              </article>
+
+              <article className="sync-panel">
+                <div className="sync-panel-title-row">
+                  <h4>{tx('连接状态', 'Connection status')}</h4>
+                </div>
+                <div className="sync-connection-list">
+                  <button className="sync-connection-row" type="button" onClick={() => setCloudDialogOpen(true)}>
+                    <span className="sync-connection-icon">C</span>
+                    <span className="sync-connection-copy">
+                      <strong>{tx('云端同步', 'Cloud sync')}</strong>
+                      <small>{cloudConnected ? tx(`Vola Cloud · ${cloudAccountLabel}`, `Vola Cloud · ${cloudAccountLabel}`) : tx('尚未连接云账号', 'Cloud account not connected')}</small>
+                    </span>
+                    <span className={cloudConnected ? 'sync-switch on' : 'sync-switch'} aria-hidden="true"><span /></span>
+                  </button>
+                  <Link className="sync-connection-row" to="/sync-backup">
+                    <span className="sync-connection-icon secondary">G</span>
+                    <span className="sync-connection-copy">
+                      <strong>{tx('Git 备份', 'Git backup')}</strong>
+                      <small>{tx('管理本地代码库与远端备份设置', 'Manage local repository and remote backup settings')}</small>
+                    </span>
+                    <span className="sync-row-action">{tx('打开', 'Open')}</span>
+                  </Link>
+                </div>
+              </article>
+            </div>
+
+            <div className="sync-status-stack sync-status-main">
+              <article className="sync-panel sync-storage-panel">
+                <div className="sync-storage-head">
+                  <div>
+                    <h4>{tx('存储容量使用情况', 'Storage capacity usage')}</h4>
+                    <p>{cloudQuota ? tx('云端工作区总配额', 'Cloud workspace quota') : tx('本机 Hub 文件估算', 'Estimated from local Hub files')}</p>
+                  </div>
+                  <div className="sync-storage-number">
+                    <strong>{formatBytes(effectiveStorageUsed, locale)}</strong>
+                    <span>{effectiveStorageLimit > 0 ? `/ ${formatBytes(effectiveStorageLimit, locale)}` : tx('未返回配额', 'Quota unavailable')}</span>
+                  </div>
+                </div>
+                <div className="sync-storage-bar" aria-hidden="true">
+                  {storageSegments.map((segment) => (
+                    <span
+                      key={segment.key}
+                      className={`sync-storage-segment is-${segment.key}`}
+                      style={{ width: `${Math.min(100, Math.max(segment.percent > 0 ? 2 : 0, segment.percent))}%` }}
+                    />
+                  ))}
+                </div>
+                <div className="sync-storage-breakdown">
+                  {storageBreakdown.map((item) => (
+                    <div key={item.key} className="sync-storage-item">
+                      <span className={`sync-storage-dot is-${item.key}`} />
+                      <span>{item.label}</span>
+                      <strong>{formatInventoryValue(item.stat, locale)}</strong>
+                    </div>
+                  ))}
+                </div>
+              </article>
+
+              <article className="sync-panel sync-activity-panel">
+                <div className="sync-panel-title-row">
+                  <h4>{tx('最近同步活动', 'Recent sync activity')}</h4>
+                  <button className="sync-text-button" type="button" onClick={() => { void load() }}>
+                    {tx('刷新状态', 'Refresh')}
+                  </button>
+                </div>
+                <div className="sync-activity-list">
+                  {activityItems.map((item) => (
+                    <div key={item.title} className="sync-activity-item">
+                      <span className={`sync-activity-mark is-${item.tone}`}>{item.mark}</span>
+                      <span>
+                        <strong>{item.title}</strong>
+                        <small>{item.detail}</small>
+                      </span>
+                      <em>{item.time}</em>
+                    </div>
+                  ))}
+                </div>
+              </article>
+
+              {cloudStatus?.error && <div className="alert alert-warn">{cloudStatus.error}</div>}
+
+              <div className="sync-status-actions">
+                {cloudConnected ? (
+                  <>
+                    <button className="btn btn-primary" type="button" onClick={() => { void handleCloudPush() }} disabled={pushLoading || pullLoading || syncLoading}>
+                      {pushLoading ? tx('上传中...', 'Uploading...') : tx('上传本机资料到云端', 'Upload local data')}
+                    </button>
+                    <button className="btn" type="button" onClick={() => { void handleCloudPull() }} disabled={pullLoading || pushLoading || syncLoading}>
+                      {pullLoading ? tx('同步中...', 'Syncing...') : tx('从云端同步到本机', 'Sync cloud data locally')}
+                    </button>
+                    <button className="btn btn-danger" type="button" onClick={handleCloudLogout} disabled={syncLoading || pushLoading || pullLoading}>
+                      {syncLoading ? tx('解除绑定中...', 'Disconnecting...') : tx('解除云账号绑定', 'Disconnect')}
+                    </button>
+                  </>
+                ) : (
                   <button className="btn btn-primary" type="button" onClick={() => setCloudDialogOpen(true)}>
                     {tx('连接云账号', 'Connect cloud account')}
                   </button>
-                </div>
-              </>
-            )}
+                )}
+              </div>
+            </div>
           </div>
+
+          {lastPush && (
+            <div className="cloud-push-summary sync-status-upload-summary">
+              <strong>{tx('上次上传', 'Last upload')}</strong>
+              <span>
+                {lastPush.import_result ? tx(
+                  `上传 ${lastPush.bundle_stats.total_files || 0} 个文件，导入 ${lastPush.import_result.files_written || 0} 个文件、${lastPush.import_result.memory_imported || 0} 条记忆。`,
+                  `Uploaded ${lastPush.bundle_stats.total_files || 0} files, imported ${lastPush.import_result.files_written || 0} files and ${lastPush.import_result.memory_imported || 0} memories.`
+                ) : tx(
+                  `上传 ${lastPush.bundle_stats.total_files || 0} 个文件，云端用量已变化，导入明细等待确认。`,
+                  `Uploaded ${lastPush.bundle_stats.total_files || 0} files. Cloud usage changed; import details are pending confirmation.`
+                )}
+              </span>
+            </div>
+          )}
+          {lastPull && (
+            <div className="cloud-push-summary sync-status-upload-summary">
+              <strong>{tx('上次同步到本机', 'Last local sync')}</strong>
+              <span>{tx(
+                `从云端读取 ${lastPull.bundle_stats.total_files || 0} 个文件，写入 ${lastPull.import_result?.files_written || 0} 个文件、${lastPull.import_result?.memory_imported || 0} 条记忆。`,
+                `Read ${lastPull.bundle_stats.total_files || 0} cloud files and wrote ${lastPull.import_result?.files_written || 0} files and ${lastPull.import_result?.memory_imported || 0} memories locally.`
+              )}</span>
+            </div>
+          )}
         </section>
       )}
 
@@ -767,7 +1003,7 @@ export default function InfoPage() {
                 </div>
                 <div className="modal-actions">
                   <button className="btn" type="button" onClick={() => setCloudDialogOpen(false)}>{tx('关闭', 'Close')}</button>
-                  <button className="btn btn-danger" type="button" onClick={handleCloudLogout} disabled={syncLoading || pushLoading}>
+                  <button className="btn btn-danger" type="button" onClick={handleCloudLogout} disabled={syncLoading || pushLoading || pullLoading}>
                     {syncLoading ? tx('解除绑定中...', 'Disconnecting...') : tx('解除绑定', 'Disconnect')}
                   </button>
                 </div>

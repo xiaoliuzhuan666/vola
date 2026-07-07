@@ -260,6 +260,9 @@ func (s *Service) writeFileTreeDir(ctx context.Context, userID uuid.UUID, rootPa
 }
 
 func (s *Service) writeFileTreeEntry(ctx context.Context, userID uuid.UUID, rootPath string, entry models.FileTreeEntry) error {
+	if shouldSkipGitMirrorEntry(entry) {
+		return nil
+	}
 	relativePath := strings.TrimPrefix(hubpath.NormalizePublic(entry.Path), "/")
 	if relativePath == "" {
 		return nil
@@ -282,6 +285,21 @@ func (s *Service) writeFileTreeEntry(ctx context.Context, userID uuid.UUID, root
 		return err
 	}
 	return nil
+}
+
+func shouldSkipGitMirrorEntry(entry models.FileTreeEntry) bool {
+	if len(entry.Metadata) == 0 {
+		return false
+	}
+	if value, ok := entry.Metadata["exclude_from_git"].(bool); ok && value {
+		return true
+	}
+	if channel, ok := entry.Metadata["sync_channel"].(string); ok && strings.TrimSpace(strings.ToLower(channel)) == "vola-cloud" {
+		if source, _ := entry.Metadata["source"].(string); strings.TrimSpace(strings.ToLower(source)) == "local-document-library" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveMirrorRoot(outputRoot string) (string, error) {

@@ -24,6 +24,7 @@ const GrowthProposalsPage = lazy(() => import('./pages/GrowthProposalsPage'))
 const ClaudeImportPage = lazy(() => import('./pages/ClaudeImportPage'))
 const SystemSettingsPage = lazy(() => import('./pages/SystemSettingsPage'))
 const TeamLibraryPage = lazy(() => import('./pages/TeamLibraryPage'))
+const AssetWorkspacePage = lazy(() => import('./pages/AssetWorkspacePage'))
 const SyncLoginPage = lazy(() => import('./pages/SyncLoginPage'))
 const SkillsImportPage = lazy(() => import('./pages/SkillsImportPage'))
 const GitMirrorPage = lazy(() => import('./pages/GitMirrorPage'))
@@ -261,7 +262,6 @@ function LegacyDataFilesRedirect() {
 
 function App() {
   const [user, setUser] = useState<any>(null)
-  const [connectionCount, setConnectionCount] = useState<number | null>(null)
   const [publicConfig, setPublicConfig] = useState<PublicConfig>({})
   const [loading, setLoading] = useState(true)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
@@ -275,7 +275,6 @@ function App() {
   const location = useLocation()
   const systemSettingsEnabled = !!publicConfig?.system_settings_enabled
   const localMode = !!publicConfig?.local_mode
-  const desktopConsoleHome = isTauri && localMode
   const publicRegistrationEnabled = publicConfig?.public_registration_enabled !== false
   const currentUser = user || null
   const currentUserName = userDisplayName(currentUser, localMode, tx)
@@ -338,7 +337,7 @@ function App() {
 
   const currentUserInitial = currentUserName.slice(0, 1).toUpperCase()
   const importsHomePath = localMode ? '/imports/local-apps' : '/imports/claude-export'
-  const homePath = desktopConsoleHome ? '/codex-console' : '/'
+  const homePath = '/'
 
   const checkAuth = useCallback(async () => {
     const clearAuthParamsFromURL = () => {
@@ -478,7 +477,7 @@ function App() {
     if (!currentUser) return
     const path = location.pathname
     const pageParams = new URLSearchParams(location.search)
-    const isProjectDocsPage = path.startsWith('/codex-console') && pageParams.get('view') === 'context_index'
+    const isProjectDocsPage = path.startsWith('/project-docs') || (path.startsWith('/codex-console') && pageParams.get('view') === 'context_index')
     const pageTitle =
       path === '/' ? 'Home' :
       path.startsWith('/plan') ? 'Get Started' :
@@ -490,6 +489,7 @@ function App() {
       path.startsWith('/settings/security') ? 'System Settings' :
       path.startsWith('/settings/profile') || path.startsWith('/info') ? 'My Profile' :
       path.startsWith('/team') ? 'Team AI Library' :
+      path.startsWith('/assets') ? 'Assets' :
       path.startsWith('/cli') ? 'Command Line Tools' :
       isProjectDocsPage ? 'Project Docs' :
       path.startsWith('/codex-console') ? 'Codex Console' :
@@ -500,35 +500,12 @@ function App() {
       path.startsWith('/memory') ? 'Memory' :
       path.startsWith('/growth-proposals') ? 'Growth Proposals' :
       path.startsWith('/skills') ? 'Skills' :
+      path.startsWith('/mcp-hub') ? 'MCP Hub' :
       path.startsWith('/imports/local-apps') || path.startsWith('/imports/claude') || path.startsWith('/imports/codex') ? 'Local App Data Import' :
       path.startsWith('/imports') ? 'Data Imports' :
       PRODUCT_NAME
     document.title = pageTitle === PRODUCT_NAME ? PRODUCT_NAME : `${pageTitle} — ${PRODUCT_NAME}`
   }, [location.pathname, location.search, currentUser])
-
-  useEffect(() => {
-    if (!currentUser) {
-      setConnectionCount(null)
-      return
-    }
-    let active = true
-    const fetchConnections = async () => {
-      try {
-        const conns = await api.getConnections()
-        if (active) setConnectionCount(conns.length)
-      } catch {
-        if (active) setConnectionCount(0)
-      }
-    }
-    void fetchConnections()
-    const timer = setInterval(() => {
-      void fetchConnections()
-    }, 15000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [currentUser])
 
   useEffect(() => {
     setUserMenuOpen(false)
@@ -674,10 +651,14 @@ function App() {
   const showGitHubBackup = localMode || !!publicConfig?.github_enabled || !!publicConfig?.github_app_enabled
   const contextIndexParams = new URLSearchParams(location.search)
   const isContextIndexRoute =
-    location.pathname.startsWith('/codex-console') &&
-    contextIndexParams.get('view') === 'context_index'
-  const isMcpRoute = location.pathname.startsWith('/mcp-hub') || location.pathname.startsWith('/setup/mcp')
+    location.pathname.startsWith('/project-docs') ||
+    (location.pathname.startsWith('/codex-console') &&
+    contextIndexParams.get('view') === 'context_index')
+  const isAssetsWorkspaceRoute = location.pathname.startsWith('/assets')
+  const isSkillsRoute = location.pathname.startsWith('/skills')
+  const isMcpHubRoute = location.pathname.startsWith('/mcp-hub')
   const isMoreNavRoute =
+    location.pathname.startsWith('/assets') ||
     location.pathname.startsWith('/imports') ||
     location.pathname.startsWith('/memory') ||
     location.pathname.startsWith('/growth-proposals') ||
@@ -687,7 +668,7 @@ function App() {
     location.pathname.startsWith('/settings/developer-access') ||
     location.pathname.startsWith('/settings/developer') ||
     location.pathname.startsWith('/cli') ||
-    (location.pathname.startsWith('/codex-console') && !desktopConsoleHome) ||
+    location.pathname.startsWith('/codex-console') ||
     location.pathname.startsWith('/settings/security')
   const isSyncLoginRoute = location.pathname === '/sync/login'
   const isLegacySyncLoginRoute =
@@ -713,80 +694,67 @@ function App() {
         </div>
 
         <nav className="sidebar-nav">
-          <div className="sidebar-group-header">{tx('常用', 'Main')}</div>
+          <div className="sidebar-group-header">{tx('核心', 'Core')}</div>
 
           <NavLink to={homePath} end className={({ isActive }) => isActive && !isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="home" />
-            <span>{desktopConsoleHome ? 'Codex Console' : tx('今日概览', 'Today')}</span>
+            <span>{tx('工作台', 'Workbench')}</span>
           </NavLink>
 
-          <NavLink to="/skills" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
+          <NavLink to="/skills" className={() => isSkillsRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="skills" />
-            <span>Skill</span>
+            <span>{tx('Skill', 'Skills')}</span>
           </NavLink>
 
-          <NavLink to={localMode ? '/mcp-hub' : '/setup/mcp'} className={() => isMcpRoute ? 'nav-item active' : 'nav-item'}>
+          <NavLink to="/mcp-hub" className={() => isMcpHubRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="mcp" />
             <span>MCP</span>
-            {connectionCount !== null && (
-              connectionCount > 0 ? (
-                <span className="nav-item-badge badge-online" title={tx('AI 已就绪', 'AI Connected')}>
-                  {tx('已连', 'Linked')}
-                </span>
-              ) : (
-                <span className="nav-item-badge badge-offline" title={tx('未连接 AI', 'No AI Connected')}>
-                  {tx('未连', 'Offline')}
-                </span>
-              )
-            )}
           </NavLink>
+
+          {localMode && (
+            <NavLink to="/project-docs" className={() => isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
+              <NavIcon name="memory" />
+              <span>{tx('项目文档', 'Project Docs')}</span>
+            </NavLink>
+          )}
 
           <NavLink to="/team" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="team" />
             <span>{tx('团队', 'Team')}</span>
           </NavLink>
 
-          {localMode && (
-            <NavLink to="/codex-console?view=context_index" className={() => isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="memory" />
-              <span>{tx('项目文档', 'Project Docs')}</span>
-            </NavLink>
-          )}
-
           <div className="sidebar-divider" />
+          <div className="sidebar-group-header is-secondary">{tx('辅助', 'Support')}</div>
           <div className="nav-group">
             <details open={isMoreNavRoute || undefined}>
               <summary className={isMoreNavRoute ? 'nav-item nav-item-button group-active' : 'nav-item nav-item-button'}>
                 <NavIcon name="settings" />
-                <span>{tx('更多', 'More')}</span>
+                <span>{tx('设置与导入', 'Settings')}</span>
                 <span className="nav-group-caret">›</span>
               </summary>
               <div className="nav-submenu">
+                <NavLink to="/assets" className={() => isAssetsWorkspaceRoute ? 'nav-subitem active' : 'nav-subitem'}>
+                  {tx('资产总览', 'Asset workspace')}
+                </NavLink>
                 {localMode && (
                   <NavLink to={importsHomePath} className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
                     {tx('导入资料', 'Import Data')}
                   </NavLink>
                 )}
-                <NavLink to="/memory" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('记忆', 'Memory')}
-                </NavLink>
-                <NavLink to="/growth-proposals" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('优化建议', 'Suggestions')}
-                </NavLink>
                 {localMode && (
                   <NavLink to="/settings/profile#cloud-account" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('云端账号', 'Cloud Account')}
+                    {tx('同步与账号', 'Sync & Account')}
                   </NavLink>
                 )}
                 {showGitHubBackup && (
                   <NavLink to="/sync-backup" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('GitHub 备份', 'GitHub Backup')}
+                    {tx('备份与同步', 'Backup & Sync')}
                   </NavLink>
                 )}
                 <NavLink to="/cli" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
                   {tx('命令行工具', 'Command Line')}
                 </NavLink>
-                {localMode && !desktopConsoleHome && (
+                {localMode && (
                   <NavLink to="/codex-console" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
                     Codex Console
                   </NavLink>
@@ -797,7 +765,7 @@ function App() {
                   </NavLink>
                 )}
                 <NavLink to="/settings/developer-access" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('开发者访问', 'Developer Access')}
+                  {tx('Token 与 API', 'Tokens & API')}
                 </NavLink>
               </div>
             </details>
@@ -827,6 +795,11 @@ function App() {
                   {tx('个人资料', 'Profile')}
                 </NavLink>
                 {localMode && (
+                  <NavLink to="/settings/profile#cloud-account" role="menuitem" onClick={() => setUserMenuOpen(false)}>
+                    {tx('同步与账号', 'Sync & Account')}
+                  </NavLink>
+                )}
+                {localMode && (
                   <button type="button" role="menuitem" onClick={() => { setWorkspaceModalOpen(true); setUserMenuOpen(false); }}>
                     {tx('切换空间', 'Switch Workspace')}
                   </button>
@@ -844,7 +817,7 @@ function App() {
         <RouteErrorBoundary key={location.pathname} fallback={routeErrorFallback}>
         <Suspense fallback={routeFallback}>
           <Routes>
-            <Route path="/" element={desktopConsoleHome ? <Navigate to="/codex-console" replace /> : <DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} />} />
+            <Route path="/" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} />} />
             <Route path="/plan" element={<Navigate to="/onboarding" replace />} />
             <Route path="/onboarding" element={<Navigate to="/setup/mcp" replace />} />
             <Route path="/onboarding/:platform" element={<LegacyOnboardingRedirect />} />
@@ -859,9 +832,11 @@ function App() {
             <Route path="/settings/developer-access" element={<DeveloperAccessPage />} />
             <Route path="/settings/security" element={systemSettingsEnabled ? <SystemSettingsPage /> : <Navigate to="/settings/profile" replace />} />
             <Route path="/settings/developer" element={<Navigate to="/settings/developer-access" replace />} />
+            <Route path="/assets" element={<AssetWorkspacePage />} />
             <Route path="/team" element={<TeamLibraryPage />} />
             <Route path="/cli" element={<CommandLineToolsPage />} />
             <Route path="/codex-console" element={localMode ? <CodexConsolePage /> : <Navigate to="/" replace />} />
+            <Route path="/project-docs" element={localMode ? <CodexConsolePage /> : <Navigate to="/" replace />} />
             <Route path="/mcp-hub" element={<McpHubPage />} />
             <Route path="/command-line-tools" element={<Navigate to="/cli" replace />} />
 
@@ -924,70 +899,72 @@ function App() {
         </RouteErrorBoundary>
       </main>
       {workspaceModalOpen && (
-        <div className="modal-backdrop" onClick={() => setWorkspaceModalOpen(false)}>
-          <div className="modal-container workspace-modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{tx('切换工作空间', 'Switch Workspace')}</h3>
-              <button className="modal-close-btn" onClick={() => setWorkspaceModalOpen(false)}>×</button>
+        <div className="materials-modal-backdrop workspace-modal-backdrop" onClick={() => setWorkspaceModalOpen(false)}>
+          <div
+            className="materials-modal app-modal workspace-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="workspace-modal-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="app-modal-head">
+              <div>
+                <div className="app-modal-kicker">{tx('工作空间', 'Workspace')}</div>
+                <h3 id="workspace-modal-title">{tx('切换工作空间', 'Switch Workspace')}</h3>
+                <p>{tx('选择要在本地激活的团队或个人工作空间。切换后，团队资料和本机同步目标会跟着变化。', 'Select the team or personal workspace to activate locally. Team data and local sync targets follow the active workspace.')}</p>
+              </div>
+              <button className="modal-icon-btn" type="button" aria-label={tx('关闭', 'Close')} onClick={() => setWorkspaceModalOpen(false)}>×</button>
             </div>
-            <div className="modal-body">
-              <p className="modal-desc">{tx('选择要在本地激活的团队或个人工作空间：', 'Select the team or personal workspace to activate locally:')}</p>
-              <div className="workspace-list">
-                {/* 个人空间 */}
-                <div
-                  className={`workspace-item ${!selectedTeamID ? 'active' : ''}`}
-                  onClick={() => setSelectedTeamID('')}
-                >
-                  <div className="workspace-icon personal-icon">👤</div>
-                  <div className="workspace-info">
-                    <div className="workspace-name">{tx('个人空间', 'Personal Workspace')}</div>
-                    <div className="workspace-role">{tx('默认空间', 'Default')}</div>
-                  </div>
-                  <div className="workspace-radio">
+            <div className="workspace-list" role="radiogroup" aria-label={tx('工作空间列表', 'Workspace list')}>
+              <label className={`workspace-item ${!selectedTeamID ? 'active' : ''}`}>
+                <span className="materials-tile-icon icon-folder workspace-icon personal-icon" aria-hidden="true" />
+                <span className="workspace-info">
+                  <span className="workspace-name">{tx('个人空间', 'Personal Workspace')}</span>
+                  <span className="workspace-role">{tx('默认空间', 'Default')}</span>
+                </span>
+                <span className="workspace-radio">
+                  <input
+                    type="radio"
+                    name="workspace-selector"
+                    checked={!selectedTeamID}
+                    onChange={() => setSelectedTeamID('')}
+                  />
+                </span>
+              </label>
+
+              {teams.map((t: any) => (
+                <label key={t.id} className={`workspace-item ${selectedTeamID === t.id ? 'active' : ''}`}>
+                  <span className="materials-tile-icon icon-stack workspace-icon team-icon" aria-hidden="true" />
+                  <span className="workspace-info">
+                    <span className="workspace-name">{t.name}</span>
+                    <span className="workspace-role">
+                      {t.role === 'owner' ? tx('所有者', 'Owner') :
+                       t.role === 'admin' ? tx('管理员', 'Admin') :
+                       t.role === 'member' ? tx('成员', 'Member') :
+                       tx('观察员', 'Viewer')}
+                    </span>
+                  </span>
+                  <span className="workspace-radio">
                     <input
                       type="radio"
-                      checked={!selectedTeamID}
-                      onChange={() => setSelectedTeamID('')}
+                      name="workspace-selector"
+                      checked={selectedTeamID === t.id}
+                      onChange={() => setSelectedTeamID(t.id)}
                     />
-                  </div>
-                </div>
-
-                {/* 团队空间列表 */}
-                {teams.map((t: any) => (
-                  <div
-                    key={t.id}
-                    className={`workspace-item ${selectedTeamID === t.id ? 'active' : ''}`}
-                    onClick={() => setSelectedTeamID(t.id)}
-                  >
-                    <div className="workspace-icon team-icon">👥</div>
-                    <div className="workspace-info">
-                      <div className="workspace-name">{t.name}</div>
-                      <div className="workspace-role">
-                        {t.role === 'owner' ? tx('所有者', 'Owner') :
-                         t.role === 'admin' ? tx('管理员', 'Admin') :
-                         t.role === 'member' ? tx('成员', 'Member') :
-                         tx('观察员', 'Viewer')}
-                      </div>
-                    </div>
-                    <div className="workspace-radio">
-                      <input
-                        type="radio"
-                        checked={selectedTeamID === t.id}
-                        onChange={() => setSelectedTeamID(t.id)}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  </span>
+                </label>
+              ))}
             </div>
-            <div className="modal-footer">
+            <div className="modal-actions workspace-modal-actions">
               <button
+                type="button"
                 className="btn btn-secondary"
                 onClick={() => setWorkspaceModalOpen(false)}
               >
                 {tx('取消', 'Cancel')}
               </button>
               <button
+                type="button"
                 className="btn btn-primary"
                 onClick={handleConfirmWorkspaceSwitch}
               >

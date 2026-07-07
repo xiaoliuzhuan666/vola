@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	bundleModeMerge  = "merge"
-	bundleModeMirror = "mirror"
+	bundleModeMerge             = "merge"
+	bundleModeMirror            = "mirror"
+	bundlePrivateDocumentPrefix = "/projects/private-doc-library"
 )
 
 type validatedBundleBlob struct {
@@ -41,6 +42,14 @@ type validatedBundleMemoryItem struct {
 	source    string
 	createdAt time.Time
 	expiresAt *time.Time
+}
+
+type validatedBundleDocumentFile struct {
+	path        string
+	content     string
+	contentType string
+	kind        string
+	metadata    map[string]interface{}
 }
 
 func normalizeBundleMode(mode string) string {
@@ -165,6 +174,41 @@ func (s *ImportService) ImportBundle(ctx context.Context, userID uuid.UUID, bund
 	}
 	sort.Strings(skillNames)
 
+	validatedDocuments := make([]validatedBundleDocumentFile, 0, len(bundle.Documents))
+	documentPaths := make([]string, 0, len(bundle.Documents))
+	declaredDocumentPaths := make(map[string]struct{}, len(bundle.Documents))
+	for rawPath, doc := range bundle.Documents {
+		cleanPath, err := cleanBundleDocumentPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := declaredDocumentPaths[cleanPath]; exists {
+			return nil, fmt.Errorf("import.ImportBundle: duplicate document %q", cleanPath)
+		}
+		contentType := strings.TrimSpace(doc.ContentType)
+		if contentType == "" {
+			contentType = contentTypeFromExt(cleanPath)
+		}
+		kind := strings.TrimSpace(doc.Kind)
+		if kind == "" {
+			kind = "project_file"
+		}
+		metadata := cloneMetadataMap(doc.Metadata)
+		if EntrySourceFromMetadata(metadata) == "" {
+			metadata = WithSourceMetadata(metadata, firstNonEmpty(bundle.Source, "bundle-import"))
+		}
+		validatedDocuments = append(validatedDocuments, validatedBundleDocumentFile{
+			path:        cleanPath,
+			content:     doc.Content,
+			contentType: contentType,
+			kind:        kind,
+			metadata:    metadata,
+		})
+		documentPaths = append(documentPaths, cleanPath)
+		declaredDocumentPaths[cleanPath] = struct{}{}
+	}
+	sort.Strings(documentPaths)
+
 	for category, content := range normalizedProfile {
 		if err := s.memory.UpsertProfile(ctx, userID, category, content, "bundle-import"); err != nil {
 			return nil, err
@@ -234,6 +278,44 @@ func (s *ImportService) ImportBundle(ctx context.Context, userID uuid.UUID, bund
 		}
 
 		result.SkillsWritten++
+	}
+
+	documentByPath := make(map[string]validatedBundleDocumentFile, len(validatedDocuments))
+	for _, doc := range validatedDocuments {
+		documentByPath[doc.path] = doc
+	}
+	for _, docPath := range documentPaths {
+		doc := documentByPath[docPath]
+		if _, err := s.fileTree.WriteEntry(ctx, userID, doc.path, doc.content, doc.contentType, models.FileTreeWriteOptions{
+			Kind:          doc.kind,
+			Metadata:      doc.metadata,
+			MinTrustLevel: models.TrustLevelWork,
+		}); err != nil {
+			return nil, err
+		}
+		result.FilesWritten++
+	}
+
+	if mode == bundleModeMirror && len(bundle.Documents) > 0 {
+		snapshot, err := s.fileTree.Snapshot(ctx, userID, bundlePrivateDocumentPrefix, models.TrustLevelFull)
+		if err != nil && !errors.Is(err, ErrEntryNotFound) {
+			return nil, err
+		}
+		if snapshot != nil {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if _, ok := declaredDocumentPaths[publicPath]; ok {
+					continue
+				}
+				if err := s.fileTree.Delete(ctx, userID, entry.Path); err != nil {
+					return nil, err
+				}
+				result.FilesDeleted++
+			}
+		}
 	}
 
 	return result, nil
@@ -396,6 +478,7 @@ func (s *ExportService) ExportBundle(ctx context.Context, userID uuid.UUID) (*mo
 		Profile:   map[string]string{},
 		Skills:    map[string]models.BundleSkill{},
 		Memory:    []models.BundleMemoryItem{},
+		Documents: map[string]models.BundleDocumentFile{},
 	}
 
 	if s.Memory != nil {
@@ -476,6 +559,40 @@ func (s *ExportService) ExportBundle(ctx context.Context, userID uuid.UUID) (*mo
 		}
 	}
 
+	if s.FileTree != nil {
+		snapshot, err := s.FileTree.Snapshot(ctx, userID, bundlePrivateDocumentPrefix, models.TrustLevelFull)
+		if err != nil && !errors.Is(err, ErrEntryNotFound) {
+			return nil, err
+		}
+		if snapshot != nil {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if _, ok, err := s.FileTree.ReadBlobByEntryID(ctx, entry.ID); err != nil {
+					return nil, err
+				} else if ok {
+					continue
+				}
+				metadata := cloneMetadataMap(entry.Metadata)
+				if _, ok := metadata["sync_channel"]; !ok {
+					metadata["sync_channel"] = "vola-cloud"
+				}
+				if _, ok := metadata["exclude_from_git"]; !ok {
+					metadata["exclude_from_git"] = true
+				}
+				bundle.Documents[publicPath] = models.BundleDocumentFile{
+					Content:     entry.Content,
+					ContentType: entry.ContentType,
+					Kind:        entry.Kind,
+					Metadata:    metadata,
+				}
+			}
+		}
+	}
+
+	bundle.Stats = recalculateBundleStats(*bundle)
 	bundle.Stats.TotalSkills = len(bundle.Skills)
 	return bundle, nil
 }
@@ -694,6 +811,30 @@ func cleanBundleRelativePath(relPath string) (string, error) {
 		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
 	return cleaned, nil
+}
+
+func cleanBundleDocumentPath(rawPath string) (string, error) {
+	publicPath := hubpath.NormalizePublic(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
+	prefix := strings.TrimSuffix(bundlePrivateDocumentPrefix, "/") + "/"
+	if publicPath == bundlePrivateDocumentPrefix || !strings.HasPrefix(publicPath, prefix) {
+		return "", fmt.Errorf("import.ImportBundle: document path %q must be under %s", rawPath, bundlePrivateDocumentPrefix)
+	}
+	cleaned := path.Clean(publicPath)
+	if cleaned == "." || cleaned == "/" || strings.Contains(cleaned, "/../") {
+		return "", fmt.Errorf("import.ImportBundle: invalid document path %q", rawPath)
+	}
+	return cleaned, nil
+}
+
+func cloneMetadataMap(meta map[string]interface{}) map[string]interface{} {
+	if len(meta) == 0 {
+		return map[string]interface{}{}
+	}
+	cloned := make(map[string]interface{}, len(meta))
+	for key, value := range meta {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func decodeBundleBlob(relPath string, blob models.BundleBlobFile) ([]byte, string, error) {

@@ -130,6 +130,48 @@ func TestSyncActiveMirrorAutoPushLocalCredentials(t *testing.T) {
 	}
 }
 
+func TestSyncActiveMirrorSkipsLocalDocumentLibraryEntriesMarkedCloudOnly(t *testing.T) {
+	ctx := context.Background()
+	store, svc, userID := newAutomationTestService(t)
+
+	if _, err := store.WriteEntry(ctx, userID, "/notes/demo.md", "first", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("write normal note: %v", err)
+	}
+	if _, err := store.WriteEntry(ctx, userID, "/projects/private-doc-library/sources/demo/doc.md", "# Doc\n", "text/markdown", models.FileTreeWriteOptions{
+		Metadata: map[string]interface{}{
+			"source":           "local-document-library",
+			"sync_channel":     "vola-cloud",
+			"exclude_from_git": true,
+		},
+	}); err != nil {
+		t.Fatalf("write cloud-only library doc: %v", err)
+	}
+	if _, err := store.WriteEntry(ctx, userID, "/projects/private-doc-library/.vola/index/index.md", "# Index\n", "text/markdown", models.FileTreeWriteOptions{
+		Metadata: map[string]interface{}{
+			"source":           "local-document-library",
+			"sync_channel":     "vola-cloud",
+			"exclude_from_git": true,
+		},
+	}); err != nil {
+		t.Fatalf("write cloud-only wiki index: %v", err)
+	}
+
+	mirrorDir := filepath.Join(t.TempDir(), "mirror")
+	if _, err := svc.RegisterMirrorAndSync(ctx, userID, mirrorDir); err != nil {
+		t.Fatalf("RegisterMirrorAndSync: %v", err)
+	}
+
+	if got := readMirrorFile(t, mirrorDir, "notes/demo.md"); got != "first" {
+		t.Fatalf("mirrored normal note = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(mirrorDir, "projects", "private-doc-library", "sources", "demo", "doc.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected cloud-only document library source to be skipped, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(mirrorDir, "projects", "private-doc-library", ".vola", "index", "index.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected cloud-only wiki index to be skipped, stat err=%v", err)
+	}
+}
+
 func TestUpdateMirrorSettingsLocalCredentialsRejectsGitHubHTTPSRemote(t *testing.T) {
 	ctx := context.Background()
 	_, svc, userID := newAutomationTestService(t)

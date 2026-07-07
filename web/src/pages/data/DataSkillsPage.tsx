@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import '@uiw/react-markdown-preview/markdown.css'
 import { api, type FileNode, type LocalSkillSyncResponse, type SkillAgentAssignment, type SkillAssignmentsState, type SkillConversionRequest, type SkillConversionResponse, type SkillLearningNote, type SkillLearningSummary, type SkillSummary, type Team, type TeamSkillPublication, type TeamSkillSubscriptionStatus, type SkillDiffFileItem } from '../../api'
 import GitHubTreeList from '../../components/GitHubTreeList'
 import MaterialsSectionToolbar from '../../components/MaterialsSectionToolbar'
@@ -49,6 +50,8 @@ type PersonalSkillCopyInfo = {
   updated_at?: string
 }
 
+const MarkdownPreview = lazy(() => import('@uiw/react-markdown-preview/nohighlight'))
+
 const TEAM_SELECTION_KEY = 'vola:selected-team-id'
 const SKILL_SCOPE_KEY = 'vola:skills-scope'
 
@@ -86,6 +89,12 @@ Describe when this skill should be used.
 
 Describe when this skill should not be used.
 `
+}
+
+function stripMarkdownFrontmatter(content?: string | null) {
+  const raw = `${content || ''}`.trim()
+  if (!raw.startsWith('---')) return raw
+  return raw.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/, '').trim()
 }
 
 const SKILL_STARTER_PACKS = [
@@ -509,6 +518,11 @@ export default function DataSkillsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [selectedBundlePath, setSelectedBundlePath] = useState<string | null>(null)
+  const [skillDetailOpen, setSkillDetailOpen] = useState(false)
+  const [skillDetailBundleNode, setSkillDetailBundleNode] = useState<FileNode | null>(null)
+  const [skillDetailDocumentNode, setSkillDetailDocumentNode] = useState<FileNode | null>(null)
+  const [skillDetailLoading, setSkillDetailLoading] = useState(false)
+  const [skillDetailError, setSkillDetailError] = useState('')
   const [selectedEntryPath, setSelectedEntryPath] = useState<string | null>(null)
   const [showNewForm, setShowNewForm] = useState(false)
   const [newBundleName, setNewBundleName] = useState('new-skill')
@@ -553,6 +567,7 @@ export default function DataSkillsPage() {
   const [qualityReviewAcknowledged, setQualityReviewAcknowledged] = useState(false)
   const [scopeMessage, setScopeMessage] = useState('')
   const [copyingSkillPath, setCopyingSkillPath] = useState('')
+  const [copiedSkillPath, setCopiedSkillPath] = useState('')
   const [teamSkillPublishingPath, setTeamSkillPublishingPath] = useState('')
   const [showDiffModal, setShowDiffModal] = useState(false)
   const [diffFiles, setDiffFiles] = useState<SkillDiffFileItem[]>([])
@@ -574,6 +589,7 @@ export default function DataSkillsPage() {
   const [conversionError, setConversionError] = useState('')
   const { activeMenuId, closeMenu, isMenuOpen, toggleMenu } = useResourceCardMenu()
   const [activeTab, setActiveTab] = useState<'library' | 'learning' | 'assignments'>('library')
+  const [isCompactSkillLayout, setIsCompactSkillLayout] = useState(() => (typeof window === 'undefined' ? false : window.innerWidth < 1040))
 
   const selectedTeam = useMemo(
     () => teams.find((team) => teamMatches(team, selectedTeamID)) || null,
@@ -616,6 +632,10 @@ export default function DataSkillsPage() {
         setLearningSummary(null)
         closeMenu()
         setSelectedEntryPath(null)
+        setSkillDetailOpen(false)
+        setSkillDetailBundleNode(null)
+        setSkillDetailDocumentNode(null)
+        setSkillDetailError('')
         return
       }
 
@@ -682,6 +702,10 @@ export default function DataSkillsPage() {
       setBundleNode(null)
       closeMenu()
       setSelectedBundlePath(null)
+      setSkillDetailOpen(false)
+      setSkillDetailBundleNode(null)
+      setSkillDetailDocumentNode(null)
+      setSkillDetailError('')
     } catch (err: any) {
       setError(err.message || tx('加载技能失败', 'Failed to load skills'))
     } finally {
@@ -763,10 +787,32 @@ export default function DataSkillsPage() {
     void load()
   }, [load])
 
+  useEffect(() => {
+    const onResize = () => {
+      setIsCompactSkillLayout(window.innerWidth < 1040)
+    }
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    if (!isCompactSkillLayout) setSkillDetailOpen(false)
+  }, [isCompactSkillLayout])
+
+  useEffect(() => {
+    if (!skillDetailOpen) return undefined
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSkillDetailOpen(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [skillDetailOpen])
+
   const currentBundleContext = bundleNode?.bundle_context
   const bundleEntries = bundleNode?.children || []
   const selectedBundle = selectedBundlePath
-    ? skills.find((skill) => skill.bundlePath === selectedBundlePath) || null
+    ? skills.find((skill) => normalizeSkillPath(skill.bundlePath || skill.path) === normalizeSkillPath(selectedBundlePath)) || null
     : null
   const selectedDeletePath = isBundleView ? selectedEntryPath : selectedBundle?.bundlePath || null
   const canDeleteSelection = Boolean(
@@ -792,6 +838,23 @@ export default function DataSkillsPage() {
     }),
     [sortedSkills, sourceFilter, tagFilter],
   )
+  const skillLibraryStats = useMemo(() => {
+    const learningItems = learningSummary?.items || []
+    const qualityRisk = learningItems.filter((item) => (
+      item.quality_status === 'blocked' ||
+      item.quality_status === 'manual_required' ||
+      Boolean(item.quality_findings?.length)
+    )).length
+    const richAssets = learningSummary?.stats?.rich_assets ?? learningItems.filter((item) => item.has_scripts || item.has_dependencies || item.has_external_refs).length
+    return {
+      total: skills.length,
+      filtered: filteredSkills.length,
+      ready: learningSummary?.stats?.ready ?? skills.length,
+      assigned: learningSummary?.stats?.assigned ?? assignmentState?.assignments?.length ?? 0,
+      richAssets,
+      qualityRisk,
+    }
+  }, [assignmentState?.assignments?.length, filteredSkills.length, learningSummary, skills.length])
   const teamSkillSubscriptionByPath = useMemo(
     () => teamSkillSubscriptionLookup(teamSkillSubscriptions),
     [teamSkillSubscriptions],
@@ -869,6 +932,30 @@ export default function DataSkillsPage() {
     () => assignmentLookup(assignmentDraft),
     [assignmentDraft],
   )
+  const skillAgentTargets = useMemo(() => {
+    const savedLookup = assignmentLookup(assignmentState?.assignments || [])
+    const draftLookup = assignmentLookup(assignmentDraft)
+    return (assignmentState?.agents || []).map((agent) => {
+      const saved = savedLookup[agent.id] || new Set<string>()
+      const draft = draftLookup[agent.id] || saved
+      const selectedCount = draft.size
+      const label = agent.supports_apply
+        ? tx('可自动同步', 'Auto sync')
+        : agent.export_supported
+          ? tx('导出包', 'Export')
+          : tx('仅分配', 'Assign only')
+      const pathHint = agent.install_path_hint || agent.platform || agent.id
+      return {
+        id: agent.id,
+        name: agent.name,
+        selectedCount,
+        label,
+        pathHint,
+        supportsApply: agent.supports_apply,
+        exportSupported: agent.export_supported,
+      }
+    })
+  }, [assignmentDraft, assignmentState, tx])
   const skillNameByPath = useMemo(
     () => skills.reduce<Record<string, string>>((acc, skill) => {
       acc[normalizeSkillPath(skill.bundlePath || skill.path)] = skill.name
@@ -1432,6 +1519,168 @@ export default function DataSkillsPage() {
 
   const sortOptions = getMaterialsSortOptions(locale)
   const relativeSegments = currentRelativeDir.split('/').filter(Boolean)
+  const selectedSkillDetail = useMemo(() => {
+    if (!filteredSkills.length) return null
+    if (selectedBundlePath) {
+      const selectedPath = normalizeSkillPath(selectedBundlePath)
+      const match = filteredSkills.find((skill) => normalizeSkillPath(skill.bundlePath || skill.path) === selectedPath)
+      if (match) return match
+    }
+    return filteredSkills[0]
+  }, [filteredSkills, selectedBundlePath])
+  const selectedSkillDetailInfo = useMemo(() => {
+    if (!selectedSkillDetail) return null
+    const bundlePath = normalizeHubPath(selectedSkillDetail.bundlePath || skillBundlePathFromSkillPath(selectedSkillDetail.path))
+    const learningItem = learningSummary?.items?.find((item) => normalizeHubPath(item.path) === bundlePath)
+    const tile = buildSkillBundleTileModel(selectedSkillDetail, locale, learningItem)
+    const normalizedSkillPath = normalizeSkillPath(selectedSkillDetail.bundlePath || selectedSkillDetail.path)
+    const publication = activeTeamID
+      ? teamSkillPublicationByPath[normalizedSkillPath] || defaultTeamSkillPublication(selectedSkillDetail)
+      : null
+    const installStatus = activeTeamID ? teamSkillInstallStatus(selectedSkillDetail, personalSkillCopies, teamSkillSubscriptionByPath) : null
+    const installActionLabel = installStatus ? teamSkillInstallActionLabel(installStatus, tx) : ''
+    const scoreClass = tile.learningScore !== undefined
+      ? (tile.learningScore >= 80 ? 'good' : tile.learningScore >= 60 ? 'medium' : 'poor')
+      : ''
+    return {
+      skill: selectedSkillDetail,
+      tile,
+      normalizedSkillPath,
+      publication,
+      installStatus,
+      installActionLabel,
+      installActionOverwrite: installStatus === 'update_available',
+      installActionBusy: copyingSkillPath === normalizeSkillPath(selectedSkillDetail.bundlePath || selectedSkillDetail.path),
+      reviewLabel: publication ? teamSkillReviewLabel(publication, tx) : '',
+      scoreClass,
+    }
+  }, [
+    activeTeamID,
+    copyingSkillPath,
+    learningSummary?.items,
+    locale,
+    personalSkillCopies,
+    selectedSkillDetail,
+    teamSkillPublicationByPath,
+    teamSkillSubscriptionByPath,
+    tx,
+  ])
+  const selectedSkillDetailBundlePath = selectedSkillDetailInfo
+    ? normalizeHubPath(selectedSkillDetailInfo.skill.bundlePath || skillBundlePathFromSkillPath(selectedSkillDetailInfo.skill.path))
+    : ''
+  const skillDetailMarkdownSource = useMemo(() => {
+    const content = stripMarkdownFrontmatter(skillDetailDocumentNode?.content)
+    if (content) return content
+    if (!selectedSkillDetailInfo) return ''
+    const sections = [
+      selectedSkillDetailInfo.tile.description || selectedSkillDetailInfo.skill.description || tx('这个 Skill 还没有写详细说明。', 'This skill does not have long-form documentation yet.'),
+      selectedSkillDetailInfo.skill.when_to_use
+        ? `## ${tx('使用时机', 'When to use')}\n\n${selectedSkillDetailInfo.skill.when_to_use}`
+        : '',
+      selectedSkillDetailInfo.skill.capabilities?.length
+        ? `## ${tx('能力范围', 'Capabilities')}\n\n${selectedSkillDetailInfo.skill.capabilities.map((item) => `- ${item}`).join('\n')}`
+        : '',
+      selectedSkillDetailInfo.skill.tags?.length
+        ? `## ${tx('标签', 'Tags')}\n\n${selectedSkillDetailInfo.skill.tags.map((item) => `- ${item}`).join('\n')}`
+        : '',
+    ]
+    return sections.filter(Boolean).join('\n\n')
+  }, [selectedSkillDetailInfo, skillDetailDocumentNode?.content, tx])
+  const skillDetailFileEntries = useMemo(() => {
+    const entries = skillDetailBundleNode?.children || []
+    return [...entries].sort((left, right) => {
+      if (left.name === 'SKILL.md' && right.name !== 'SKILL.md') return -1
+      if (right.name === 'SKILL.md' && left.name !== 'SKILL.md') return 1
+      if (left.is_dir !== right.is_dir) return left.is_dir ? -1 : 1
+      return left.name.localeCompare(right.name, locale)
+    })
+  }, [locale, skillDetailBundleNode?.children])
+  const skillDetailAssignedTargets = useMemo(() => {
+    if (!selectedSkillDetailInfo?.tile.assignedAgents?.length) return []
+    const assigned = new Set(selectedSkillDetailInfo.tile.assignedAgents)
+    return skillAgentTargets.filter((agent) => assigned.has(agent.id))
+  }, [selectedSkillDetailInfo?.tile.assignedAgents, skillAgentTargets])
+  const selectedSkillDetailPath = selectedSkillDetailInfo?.normalizedSkillPath || ''
+  const skillDetailUpdatedAt = selectedSkillDetailInfo
+    ? (
+      skillDetailDocumentNode?.updated_at
+      || skillDetailBundleNode?.updated_at
+      || selectedSkillDetailInfo.skill.updated_at
+      || selectedSkillDetailInfo.skill.created_at
+      || ''
+    )
+    : ''
+  const skillDetailSpaceLabel = activeTeamID
+    ? (selectedTeam?.name || tx('团队空间', 'Team hub'))
+    : tx('个人空间', 'Personal hub')
+  const skillDetailUpdatedLabel = skillDetailUpdatedAt
+    ? `${tx('最后更新', 'Updated')} ${formatDateTime(skillDetailUpdatedAt, locale)}`
+    : tx('等待同步记录', 'Waiting for sync history')
+  const skillDetailVersionLabel = selectedSkillDetailInfo?.publication?.version?.trim() || ''
+  const showSkillDetailPane = !isCompactSkillLayout && Boolean(selectedSkillDetailInfo)
+  const showSkillDetailModal = isCompactSkillLayout && skillDetailOpen && Boolean(selectedSkillDetailInfo)
+  const shouldLoadSkillDetail = Boolean(selectedSkillDetailInfo) && (!isCompactSkillLayout || skillDetailOpen)
+  const skillDetailPrimaryStatus = useMemo(() => {
+    if (!selectedSkillDetailInfo) return ''
+    if (selectedSkillDetailInfo.reviewLabel) return selectedSkillDetailInfo.reviewLabel
+    if (selectedSkillDetailInfo.publication) return teamSkillPublicationLabel(selectedSkillDetailInfo.publication, tx)
+    if (selectedSkillDetailInfo.installStatus) return teamSkillInstallLabel(selectedSkillDetailInfo.installStatus, tx)
+    if (selectedSkillDetailInfo.tile.qualityStatus) return qualityStatusLabel(selectedSkillDetailInfo.tile.qualityStatus, tx)
+    return selectedSkillDetailInfo.skill.read_only ? tx('只读', 'Read-only') : tx('可编辑', 'Editable')
+  }, [selectedSkillDetailInfo, tx])
+  const skillDetailSnippet = useMemo(() => {
+    const source = stripMarkdownFrontmatter(skillDetailDocumentNode?.content) || skillDetailMarkdownSource
+    return source
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .slice(0, 12)
+      .join('\n')
+      .trim()
+  }, [skillDetailDocumentNode?.content, skillDetailMarkdownSource])
+  const skillDetailFilePreview = useMemo(
+    () => skillDetailFileEntries.slice(0, 4),
+    [skillDetailFileEntries],
+  )
+
+  useEffect(() => {
+    if (!shouldLoadSkillDetail || !selectedSkillDetailInfo) return undefined
+    let active = true
+    setSkillDetailLoading(true)
+    setSkillDetailError('')
+    setSkillDetailBundleNode(null)
+    setSkillDetailDocumentNode(null)
+    const bundlePath = normalizeHubPath(selectedSkillDetailInfo.skill.bundlePath || skillBundlePathFromSkillPath(selectedSkillDetailInfo.skill.path))
+    const documentPath = normalizeHubPath(selectedSkillDetailInfo.skill.primary_path || selectedSkillDetailInfo.skill.path)
+    const readNode = (path: string) => (activeTeamID ? api.getTeamTree(activeTeamID, path) : api.getTree(path))
+    ;(async () => {
+      const [bundleResult, documentResult] = await Promise.allSettled([
+        readNode(bundlePath),
+        readNode(documentPath),
+      ])
+      if (!active) return
+      const issues: string[] = []
+      if (bundleResult.status === 'fulfilled') setSkillDetailBundleNode(bundleResult.value)
+      else issues.push(bundleResult.reason?.message || tx('读取 bundle 文件失败。', 'Failed to load bundle files.'))
+      if (documentResult.status === 'fulfilled') setSkillDetailDocumentNode(documentResult.value)
+      else issues.push(documentResult.reason?.message || tx('读取 Skill 正文失败。', 'Failed to load skill document.'))
+      setSkillDetailError(issues.join(' '))
+      setSkillDetailLoading(false)
+    })()
+    return () => {
+      active = false
+    }
+  }, [activeTeamID, isCompactSkillLayout, selectedSkillDetailInfo, shouldLoadSkillDetail, skillDetailOpen, tx])
+
+  const copySkillPath = useCallback(async (path: string) => {
+    if (!path) return
+    try {
+      await navigator.clipboard?.writeText(path)
+      setCopiedSkillPath(path)
+      window.setTimeout(() => setCopiedSkillPath(''), 1400)
+    } catch {
+      setScopeMessage(tx('当前环境不能直接写入剪贴板，请手动复制路径。', 'This environment cannot write to the clipboard. Copy the path manually.'))
+    }
+  }, [tx])
   const skillScopeControl = (
     <div className="skill-scope-control">
       <div className="materials-toggle-group" role="tablist" aria-label={tx('Skill 范围', 'Skill scope')}>
@@ -1715,18 +1964,24 @@ export default function DataSkillsPage() {
     )
   }
 
+  const isLibraryTab = !isBundleView && activeTab === 'library'
+
   return (
-    <div className="page materials-page">
-      <section className="materials-hero">
-        <div className="materials-hero-copy">
-          <div className="materials-kicker">{tx('AI 工具箱', 'AI Toolbox')}</div>
-          <h2 className="materials-title">{tx('技能', 'Skills')}</h2>
-          <p className="materials-subtitle">{tx('Skills 是你的 AI 工具箱，可以被 Claude、ChatGPT、Cursor 等工具复用。', 'Reusable instructions and tools for your AI agents across Claude, ChatGPT, Cursor, and more.')}</p>
+    <div className={`page materials-page skills-page${isLibraryTab ? ' is-library-tab' : ''}`}>
+      <section className="materials-hero skills-hero">
+        <div className="skills-hero-main">
+          <div className="materials-hero-copy">
+            <div className="materials-kicker">{tx('AI 工具箱', 'AI toolbox')}</div>
+            <h2 className="materials-title">{tx('技能', 'Skills')}</h2>
+            <p className="materials-subtitle">{tx('Skills 是你的 AI 工具箱，可以被 Claude、ChatGPT、Cursor 等工具复用。', 'Skills are your AI toolbox that can be reused across Claude, ChatGPT, Cursor, and more.')}</p>
+          </div>
         </div>
-        <div className="materials-actions">
+        <div className="materials-actions skills-hero-actions">
           {skillScopeControl}
-          <button className="btn btn-primary" disabled={!canWriteCurrentScope} onClick={() => setShowNewForm(true)}>{tx('创建 Skill', 'Create skill')}</button>
-          <button className="btn" onClick={() => navigate(activeTeamID ? `/import/skills?team=${encodeURIComponent(activeTeamID)}` : '/import/skills')}>{tx('导入 Skill', 'Import skill')}</button>
+          <div className="skills-hero-button-stack">
+            <button className="btn btn-primary" disabled={!canWriteCurrentScope} onClick={() => setShowNewForm(true)}>{tx('创建 Skill', 'Create skill')}</button>
+            <button className="btn" onClick={() => navigate(activeTeamID ? `/import/skills?team=${encodeURIComponent(activeTeamID)}` : '/import/skills')}>{tx('导入 Skill', 'Import skill')}</button>
+          </div>
         </div>
       </section>
 
@@ -1734,7 +1989,7 @@ export default function DataSkillsPage() {
       {scopeMessage && <div className="alert alert-success">{scopeMessage}</div>}
 
       {!isBundleView && (
-        <div className="tab-strip" style={{ marginTop: '8px', marginBottom: '24px' }}>
+        <div className="tab-strip skills-tab-strip">
           <button
             type="button"
             className={activeTab === 'library' ? 'active' : ''}
@@ -2009,6 +2264,7 @@ export default function DataSkillsPage() {
 
       {(isBundleView || activeTab === 'library') && (
         <GitHubTreeList
+          className="skills-file-tree-section"
           key={activeTeamID || 'personal'}
           rootPath="/skills"
           rootLabel={tx('技能', 'Skills')}
@@ -2232,8 +2488,8 @@ export default function DataSkillsPage() {
         </section>
       )}
 
-      {skills.length > 0 && (
-        <section className="materials-section">
+      {!isBundleView && activeTab === 'library' && skills.length > 0 && (
+        <section className="materials-section skills-conversion-section">
           <div className="materials-section-head">
             <div>
               <h3 className="materials-section-title">{tx('Skill 转换', 'Skill conversion')}</h3>
@@ -2405,7 +2661,7 @@ export default function DataSkillsPage() {
       )}
 
       {showNewForm && (
-        <div className="materials-panel form-card">
+        <div className="materials-panel form-card skills-create-panel">
           <div className="materials-section-head">
             <div>
               <h3 className="materials-section-title">{tx('新建技能', 'New skill')}</h3>
@@ -2437,7 +2693,7 @@ export default function DataSkillsPage() {
         </div>
       )}
 
-      {!isBundleView && activeTab === 'library' && (
+      {isLibraryTab && (
         <section className="materials-section skill-pack-section">
           <div className="materials-section-head">
             <div>
@@ -2525,12 +2781,9 @@ export default function DataSkillsPage() {
         </section>
       )}
 
-      <section className="materials-section">
-        <div className="materials-section-head">
-          <div>
-            <h3 className="materials-section-title">{tx('技能包', 'Skill Bundles')}</h3>
-            <p className="materials-section-copy">{tx('统一按时间或名称浏览技能包列表。', 'Browse skill bundle lists by time or name.')}</p>
-          </div>
+      {isLibraryTab && (
+        <section className="materials-section skill-library-section skills-primary-section">
+        <div className="materials-section-head skills-library-toolbar">
           <MaterialsSectionToolbar
             count={filteredSkills.length}
             sortKey={sortKey}
@@ -2539,6 +2792,12 @@ export default function DataSkillsPage() {
             onSortKeyChange={(value) => setSortKey(value as MaterialsSortKey)}
             onSortDirToggle={() => setSortDir((value) => (value === 'desc' ? 'asc' : 'desc'))}
           >
+            <button
+              className="btn btn-sm materials-toolbar-control"
+              onClick={() => navigate(activeTeamID ? `/import/skills?team=${encodeURIComponent(activeTeamID)}` : '/import/skills')}
+            >
+              {tx('导入', 'Import')}
+            </button>
             <button className="btn btn-sm materials-toolbar-control" onClick={() => setShowNewForm((value) => !value)}>
               {showNewForm ? tx('取消新建', 'Close form') : tx('新建技能', 'New skill')}
             </button>
@@ -2554,16 +2813,25 @@ export default function DataSkillsPage() {
           </MaterialsSectionToolbar>
         </div>
 
-        {(skillSourceOptions.length > 1 || sourceFilter !== 'all') && (
-          <SourceFilterBar options={skillSourceOptions} value={sourceFilter} onChange={setSourceFilter} />
-        )}
+        <div className="skills-filter-bar">
+          {(skillSourceOptions.length > 1 || sourceFilter !== 'all') ? (
+            <SourceFilterBar options={skillSourceOptions} value={sourceFilter} onChange={setSourceFilter} />
+          ) : (
+            <div className="skills-filter-placeholder">
+              <span>{tx('来源', 'Source')}</span>
+              <strong>{tx('全部来源', 'All sources')}</strong>
+            </div>
+          )}
+          <div className="skills-filter-meta">
+            <span>{tx(`当前范围：${skillScopeLabel}`, `Scope: ${skillScopeLabel}`)}</span>
+            <span>{tx(`富资产 ${skillLibraryStats.richAssets}`, `${skillLibraryStats.richAssets} rich assets`)}</span>
+            <span>{tx(`已分配 ${skillLibraryStats.assigned}`, `${skillLibraryStats.assigned} assigned`)}</span>
+          </div>
+        </div>
 
         {activeTeamID ? (
-          <div className="team-skill-share-panel">
-            <div>
-              <strong>{tx('团队共享 Skill', 'Shared team skills')}</strong>
-              <p>{tx('成员上传到团队空间的 Skill 会在这里汇总；Vola 会提示哪些还没安装到个人空间、哪些有团队新版，也会保留发布状态。', 'Skills uploaded to this team appear here. Vola shows what is not installed personally, what has a newer team version, and the publication state.')}</p>
-            </div>
+          <div className="team-skill-share-inline">
+            <strong>{tx('团队共享状态', 'Team share status')}</strong>
             <div className="team-skill-share-stats">
               <span>{tx(`已发布 ${teamPublicationSummary.published}`, `${teamPublicationSummary.published} published`)}</span>
               <span>{tx(`草稿 ${teamPublicationSummary.draft}`, `${teamPublicationSummary.draft} drafts`)}</span>
@@ -2590,256 +2858,757 @@ export default function DataSkillsPage() {
             <p className="empty-hint">{tx('导入或创建技能包后，会在这里看到对应文件夹。', 'Imported or newly created skill bundles will appear here.')}</p>
           </div>
         ) : (
-          <div className="skill-library-list">
-            {filteredSkills.map((skill) => {
-              const bundlePath = normalizeHubPath(skill.bundlePath)
-              const learningItem = learningSummary?.items?.find(
-                (item) => normalizeHubPath(item.path) === bundlePath
-              )
-              const tile = buildSkillBundleTileModel(skill, locale, learningItem)
-              const normalizedSkillPath = normalizeSkillPath(skill.bundlePath || skill.path)
-              const publication = activeTeamID
-                ? teamSkillPublicationByPath[normalizedSkillPath] || defaultTeamSkillPublication(skill)
-                : null
-              const installStatus = activeTeamID ? teamSkillInstallStatus(skill, personalSkillCopies, teamSkillSubscriptionByPath) : null
-              const installActionLabel = installStatus ? teamSkillInstallActionLabel(installStatus, tx) : ''
-              const installActionBusy = copyingSkillPath === normalizeSkillPath(skill.bundlePath)
-              const installActionOverwrite = installStatus === 'update_available'
+          <div className={`skill-library-workspace${showSkillDetailPane ? ' has-preview' : ''}`}>
+            <div className="skill-library-list-shell">
+              <div className="skill-library-table-head" aria-hidden="true">
+                <span>{tx('技能名称', 'Skill')}</span>
+                <span>{tx('来源', 'Source')}</span>
+                <span>{tx('状态', 'Status')}</span>
+                <span>{tx('操作', 'Actions')}</span>
+              </div>
+              <div className="skill-library-list" role="list">
+              {filteredSkills.map((skill) => {
+                const bundlePath = normalizeHubPath(skill.bundlePath)
+                const learningItem = learningSummary?.items?.find(
+                  (item) => normalizeHubPath(item.path) === bundlePath
+                )
+                const tile = buildSkillBundleTileModel(skill, locale, learningItem)
+                const normalizedSkillPath = normalizeSkillPath(skill.bundlePath || skill.path)
+                const publication = activeTeamID
+                  ? teamSkillPublicationByPath[normalizedSkillPath] || defaultTeamSkillPublication(skill)
+                  : null
+                const installStatus = activeTeamID ? teamSkillInstallStatus(skill, personalSkillCopies, teamSkillSubscriptionByPath) : null
+                const installActionLabel = installStatus ? teamSkillInstallActionLabel(installStatus, tx) : ''
+                const installActionBusy = copyingSkillPath === normalizedSkillPath
+                const installActionOverwrite = installStatus === 'update_available'
+                const scoreClass = tile.learningScore !== undefined
+                  ? (tile.learningScore >= 80 ? 'good' : tile.learningScore >= 60 ? 'medium' : 'poor')
+                  : ''
+                const reviewLabel = publication ? teamSkillReviewLabel(publication, tx) : ''
+                const selected = selectedSkillDetailPath === normalizedSkillPath
+                const sourceText = tile.source ? sourceLabel(tile.source, locale) : tx('手动', 'Manual')
+                const statusText = reviewLabel
+                  || (publication ? teamSkillPublicationLabel(publication, tx) : '')
+                  || (installStatus ? teamSkillInstallLabel(installStatus, tx) : '')
+                  || (tile.qualityStatus ? qualityStatusLabel(tile.qualityStatus, tx) : '')
+                  || (skill.read_only ? tx('只读', 'Read-only') : tx('可编辑', 'Editable'))
+                const secondaryMeta = tile.learningScore !== undefined
+                  ? tx(`健康度 ${tile.learningScore}%`, `Health ${tile.learningScore}%`)
+                  : skill.updated_at
+                    ? `${tx('更新于', 'Updated')} ${formatDateTime(skill.updated_at, locale)}`
+                    : tx('等待同步记录', 'Waiting for sync history')
 
-              const scoreClass = tile.learningScore !== undefined
-                ? (tile.learningScore >= 80 ? 'good' : tile.learningScore >= 60 ? 'medium' : 'poor')
-                : ''
-              const reviewLabel = publication ? teamSkillReviewLabel(publication, tx) : ''
-
-              return (
-                <div
-                  key={skill.path}
-                  className={`skill-library-row${selectedBundlePath === tile.node.path ? ' is-selected' : ''}`}
-                >
-                  <button
-                    type="button"
-                    className="skill-library-row-main"
-                    onClick={() => openBundleDetail(skill.bundleId)}
-                    onFocus={() => setSelectedBundlePath(tile.node.path)}
+                return (
+                  <div
+                    key={skill.path}
+                    className={`skill-library-row${selected ? ' is-selected' : ''}`}
+                    role="listitem"
                   >
-                    <span className="materials-tile-icon icon-stack" aria-hidden="true" />
-                    <span className="skill-library-row-copy">
-                      <strong>{skill.name}</strong>
-                      <small>{tile.path || normalizedSkillPath}</small>
-                      <span>{tile.description}</span>
-                      {publication?.release_note ? <em>{publication.release_note}</em> : null}
-                      {tile.qualityFindings && tile.qualityFindings.length > 0 ? (
-                        <em className="skill-library-warning">
-                          {tile.qualityFindings[0].title}: {tile.qualityFindings[0].message}
-                          {tile.qualityFindings.length > 1 ? ` (+${tile.qualityFindings.length - 1} ${tx('更多问题', 'more issues')})` : ''}
-                        </em>
+                    <button
+                      type="button"
+                      className="skill-library-row-main"
+                      aria-pressed={selected}
+                      aria-haspopup={isCompactSkillLayout ? 'dialog' : undefined}
+                      aria-expanded={isCompactSkillLayout ? selected && skillDetailOpen : selected}
+                      onClick={() => {
+                        closeMenu()
+                        setSelectedBundlePath(normalizedSkillPath)
+                        if (isCompactSkillLayout) setSkillDetailOpen(true)
+                      }}
+                      onDoubleClick={() => openBundleDetail(skill.bundleId)}
+                      onFocus={() => setSelectedBundlePath(normalizedSkillPath)}
+                    >
+                      <span className="materials-tile-icon icon-stack" aria-hidden="true" />
+                      <span className="skill-library-row-copy">
+                        <strong>{skill.name}</strong>
+                        <small>{secondaryMeta}</small>
+                        <span>{tile.description}</span>
+                        {publication?.release_note ? <em>{publication.release_note}</em> : null}
+                        {tile.qualityFindings && tile.qualityFindings.length > 0 ? (
+                          <em className="skill-library-warning">
+                            {tile.qualityFindings[0].title}: {tile.qualityFindings[0].message}
+                            {tile.qualityFindings.length > 1 ? ` (+${tile.qualityFindings.length - 1} ${tx('更多问题', 'more issues')})` : ''}
+                          </em>
+                        ) : null}
+                      </span>
+                    </button>
+                    <div className="skill-library-column skill-library-source">
+                      <span className="skill-library-inline-label">{tx('来源', 'Source')}</span>
+                      <div className="skill-library-source-stack">
+                        <span className="materials-tile-pill materials-source-pill">{sourceText}</span>
+                      {skill.tags?.slice(0, 2).map((tag) => (
+                        <span key={`${skill.path}-${tag}`} className="materials-tile-pill skill-tag-pill">#{tag}</span>
+                      ))}
+                      </div>
+                    </div>
+                    <div className="skill-library-column skill-library-meta">
+                      <span className="skill-library-inline-label">{tx('状态', 'Status')}</span>
+                      {statusText ? (
+                        <span className="skill-library-status-line">{statusText}</span>
                       ) : null}
-                    </span>
-                  </button>
-                  <div className="skill-library-meta">
-                    {tile.source ? <span className="materials-tile-pill materials-source-pill">{sourceLabel(tile.source, locale)}</span> : null}
-                    {skill.tags?.slice(0, 3).map((tag) => (
-                      <span key={`${skill.path}-${tag}`} className="materials-tile-pill skill-tag-pill">#{tag}</span>
-                    ))}
-                    {publication ? (
-                      <span className={`materials-tile-pill team-skill-publication-pill is-${publication.status}`}>
-                        {teamSkillPublicationLabel(publication, tx)}
-                      </span>
-                    ) : null}
-                    {reviewLabel ? (
-                      <span className={`materials-tile-pill team-skill-review-pill is-${publication?.review_status || 'none'}`}>
-                        {reviewLabel}
-                      </span>
-                    ) : null}
-                    {installStatus ? (
-                      <span className={`materials-tile-pill team-skill-install-pill is-${installStatus.replace('_', '-')}`}>
-                        {teamSkillInstallLabel(installStatus, tx)}
-                      </span>
-                    ) : null}
-                    {tile.learningStatus ? (
-                      <span className={`materials-tile-pill skill-status-${tile.learningStatus}`}>
-                        {learningStatusLabel(tile.learningStatus, tx)}
-                      </span>
-                    ) : null}
-                    {tile.qualityStatus ? (
-                      <span className={`materials-tile-pill skill-quality-${tile.qualityStatus}`}>
-                        {qualityStatusLabel(tile.qualityStatus, tx)}
-                      </span>
-                    ) : null}
-                    {tile.learningScore !== undefined ? (
-                      <span className={`materials-tile-pill skill-score-pill ${scoreClass}`}>
-                        {tx('健康度 ', 'Health ')}{tile.learningScore}%
-                      </span>
-                    ) : null}
-                    {tile.assignedAgents?.slice(0, 3).map((agentId) => (
-                      <span key={agentId} className="materials-tile-pill skill-agents-pill">
-                        {agentId}
-                      </span>
-                    ))}
-                    {tile.assignedAgents && tile.assignedAgents.length > 3 ? (
-                      <span className="materials-tile-pill skill-agents-pill">+{tile.assignedAgents.length - 3}</span>
-                    ) : null}
-                  </div>
-                  <div className="skill-library-actions">
-                    {installActionLabel ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={Boolean(copyingSkillPath)}
-                        title={installStatus ? teamSkillInstallHint(installStatus, tx) : undefined}
-                        onClick={() => { void handleCopySkillAction(skill.bundlePath, installActionOverwrite) }}
-                      >
-                        {installActionBusy ? tx('处理中...', 'Working...') : installActionLabel}
+                      {tile.learningScore !== undefined ? (
+                        <span className={`materials-tile-pill skill-score-pill ${scoreClass}`}>
+                          {tile.learningScore}%
+                        </span>
+                      ) : null}
+                      {tile.qualityStatus ? (
+                        <span className={`materials-tile-pill skill-quality-${tile.qualityStatus}`}>
+                          {qualityStatusLabel(tile.qualityStatus, tx)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="skill-library-actions">
+                      <span className="skill-library-inline-label">{tx('操作', 'Actions')}</span>
+                      {installActionLabel ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={Boolean(copyingSkillPath)}
+                          title={installStatus ? teamSkillInstallHint(installStatus, tx) : undefined}
+                          onClick={() => { void handleCopySkillAction(skill.bundlePath, installActionOverwrite) }}
+                        >
+                          {installActionBusy ? tx('处理中...', 'Working...') : installActionLabel}
+                        </button>
+                      ) : null}
+                      <button className="btn btn-sm" type="button" onClick={() => openBundleDetail(skill.bundleId)}>
+                        {tx('打开', 'Open')}
                       </button>
-                    ) : null}
-                    <div className="materials-tile-menu-wrap">
-                      <button
-                        type="button"
-                        className={`materials-tile-menu-button${isMenuOpen(skill.bundlePath) ? ' is-open' : ''}`}
-                        aria-label={tx(`打开 ${skill.name} 的工具菜单`, `Open tools menu for ${skill.name}`)}
-                        aria-haspopup="menu"
-                        aria-expanded={isMenuOpen(skill.bundlePath)}
-                        onClick={() => toggleMenu(skill.bundlePath)}
-                      >
-                        <span className="materials-tile-menu" aria-hidden="true">⋯</span>
-                      </button>
-                      {isMenuOpen(skill.bundlePath) ? (
-                        <div className="materials-tile-menu-panel" role="menu">
-                          <ResourceActionMenu
-                            items={[
-                              {
-                                key: 'open',
-                                label: tx('进入 bundle', 'Open bundle'),
-                                onSelect: () => {
-                                  closeMenu()
-                                  openBundleDetail(skill.bundleId)
+                      <div className="materials-tile-menu-wrap">
+                        <button
+                          type="button"
+                          className={`materials-tile-menu-button${isMenuOpen(skill.bundlePath) ? ' is-open' : ''}`}
+                          aria-label={tx(`打开 ${skill.name} 的工具菜单`, `Open tools menu for ${skill.name}`)}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen(skill.bundlePath)}
+                          onClick={() => toggleMenu(skill.bundlePath)}
+                        >
+                          <span className="materials-tile-menu" aria-hidden="true">⋯</span>
+                        </button>
+                        {isMenuOpen(skill.bundlePath) ? (
+                          <div className="materials-tile-menu-panel" role="menu">
+                            <ResourceActionMenu
+                              items={[
+                                {
+                                  key: 'open',
+                                  label: tx('进入 bundle', 'Open bundle'),
+                                  onSelect: () => {
+                                    closeMenu()
+                                    openBundleDetail(skill.bundleId)
+                                  },
                                 },
-                              },
-                              {
-                                key: 'download',
-                                label: tx('下载 ZIP', 'Download ZIP'),
-                                onSelect: () => {
-                                  void handleDownloadZip(skill.bundlePath)
+                                {
+                                  key: 'download',
+                                  label: tx('下载 ZIP', 'Download ZIP'),
+                                  onSelect: () => {
+                                    void handleDownloadZip(skill.bundlePath)
+                                  },
                                 },
-                              },
-                              ...(activeTeamID
-                                ? [{
-                                    key: 'copy-to-personal',
-                                    label: installActionLabel || teamSkillInstallLabel(installStatus || 'installed', tx),
-                                    disabled: Boolean(copyingSkillPath) || !installActionLabel,
-                                    onSelect: () => {
-                                      closeMenu()
-                                      if (installActionLabel) void handleCopySkillAction(skill.bundlePath, installActionOverwrite)
-                                    },
-                                  }]
-                                : []),
-                              ...(installStatus !== 'not_installed'
-                                ? [{
-                                    key: 'rollback-version',
-                                    label: tx('历史版本回滚...', 'Rollback to backup...'),
-                                    onSelect: () => {
-                                      closeMenu()
-                                      void handleOpenRollback(normalizeSkillPath(skill.bundlePath))
-                                    },
-                                  }]
-                                : []),
-                              ...(activeTeamID && selectedTeam?.can_manage_members
-                                ? [
-                                    ...(publication?.review_status === 'requested'
-                                      ? [
-                                          {
-                                            key: 'approve-review',
-                                            label: teamSkillPublishingPath === normalizeSkillPath(skill.bundlePath) ? tx('处理中...', 'Working...') : tx('通过审查', 'Approve review'),
-                                            disabled: Boolean(teamSkillPublishingPath),
-                                            onSelect: () => {
-                                              closeMenu()
-                                              void resolveTeamSkillReview(skill.bundlePath, 'approved')
-                                            },
-                                          },
-                                          {
-                                            key: 'request-changes',
-                                            label: tx('要求修改', 'Request changes'),
-                                            disabled: Boolean(teamSkillPublishingPath),
-                                            onSelect: () => {
-                                              closeMenu()
-                                              void resolveTeamSkillReview(skill.bundlePath, 'changes_requested')
-                                            },
-                                          },
-                                        ]
-                                      : []),
-                                    ...(publication?.status === 'published' && publication.visibility === 'team'
-                                      ? [{
-                                          key: 'draft-publication',
-                                          label: teamSkillPublishingPath === normalizeSkillPath(skill.bundlePath) ? tx('处理中...', 'Working...') : tx('转为草稿', 'Move to draft'),
-                                          disabled: Boolean(teamSkillPublishingPath),
-                                          onSelect: () => {
-                                            closeMenu()
-                                            void updateTeamSkillPublication(skill.bundlePath, 'draft')
-                                          },
-                                        }]
-                                      : [{
-                                          key: 'publish-skill',
-                                          label: teamSkillPublishingPath === normalizeSkillPath(skill.bundlePath) ? tx('处理中...', 'Working...') : tx('发布给团队', 'Publish to team'),
-                                          disabled: Boolean(teamSkillPublishingPath),
-                                          onSelect: () => {
-                                            closeMenu()
-                                            void updateTeamSkillPublication(skill.bundlePath, 'published')
-                                          },
-                                        }]),
-                                    {
-                                      key: 'archive-publication',
-                                      label: tx('归档团队共享', 'Archive team share'),
-                                      tone: 'danger' as const,
-                                      disabled: Boolean(teamSkillPublishingPath) || publication?.status === 'archived',
+                                {
+                                  key: 'copy-path',
+                                  label: tx('复制 Hub 路径', 'Copy Hub path'),
+                                  onSelect: () => {
+                                    closeMenu()
+                                    void copySkillPath(normalizedSkillPath)
+                                  },
+                                },
+                                ...(activeTeamID
+                                  ? [{
+                                      key: 'copy-to-personal',
+                                      label: installActionLabel || teamSkillInstallLabel(installStatus || 'installed', tx),
+                                      disabled: Boolean(copyingSkillPath) || !installActionLabel,
                                       onSelect: () => {
                                         closeMenu()
-                                        void updateTeamSkillPublication(skill.bundlePath, 'archived')
+                                        if (installActionLabel) void handleCopySkillAction(skill.bundlePath, installActionOverwrite)
                                       },
-                                    },
-                                  ]
-                                : []),
-                              ...(activeTeamID && selectedTeam?.can_write && !selectedTeam?.can_manage_members && publication?.status !== 'published'
-                                ? [{
-                                    key: 'request-review',
-                                    label: teamSkillPublishingPath === normalizeSkillPath(skill.bundlePath) ? tx('处理中...', 'Working...') : tx('提交审查', 'Request review'),
-                                    disabled: Boolean(teamSkillPublishingPath) || publication?.review_status === 'requested',
-                                    onSelect: () => {
-                                      closeMenu()
-                                      void requestTeamSkillReview(skill.bundlePath)
-                                    },
-                                  }]
-                                : []),
-                              {
-                                key: 'select',
-                                label: selectedBundlePath === tile.node.path ? tx('取消选中', 'Unselect') : tx('加入选择', 'Select'),
-                                onSelect: () => {
-                                  closeMenu()
-                                  setSelectedBundlePath((value) => (value === tile.node.path ? null : tile.node.path))
-                                },
-                              },
-                              ...(!skill.read_only && canWriteCurrentScope
-                                ? [{
-                                    key: 'delete',
-                                    label: tx('删除', 'Delete'),
-                                    tone: 'danger' as const,
-                                    onSelect: () => {
-                                      closeMenu()
-                                      void requestDelete([skill.bundlePath])
-                                    },
-                                  }]
-                                : []),
-                            ]}
-                          />
+                                    }]
+                                  : []),
+                                ...(installStatus && installStatus !== 'not_installed'
+                                  ? [{
+                                      key: 'rollback-version',
+                                      label: tx('历史版本回滚...', 'Rollback to backup...'),
+                                      onSelect: () => {
+                                        closeMenu()
+                                        void handleOpenRollback(normalizedSkillPath)
+                                      },
+                                    }]
+                                  : []),
+                                ...(activeTeamID && selectedTeam?.can_manage_members
+                                  ? [
+                                      ...(publication?.review_status === 'requested'
+                                        ? [
+                                            {
+                                              key: 'approve-review',
+                                              label: teamSkillPublishingPath === normalizedSkillPath ? tx('处理中...', 'Working...') : tx('通过审查', 'Approve review'),
+                                              disabled: Boolean(teamSkillPublishingPath),
+                                              onSelect: () => {
+                                                closeMenu()
+                                                void resolveTeamSkillReview(skill.bundlePath, 'approved')
+                                              },
+                                            },
+                                            {
+                                              key: 'request-changes',
+                                              label: tx('要求修改', 'Request changes'),
+                                              disabled: Boolean(teamSkillPublishingPath),
+                                              onSelect: () => {
+                                                closeMenu()
+                                                void resolveTeamSkillReview(skill.bundlePath, 'changes_requested')
+                                              },
+                                            },
+                                          ]
+                                        : []),
+                                      ...(publication?.status === 'published' && publication.visibility === 'team'
+                                        ? [{
+                                            key: 'draft-publication',
+                                            label: teamSkillPublishingPath === normalizedSkillPath ? tx('处理中...', 'Working...') : tx('转为草稿', 'Move to draft'),
+                                            disabled: Boolean(teamSkillPublishingPath),
+                                            onSelect: () => {
+                                              closeMenu()
+                                              void updateTeamSkillPublication(skill.bundlePath, 'draft')
+                                            },
+                                          }]
+                                        : [{
+                                            key: 'publish-skill',
+                                            label: teamSkillPublishingPath === normalizedSkillPath ? tx('处理中...', 'Working...') : tx('发布给团队', 'Publish to team'),
+                                            disabled: Boolean(teamSkillPublishingPath),
+                                            onSelect: () => {
+                                              closeMenu()
+                                              void updateTeamSkillPublication(skill.bundlePath, 'published')
+                                            },
+                                          }]),
+                                      {
+                                        key: 'archive-publication',
+                                        label: tx('归档团队共享', 'Archive team share'),
+                                        tone: 'danger' as const,
+                                        disabled: Boolean(teamSkillPublishingPath) || publication?.status === 'archived',
+                                        onSelect: () => {
+                                          closeMenu()
+                                          void updateTeamSkillPublication(skill.bundlePath, 'archived')
+                                        },
+                                      },
+                                    ]
+                                  : []),
+                                ...(activeTeamID && selectedTeam?.can_write && !selectedTeam?.can_manage_members && publication?.status !== 'published'
+                                  ? [{
+                                      key: 'request-review',
+                                      label: teamSkillPublishingPath === normalizedSkillPath ? tx('处理中...', 'Working...') : tx('提交审查', 'Request review'),
+                                      disabled: Boolean(teamSkillPublishingPath) || publication?.review_status === 'requested',
+                                      onSelect: () => {
+                                        closeMenu()
+                                        void requestTeamSkillReview(skill.bundlePath)
+                                      },
+                                    }]
+                                  : []),
+                                ...(!skill.read_only && canWriteCurrentScope
+                                  ? [{
+                                      key: 'delete',
+                                      label: tx('删除', 'Delete'),
+                                      tone: 'danger' as const,
+                                      onSelect: () => {
+                                        closeMenu()
+                                        void requestDelete([skill.bundlePath])
+                                      },
+                                    }]
+                                  : []),
+                              ]}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            </div>
+
+            {showSkillDetailPane && selectedSkillDetailInfo ? (
+              <aside className="skill-detail-panel skill-detail-preview-panel" aria-labelledby="skill-detail-preview-title">
+                <div className="skill-detail-preview-head">
+                  <div className="skill-detail-head">
+                    <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true" />
+                    <div className="skill-detail-head-copy">
+                      <div className="skill-detail-title-row">
+                        <strong id="skill-detail-preview-title">{selectedSkillDetailInfo.skill.name}</strong>
+                        <div className="skill-detail-title-badges">
+                          {skillDetailVersionLabel ? (
+                            <span className="skill-detail-title-badge">{skillDetailVersionLabel}</span>
+                          ) : null}
+                          <span className="skill-detail-title-badge is-soft">{skillScopeLabel}</span>
                         </div>
+                      </div>
+                      <div className="skill-detail-meta-row">
+                        <span className="skill-detail-meta-item">
+                          <span className="skill-detail-meta-avatar" aria-hidden="true">{activeTeamID ? 'T' : 'P'}</span>
+                          <span>{skillDetailSpaceLabel}</span>
+                        </span>
+                        <span className="skill-detail-meta-sep" aria-hidden="true" />
+                        <span className="skill-detail-meta-item">{skillDetailUpdatedLabel}</span>
+                      </div>
+                      <p className="skill-detail-description">{selectedSkillDetailInfo.tile.description}</p>
+                    </div>
+                  </div>
+                  <div className="skill-detail-preview-actions">
+                    <button className="btn btn-sm" type="button" onClick={() => openBundleDetail(selectedSkillDetailInfo.skill.bundleId)}>
+                      {tx('打开文件夹', 'Open folder')}
+                    </button>
+                    {selectedSkillDetailInfo.installActionLabel ? (
+                      <button
+                        className="btn btn-sm btn-primary"
+                        type="button"
+                        disabled={Boolean(copyingSkillPath)}
+                        onClick={() => { void handleCopySkillAction(selectedSkillDetailInfo.skill.bundlePath, selectedSkillDetailInfo.installActionOverwrite) }}
+                      >
+                        {selectedSkillDetailInfo.installActionBusy ? tx('处理中...', 'Working...') : selectedSkillDetailInfo.installActionLabel}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="skill-detail-preview-body">
+                  <div className="skill-detail-preview-block">
+                    <div className="skill-detail-preview-block-head">
+                      <strong>{tx('当前状态', 'Current status')}</strong>
+                      <span>{skillDetailPrimaryStatus}</span>
+                    </div>
+                    <div className="skill-detail-badges">
+                      {selectedSkillDetailInfo.tile.source ? <span className="materials-tile-pill materials-source-pill">{sourceLabel(selectedSkillDetailInfo.tile.source, locale)}</span> : null}
+                      {selectedSkillDetailInfo.publication ? (
+                        <span className={`materials-tile-pill team-skill-publication-pill is-${selectedSkillDetailInfo.publication.status}`}>
+                          {teamSkillPublicationLabel(selectedSkillDetailInfo.publication, tx)}
+                        </span>
+                      ) : null}
+                      {selectedSkillDetailInfo.reviewLabel ? (
+                        <span className={`materials-tile-pill team-skill-review-pill is-${selectedSkillDetailInfo.publication?.review_status || 'none'}`}>
+                          {selectedSkillDetailInfo.reviewLabel}
+                        </span>
+                      ) : null}
+                      {selectedSkillDetailInfo.installStatus ? (
+                        <span className={`materials-tile-pill team-skill-install-pill is-${selectedSkillDetailInfo.installStatus.replace('_', '-')}`}>
+                          {teamSkillInstallLabel(selectedSkillDetailInfo.installStatus, tx)}
+                        </span>
+                      ) : null}
+                      {selectedSkillDetailInfo.tile.learningScore !== undefined ? (
+                        <span className={`materials-tile-pill skill-score-pill ${selectedSkillDetailInfo.scoreClass}`}>
+                          {tx('健康度 ', 'Health ')}{selectedSkillDetailInfo.tile.learningScore}%
+                        </span>
                       ) : null}
                     </div>
                   </div>
+
+                  <div className="skill-detail-preview-grid">
+                    <div className="skill-detail-preview-card">
+                      <span>{tx('Hub 路径', 'Hub path')}</span>
+                      <strong>{selectedSkillDetailPath}</strong>
+                      <button className="btn btn-sm" type="button" onClick={() => void copySkillPath(selectedSkillDetailPath)}>
+                        {copiedSkillPath === selectedSkillDetailPath ? tx('已复制', 'Copied') : tx('复制路径', 'Copy path')}
+                      </button>
+                    </div>
+                    <div className="skill-detail-preview-card">
+                      <span>{tx('包含文件', 'Included files')}</span>
+                      <strong>{skillDetailFileEntries.length}</strong>
+                      <small>{tx('读取到的 bundle 文件数', 'Bundle files loaded')}</small>
+                    </div>
+                  </div>
+
+                  <div className="skill-detail-preview-block">
+                    <div className="skill-detail-preview-block-head">
+                      <strong>{tx('快速预览', 'Quick preview')}</strong>
+                      <button className="btn btn-sm" type="button" onClick={() => openFileEditor(selectedSkillDetailInfo.skill.path)}>
+                        {tx('编辑 SKILL.md', 'Edit SKILL.md')}
+                      </button>
+                    </div>
+                    {skillDetailLoading ? (
+                      <div className="skill-detail-reading-empty">
+                        <strong>{tx('正在读取 Skill 正文...', 'Loading skill content...')}</strong>
+                        <p>{tx('会同时加载 bundle 文件和主文档。', 'Bundle files and the primary document are loading together.')}</p>
+                      </div>
+                    ) : skillDetailSnippet ? (
+                      <pre className="skill-detail-snippet"><code>{skillDetailSnippet}</code></pre>
+                    ) : (
+                      <div className="skill-detail-reading-empty">
+                        <strong>{tx('还没有可读正文', 'No readable document yet')}</strong>
+                        <p>{tx('这个 Skill 目前只有摘要，还没有完整的正文内容。', 'This skill currently has a summary but no full document body yet.')}</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="skill-detail-preview-block">
+                    <div className="skill-detail-preview-block-head">
+                      <strong>{tx('文件预览', 'Files')}</strong>
+                      <button className="btn btn-sm" type="button" onClick={() => { void handleDownloadZip(selectedSkillDetailInfo.skill.bundlePath) }}>
+                        {tx('下载 ZIP', 'Download ZIP')}
+                      </button>
+                    </div>
+                    <div className="skill-detail-file-list">
+                      {skillDetailFilePreview.length > 0 ? skillDetailFilePreview.map((entry) => {
+                        const suffix = entry.is_dir
+                          ? tx('目录', 'Folder')
+                          : (entry.name.split('.').pop() || tx('文件', 'File')).toUpperCase()
+                        return (
+                          <button
+                            key={entry.path}
+                            type="button"
+                            className="skill-detail-file-row"
+                            onClick={() => {
+                              if (entry.is_dir) openBundleFolder(entry.path)
+                              else if (isEditableFile(entry)) openFileEditor(entry.path)
+                            }}
+                          >
+                            <span className={`skill-detail-file-badge${entry.is_dir ? ' is-dir' : ''}`}>{suffix}</span>
+                            <span className="skill-detail-file-copy">
+                              <strong>{entry.name}</strong>
+                              <small>{entry.path.replace(`${selectedSkillDetailBundlePath}/`, '')}</small>
+                            </span>
+                          </button>
+                        )
+                      }) : (
+                        <div className="skill-target-empty">
+                          {tx('这个 bundle 里还没有列出文件。', 'No files are listed in this bundle yet.')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="skill-detail-preview-block">
+                    <div className="skill-detail-preview-block-head">
+                      <strong>{tx('支持平台', 'Supported platforms')}</strong>
+                      <button type="button" className="btn btn-sm" onClick={() => setActiveTab('assignments')}>
+                        {tx('管理分配', 'Manage')}
+                      </button>
+                    </div>
+                    <div className="skill-detail-platform-list">
+                      {skillAgentTargets.length > 0 ? skillAgentTargets.map((agent) => {
+                        const isAssigned = selectedSkillDetailInfo.tile.assignedAgents?.includes(agent.id) || false
+                        return (
+                          <div key={agent.id} className={`skill-detail-platform-row${isAssigned ? ' is-assigned' : ''}`}>
+                            <span className="skill-detail-platform-name">
+                              <strong>{agent.name}</strong>
+                              <small>{agent.pathHint}</small>
+                            </span>
+                            <em>{isAssigned ? agent.label : tx('可接入', 'Available')}</em>
+                          </div>
+                        )
+                      }) : (
+                        <div className="skill-target-empty">
+                          {tx('还没有读取到本机工具目标。', 'No local tool targets loaded yet.')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <section className={`skill-detail-sidebar-section skill-detail-quality${selectedSkillDetailInfo.tile.qualityFindings?.length ? '' : ' is-clean'}`}>
+                    <strong>{tx('质量提示', 'Quality notes')}</strong>
+                    {selectedSkillDetailInfo.tile.qualityFindings?.length ? (
+                      selectedSkillDetailInfo.tile.qualityFindings.slice(0, 3).map((finding, index) => (
+                        <p key={`${finding.title}-${index}`}>
+                          <span>{finding.title}</span>
+                          {finding.message}
+                        </p>
+                      ))
+                    ) : (
+                      <p>{tx('当前没有明显质量问题。', 'No obvious quality findings right now.')}</p>
+                    )}
+                  </section>
                 </div>
-              )
-            })}
+              </aside>
+            ) : null}
+
+            {showSkillDetailModal ? (
+              <div
+                className="skill-detail-modal-backdrop"
+                onMouseDown={(event) => {
+                  if (event.target === event.currentTarget) setSkillDetailOpen(false)
+                }}
+              >
+                <aside
+                  className="skill-detail-panel skill-detail-modal"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="skill-detail-modal-title"
+                  onMouseDown={(event) => event.stopPropagation()}
+                >
+                  {selectedSkillDetailInfo ? (
+                    <>
+                      <div className="skill-detail-modal-head">
+                        <div className="skill-detail-head">
+                          <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true" />
+                          <div className="skill-detail-head-copy">
+                            <div className="skill-detail-title-row">
+                              <strong id="skill-detail-modal-title">{selectedSkillDetailInfo.skill.name}</strong>
+                              <div className="skill-detail-title-badges">
+                                {skillDetailVersionLabel ? (
+                                  <span className="skill-detail-title-badge">{skillDetailVersionLabel}</span>
+                                ) : null}
+                                <span className="skill-detail-title-badge is-soft">{skillScopeLabel}</span>
+                              </div>
+                            </div>
+                            <div className="skill-detail-meta-row">
+                              <span className="skill-detail-meta-item">
+                                <span className="skill-detail-meta-avatar" aria-hidden="true">{activeTeamID ? 'T' : 'P'}</span>
+                                <span>{skillDetailSpaceLabel}</span>
+                              </span>
+                              <span className="skill-detail-meta-sep" aria-hidden="true" />
+                              <span className="skill-detail-meta-item">{skillDetailUpdatedLabel}</span>
+                            </div>
+                            <p className="skill-detail-description">{selectedSkillDetailInfo.tile.description}</p>
+                            <div className="skill-detail-badges">
+                              {selectedSkillDetailInfo.tile.source ? <span className="materials-tile-pill materials-source-pill">{sourceLabel(selectedSkillDetailInfo.tile.source, locale)}</span> : null}
+                              {selectedSkillDetailInfo.publication ? (
+                                <span className={`materials-tile-pill team-skill-publication-pill is-${selectedSkillDetailInfo.publication.status}`}>
+                                  {teamSkillPublicationLabel(selectedSkillDetailInfo.publication, tx)}
+                                </span>
+                              ) : null}
+                              {selectedSkillDetailInfo.reviewLabel ? (
+                                <span className={`materials-tile-pill team-skill-review-pill is-${selectedSkillDetailInfo.publication?.review_status || 'none'}`}>
+                                  {selectedSkillDetailInfo.reviewLabel}
+                                </span>
+                              ) : null}
+                              {selectedSkillDetailInfo.installStatus ? (
+                                <span className={`materials-tile-pill team-skill-install-pill is-${selectedSkillDetailInfo.installStatus.replace('_', '-')}`}>
+                                  {teamSkillInstallLabel(selectedSkillDetailInfo.installStatus, tx)}
+                                </span>
+                              ) : null}
+                              {selectedSkillDetailInfo.tile.learningScore !== undefined ? (
+                                <span className={`materials-tile-pill skill-score-pill ${selectedSkillDetailInfo.scoreClass}`}>
+                                  {tx('健康度 ', 'Health ')}{selectedSkillDetailInfo.tile.learningScore}%
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="skill-detail-head-actions">
+                          <button className="btn skill-detail-head-button" type="button" onClick={() => openBundleDetail(selectedSkillDetailInfo.skill.bundleId)}>
+                            {tx('打开 Skill 文件夹', 'Open skill folder')}
+                          </button>
+                          {selectedSkillDetailInfo.installActionLabel ? (
+                            <button
+                              className="btn btn-primary skill-detail-head-button skill-detail-head-button-primary"
+                              type="button"
+                              disabled={Boolean(copyingSkillPath)}
+                              onClick={() => { void handleCopySkillAction(selectedSkillDetailInfo.skill.bundlePath, selectedSkillDetailInfo.installActionOverwrite) }}
+                            >
+                              {selectedSkillDetailInfo.installActionBusy ? tx('处理中...', 'Working...') : selectedSkillDetailInfo.installActionLabel}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="modal-icon-btn skill-detail-modal-close"
+                            aria-label={tx('关闭详情', 'Close detail')}
+                            onClick={() => setSkillDetailOpen(false)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="skill-detail-modal-body">
+                        <div className="skill-detail-reading-pane">
+                          {skillDetailError ? (
+                            <div className="skill-detail-inline-alert">{skillDetailError}</div>
+                          ) : null}
+                          {skillDetailLoading ? (
+                            <div className="skill-detail-reading-empty">
+                              <strong>{tx('正在读取 Skill 正文...', 'Loading skill content...')}</strong>
+                              <p>{tx('会同时加载 bundle 文件和主文档。', 'Bundle files and the primary document are loading together.')}</p>
+                            </div>
+                          ) : skillDetailMarkdownSource ? (
+                            <Suspense
+                              fallback={(
+                                <div className="skill-detail-reading-empty">
+                                  <strong>{tx('正在准备阅读内容...', 'Preparing reading content...')}</strong>
+                                </div>
+                              )}
+                            >
+                              <MarkdownPreview
+                                source={skillDetailMarkdownSource}
+                                className="skill-detail-markdown"
+                                style={{ background: 'transparent' }}
+                              />
+                            </Suspense>
+                          ) : (
+                            <div className="skill-detail-reading-empty">
+                              <strong>{tx('还没有可读正文', 'No readable document yet')}</strong>
+                              <p>{tx('这个 Skill 目前只有摘要，还没有完整的正文内容。', 'This skill currently has a summary but no full document body yet.')}</p>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="skill-detail-modal-sidebar">
+                          <section className="skill-detail-sidebar-section">
+                            <div className="skill-detail-sidebar-head">
+                              <strong>{tx('包含文件', 'Included files')}</strong>
+                              <span>{skillDetailFileEntries.length} {tx('项', 'items')}</span>
+                            </div>
+                            <div className="skill-detail-file-list">
+                              {skillDetailFileEntries.length > 0 ? skillDetailFileEntries.map((entry) => {
+                                const suffix = entry.is_dir
+                                  ? tx('目录', 'Folder')
+                                  : (entry.name.split('.').pop() || tx('文件', 'File')).toUpperCase()
+                                return (
+                                  <button
+                                    key={entry.path}
+                                    type="button"
+                                    className="skill-detail-file-row"
+                                    onClick={() => {
+                                      if (entry.is_dir) openBundleFolder(entry.path)
+                                      else if (isEditableFile(entry)) openFileEditor(entry.path)
+                                    }}
+                                  >
+                                    <span className={`skill-detail-file-badge${entry.is_dir ? ' is-dir' : ''}`}>{suffix}</span>
+                                    <span className="skill-detail-file-copy">
+                                      <strong>{entry.name}</strong>
+                                      <small>{entry.path.replace(`${selectedSkillDetailBundlePath}/`, '')}</small>
+                                    </span>
+                                  </button>
+                                )
+                              }) : (
+                                <div className="skill-target-empty">
+                                  {tx('这个 bundle 里还没有列出文件。', 'No files are listed in this bundle yet.')}
+                                </div>
+                              )}
+                            </div>
+                          </section>
+
+                          <section className="skill-detail-sidebar-section">
+                            <div className="skill-detail-sidebar-head">
+                              <strong>{tx('Hub 路径', 'Hub path')}</strong>
+                              <button className="btn btn-sm" type="button" onClick={() => void copySkillPath(selectedSkillDetailPath)}>
+                                {copiedSkillPath === selectedSkillDetailPath ? tx('已复制', 'Copied') : tx('复制', 'Copy')}
+                              </button>
+                            </div>
+                            <div className="skill-detail-path-card">
+                              <code>{selectedSkillDetailPath}</code>
+                              <small>{selectedSkillDetailInfo.skill.path}</small>
+                            </div>
+                          </section>
+
+                          <section className="skill-detail-sidebar-section">
+                            <div className="skill-detail-sidebar-head">
+                              <strong>{tx('支持平台', 'Supported platforms')}</strong>
+                              <button type="button" className="btn btn-sm" onClick={() => setActiveTab('assignments')}>
+                                {tx('管理分配', 'Manage')}
+                              </button>
+                            </div>
+                            <div className="skill-detail-platform-list">
+                              {skillAgentTargets.length > 0 ? skillAgentTargets.map((agent) => {
+                                const isAssigned = selectedSkillDetailInfo.tile.assignedAgents?.includes(agent.id) || false
+                                return (
+                                  <div key={agent.id} className={`skill-detail-platform-row${isAssigned ? ' is-assigned' : ''}`}>
+                                    <span className="skill-detail-platform-name">
+                                      <strong>{agent.name}</strong>
+                                      <small>{agent.pathHint}</small>
+                                    </span>
+                                    <em>{isAssigned ? agent.label : tx('可接入', 'Available')}</em>
+                                  </div>
+                                )
+                              }) : (
+                                <div className="skill-target-empty">
+                                  {tx('还没有读取到本机工具目标。', 'No local tool targets loaded yet.')}
+                                </div>
+                              )}
+                            </div>
+                          </section>
+
+                          <section className="skill-detail-sidebar-section">
+                            <strong>{tx('快速操作', 'Quick actions')}</strong>
+                            <div className="skill-detail-quick-actions">
+                              <button className="btn btn-sm" type="button" onClick={() => openFileEditor(selectedSkillDetailInfo.skill.path)}>
+                                {tx('编辑 SKILL.md', 'Edit SKILL.md')}
+                              </button>
+                              <button className="btn btn-sm" type="button" onClick={() => { void handleDownloadZip(selectedSkillDetailInfo.skill.bundlePath) }}>
+                                {tx('下载 ZIP', 'Download ZIP')}
+                              </button>
+                            </div>
+                          </section>
+
+                          <section className={`skill-detail-sidebar-section skill-detail-quality${selectedSkillDetailInfo.tile.qualityFindings?.length ? '' : ' is-clean'}`}>
+                            <strong>{tx('质量提示', 'Quality notes')}</strong>
+                            {selectedSkillDetailInfo.tile.qualityFindings?.length ? (
+                              selectedSkillDetailInfo.tile.qualityFindings.slice(0, 4).map((finding, index) => (
+                                <p key={`${finding.title}-${index}`}>
+                                  <span>{finding.title}</span>
+                                  {finding.message}
+                                </p>
+                              ))
+                            ) : (
+                              <p>{tx('当前没有明显质量问题。', 'No obvious quality findings right now.')}</p>
+                            )}
+                          </section>
+
+                          {activeTeamID && selectedTeam?.can_manage_members ? (
+                            <section className="skill-detail-sidebar-section skill-detail-admin-actions">
+                              <strong>{tx('团队发布', 'Team publishing')}</strong>
+                              <div>
+                                <button
+                                  className="btn btn-sm"
+                                  type="button"
+                                  disabled={Boolean(teamSkillPublishingPath) || selectedSkillDetailInfo.publication?.status === 'published'}
+                                  onClick={() => { void updateTeamSkillPublication(selectedSkillDetailInfo.skill.bundlePath, 'published') }}
+                                >
+                                  {tx('发布', 'Publish')}
+                                </button>
+                                <button
+                                  className="btn btn-sm"
+                                  type="button"
+                                  disabled={Boolean(teamSkillPublishingPath) || selectedSkillDetailInfo.publication?.status === 'draft'}
+                                  onClick={() => { void updateTeamSkillPublication(selectedSkillDetailInfo.skill.bundlePath, 'draft') }}
+                                >
+                                  {tx('草稿', 'Draft')}
+                                </button>
+                                <button
+                                  className="btn btn-sm"
+                                  type="button"
+                                  disabled={Boolean(teamSkillPublishingPath) || selectedSkillDetailInfo.publication?.status === 'archived'}
+                                  onClick={() => { void updateTeamSkillPublication(selectedSkillDetailInfo.skill.bundlePath, 'archived') }}
+                                >
+                                  {tx('归档', 'Archive')}
+                                </button>
+                              </div>
+                            </section>
+                          ) : null}
+
+                          {skillDetailAssignedTargets.length > 0 ? (
+                            <section className="skill-detail-sidebar-section">
+                              <strong>{tx('已分配目标', 'Assigned targets')}</strong>
+                              <div className="skill-detail-assigned-list">
+                                {skillDetailAssignedTargets.map((agent) => (
+                                  <span key={`assigned-${agent.id}`} className="materials-tile-pill skill-agents-pill">{agent.name}</span>
+                                ))}
+                              </div>
+                            </section>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="skill-detail-modal-footer">
+                        <div className={`skill-detail-footer-status${skillDetailError ? ' is-warn' : ''}`}>
+                          <span className="skill-detail-footer-dot" aria-hidden="true" />
+                          <span>
+                            {skillDetailLoading
+                              ? tx('详情读取中', 'Loading details')
+                              : skillDetailError
+                                ? tx('部分信息未加载完整', 'Some details could not be loaded')
+                                : tx('详情已就绪', 'Detail ready')}
+                          </span>
+                        </div>
+                        <div className="skill-detail-footer-meta">
+                          {skillDetailUpdatedAt ? formatDateTime(skillDetailUpdatedAt, locale) : ''}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="skill-detail-empty">
+                      <strong>{tx('选择一个 Skill', 'Select a skill')}</strong>
+                      <p>{tx('详情、路径复制和团队操作会显示在这里。', 'Details, path copy, and team actions appear here.')}</p>
+                    </div>
+                  )}
+                </aside>
+              </div>
+            ) : null}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       <ResourceConfirmDialog
         open={Boolean(deleteDialog)}

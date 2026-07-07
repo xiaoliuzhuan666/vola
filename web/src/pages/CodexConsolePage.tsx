@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
+import "@uiw/react-markdown-preview/markdown.css";
 import {
   api,
+  pickLocalDirectory,
   type CodexConsoleAutomation,
   type CodexConsoleArtifact,
+  type CodexConsoleArtifactReviewRequest,
   type CodexConsoleArtifactRegistrySaveResponse,
   type CodexConsoleArtifactRegistrySummary,
   type CodexConsoleHandoverItem,
@@ -18,18 +21,42 @@ import {
   type CodexConsoleSkillCandidateAssignPreviewResponse,
   type CodexConsoleSkillCandidateSaveResponse,
   type CodexConsoleThread,
+  type LocalCodexProjectDocsImportResponse,
+  type LocalDocumentReadStatusResponse,
+  type LocalDocumentPreviewResponse,
   type LocalKnowledgeConcept,
   type LocalKnowledgeDocument,
+  type LocalKnowledgeDocumentGitStatus,
+  type LocalKnowledgeHeading,
   type LocalKnowledgeIndexResponse,
+  type LocalKnowledgeIndexTaskResponse,
   type LocalKnowledgeTreeNode,
+  type LocalDocumentLibraryUploadResponse,
+  type LocalLibraryTrackedRoot,
   type LocalSkillSyncAgentPlan,
   type SkillAgentTarget,
+  type Team,
 } from "../api";
 import { useI18n } from "../i18n";
 
+const MarkdownPreview = lazy(() => import("@uiw/react-markdown-preview/nohighlight"));
+
 type ConsoleView = "brief" | "context_index" | "threads" | "runs" | "automations" | "artifacts" | "hooks" | "memory" | "handovers" | "skill_candidates";
 type SkillCandidateAgentID = "claude-code" | "codex" | "cursor" | "gemini-cli";
+type CodexConsoleMemorySyncTarget = "profile" | "project" | "people";
+type CodexConsoleArtifactReviewStatus = "final" | "handoff" | "intermediate" | "evidence" | "log" | "ignored";
 type LocalContextCategory = "important" | "project" | "skills" | "mcp" | "handoff" | "research" | "docs" | "other";
+type LocalContextProgress = {
+  percent: number;
+  title: string;
+  detail: string;
+  tone?: "idle" | "running" | "done" | "error";
+};
+type LocalContextProgressStep = LocalContextProgress & {
+  delayMs?: number;
+};
+type LocalGitStageAction = "stage" | "unstage";
+type LocalContextReviewDecision = "unreviewed" | "final" | "skill" | "project" | "mcp" | "memory" | "ignored";
 type SkillCandidateAgentOption = {
   id: SkillCandidateAgentID;
   name: string;
@@ -73,6 +100,74 @@ const SKILL_CANDIDATE_AGENT_OPTIONS: SkillCandidateAgentOption[] = [
     noteEn: "Keeps the assignment for manual use from GEMINI.md-style guidance.",
   },
 ];
+
+const PROJECT_DOCS_UI_VERSION = "project-docs-ui-20260701-doc-pack-flow";
+const LOCAL_CONTEXT_MAX_MARKDOWN = 900;
+const LOCAL_CONTEXT_MAX_PROJECTS = 160;
+const LOCAL_CONTEXT_INDEX_PAGE_SIZE = 120;
+const LOCAL_CONTEXT_DOC_ROW_HEIGHT = 108;
+const LOCAL_CONTEXT_DOC_ROW_OVERSCAN = 6;
+const LOCAL_CONTEXT_REVIEW_DECISIONS_KEY = "vola.local_context_review.decisions.v1";
+const LOCAL_CONTEXT_REVIEW_NOTES_KEY = "vola.local_context_review.notes.v1";
+const LOCAL_CONTEXT_REVIEW_OPTIONS: Array<{ decision: LocalContextReviewDecision; zh: string; en: string }> = [
+  { decision: "final", zh: "标记最终资料", en: "Mark final" },
+  { decision: "skill", zh: "加入 Skill 候选", en: "Skill candidate" },
+  { decision: "project", zh: "加入项目资料", en: "Project material" },
+  { decision: "mcp", zh: "加入 MCP 资料", en: "MCP material" },
+  { decision: "memory", zh: "加入长期上下文", en: "Long-term context" },
+  { decision: "ignored", zh: "忽略", en: "Ignore" },
+];
+
+function readLocalContextReviewRecord(key: string): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(key) || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalContextReviewRecord(key: string, value: Record<string, string>) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+function localContextReviewDecisionLabel(decision: LocalContextReviewDecision, tx: (zh: string, en: string) => string) {
+  switch (decision) {
+    case "final":
+      return tx("最终资料", "Final material");
+    case "skill":
+      return tx("Skill 候选", "Skill candidate");
+    case "project":
+      return tx("项目资料", "Project material");
+    case "mcp":
+      return "MCP";
+    case "memory":
+      return tx("长期上下文", "Long-term context");
+    case "ignored":
+      return tx("忽略", "Ignored");
+    default:
+      return tx("待审查", "Unreviewed");
+  }
+}
+
+function normalizeLocalContextReviewDecision(value: string | undefined): LocalContextReviewDecision {
+  switch (value) {
+    case "final":
+    case "skill":
+    case "project":
+    case "mcp":
+    case "memory":
+    case "ignored":
+      return value;
+    default:
+      return "unreviewed";
+  }
+}
 
 function consoleViewFromSearch(search: string): ConsoleView {
   const value = new URLSearchParams(search).get("view");
@@ -241,6 +336,275 @@ function buildLocalContextPrompt(
   return lines.join("\n");
 }
 
+function summarizeLines(items: string[], limit = 4) {
+  const cleaned = Array.from(new Set(items.map((item) => `${item || ""}`.trim()).filter(Boolean)));
+  return cleaned.slice(0, limit);
+}
+
+function buildQuestionCard(
+  docs: LocalKnowledgeDocument[],
+  concepts: LocalKnowledgeConcept[],
+  tx: (zh: string, en: string) => string,
+) {
+  const docLines = summarizeLines(docs.map((doc) => `- ${doc.path}`), 5);
+  const conceptLines = summarizeLines(concepts.map((concept) => `- ${concept.name}`), 5);
+  return [
+    tx("# 问题卡", "# Question card"),
+    "",
+    tx("- 我想解决：", "- I want to solve:"),
+    tx("- 现在约束：", "- Current constraints:"),
+    tx("- 先读这几份资料：", "- Read these docs first:"),
+    ...(docLines.length ? docLines : [tx("- 暂无已选文档", "- No selected docs yet")]),
+    ...(conceptLines.length ? [tx("- 先记住这些概念：", "- Keep these concepts in mind:"), ...conceptLines] : []),
+    tx("- 读完输出什么：", "- What should the AI produce after reading:"),
+  ].join("\n");
+}
+
+function buildDecisionCard(
+  docs: LocalKnowledgeDocument[],
+  activeDoc: LocalKnowledgeDocument | null,
+  tx: (zh: string, en: string) => string,
+) {
+  const evidenceLines = summarizeLines(
+    docs.map((doc) => `- ${doc.title || fileNameFromPath(doc.path)}`),
+    4,
+  );
+  return [
+    tx("# 决策卡", "# Decision card"),
+    "",
+    tx("- 当前结论：", "- Current decision:"),
+    tx("- 依据资料：", "- Evidence:"),
+    ...(evidenceLines.length ? evidenceLines : [tx("- 暂无已选资料", "- No selected evidence yet")]),
+    activeDoc?.summary ? `${tx("- 当前文档提醒：", "- Active doc note:")} ${shortPreview(activeDoc.summary, 88)}` : tx("- 当前文档提醒：", "- Active doc note:"),
+    tx("- 影响范围：", "- Impact:"),
+    tx("- 待验证：", "- Still unverified:"),
+  ].join("\n");
+}
+
+function buildHandoffCard(
+  docs: LocalKnowledgeDocument[],
+  uploadResult: LocalDocumentLibraryUploadResponse | null,
+  tx: (zh: string, en: string) => string,
+) {
+  const pathLines = summarizeLines(
+    [
+      ...(uploadResult?.index_path ? [`- ${uploadResult.index_path}`] : []),
+      ...(uploadResult?.evolution_path ? [`- ${uploadResult.evolution_path}`] : []),
+      ...(uploadResult?.wiki_index_path ? [`- ${uploadResult.wiki_index_path}`] : []),
+      ...(uploadResult?.wiki_log_path ? [`- ${uploadResult.wiki_log_path}`] : []),
+      ...docs.map((doc) => `- ${doc.path}`),
+    ],
+    5,
+  );
+  const progressLine = uploadResult
+    ? tx(
+        `- 当前进度：已保存 ${uploadResult.files.length} 篇文档到 Vola 文档库。`,
+        `- Current progress: ${uploadResult.files.length} docs saved to the Vola document library.`,
+      )
+    : tx(
+        `- 当前进度：已选 ${docs.length} 篇文档，还没保存到 Vola 文档库。`,
+        `- Current progress: ${docs.length} docs selected and not yet saved to the Vola document library.`,
+      );
+  return [
+    tx("# 交接卡", "# Handoff card"),
+    "",
+    progressLine,
+    tx("- 关键路径：", "- Key paths:"),
+    ...(pathLines.length ? pathLines : [tx("- 暂无关键路径", "- No key paths yet")]),
+    tx("- 风险：", "- Risks:"),
+    tx("- 下一步：", "- Next step:"),
+  ].join("\n");
+}
+
+function buildLibraryResultCard(
+  uploadResult: LocalDocumentLibraryUploadResponse | null,
+  tx: (zh: string, en: string) => string,
+) {
+  if (!uploadResult) return "";
+  const lines = [
+    tx("# 文档库结果", "# Library result"),
+    "",
+    `${tx("- 文档库目录：", "- Library root:")} ${uploadResult.destination_root}`,
+    uploadResult.team_root ? `${tx("- 团队目录：", "- Team root:")} ${uploadResult.team_root}` : "",
+    uploadResult.index_path ? `${tx("- index.md：", "- index.md:")} ${uploadResult.index_path}` : "",
+    uploadResult.evolution_path ? `${tx("- evolution.md：", "- evolution.md:")} ${uploadResult.evolution_path}` : "",
+    uploadResult.wiki_root_path ? `${tx("- 整理产物目录：", "- Wiki root:")} ${uploadResult.wiki_root_path}` : "",
+    uploadResult.wiki_index_path ? `${tx("- .vola/index/index.md：", "- .vola/index/index.md:")} ${uploadResult.wiki_index_path}` : "",
+    uploadResult.wiki_log_path ? `${tx("- .vola/index/log.md：", "- .vola/index/log.md:")} ${uploadResult.wiki_log_path}` : "",
+    tx("- 同步规则：这批资料默认保存在 Vola，并可同步到云端；不会加入 Git 备份。", "- Sync rule: this batch is saved in Vola and can sync to the cloud; it is not added to Git backup."),
+    uploadResult.public_share?.url ? `${tx("- 公开分享：", "- Public share:")} ${uploadResult.public_share.url}` : "",
+    tx("- 给 Codex：复制给 Codex 的说明。", "- For Codex: copy the instructions for Codex."),
+  ].filter(Boolean);
+  return lines.join("\n");
+}
+
+function friendlyLocalContextError(err: any, fallback: string, tx: (zh: string, en: string) => string) {
+  const message = String(err?.message || "");
+  if (/Load failed|Failed to fetch|NetworkError|Network request failed/i.test(message)) {
+    return tx(
+      "这次请求被系统中断了。Vola 本地服务可能仍在运行，请刷新后重试；如果连续出现，再重新打开 Vola。",
+      "This request was interrupted. The Vola local service may still be running; refresh and retry. If it repeats, reopen Vola.",
+    );
+  }
+  if (/session expired|unauthorized|401/i.test(message)) {
+    return tx(
+      "本机访问授权已过期。请重新打开 Vola，应用会自动刷新本机访问权限。",
+      "Local access expired. Reopen Vola so the app can refresh local access automatically.",
+    );
+  }
+  if (/local mode|only available in local mode/i.test(message)) {
+    return tx(
+      "项目文档导入只能在 Vola 桌面版使用。请确认现在打开的是桌面 App，不是浏览器里的网页版本。",
+      "Project docs import is only available in the Vola desktop app. Make sure you are using the desktop app, not the browser version.",
+    );
+  }
+  if (/storage quota exceeded|user storage quota exceeded/i.test(message)) {
+    return tx(
+      "Vola 本机资料库空间不足。请先连接云账号同步资料，或到设置里提高本机资料库容量后再导入项目文档。",
+      "Vola local library storage is full. Sync to a cloud account first, or raise the local library storage limit in settings before importing project docs.",
+    );
+  }
+  return message || fallback;
+}
+
+function friendlyLocalDocumentPreviewError(err: any, fallback: string, tx: (zh: string, en: string) => string) {
+  const message = String(err?.message || "");
+  if (/Desktop, Documents, and Downloads|protected media or app folder|system or application folders/i.test(message)) {
+    return tx(
+      "这篇资料在系统保护目录或过宽的个人目录下。Vola 不会自动预览这些位置，避免触发音乐、图片、应用等系统权限弹窗；请把明确要审查的项目目录登记到 Vola 后再读。",
+      "This file is in a protected system folder or a broad personal folder. Vola will not auto-preview it to avoid macOS media, app, or system permission prompts. Register a specific project folder before reading it.",
+    );
+  }
+  if (/symlinked/i.test(message)) {
+    return tx(
+      "这条路径包含符号链接，Vola 不会自动跟随它预览，避免读到预期外的位置。",
+      "This path contains a symlink. Vola will not follow it automatically because it could point somewhere unexpected.",
+    );
+  }
+  if (/only Markdown files/i.test(message)) {
+    return tx("当前只支持预览 Markdown 文件。", "Only Markdown files can be previewed here.");
+  }
+  if (/sensitive-looking Markdown/i.test(message)) {
+    return tx(
+      "这篇 Markdown 看起来可能包含敏感信息，Vola 不会自动预览。需要保存时请先人工确认内容。",
+      "This Markdown looks sensitive, so Vola will not auto-preview it. Review it manually before saving.",
+    );
+  }
+  return friendlyLocalContextError(err, fallback, tx);
+}
+
+function waitLocalContext(ms: number) {
+  return new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+}
+
+function localKnowledgeTaskProgress(
+  task: LocalKnowledgeIndexTaskResponse | null,
+  tx: (zh: string, en: string) => string,
+): LocalContextProgress {
+  if (!task) {
+    return {
+      percent: 8,
+      title: tx("准备索引", "Preparing index"),
+      detail: tx("任务正在创建。", "Creating the task."),
+      tone: "running",
+    };
+  }
+  if (task.status === "done") {
+    return {
+      percent: 100,
+      title: tx("Markdown 已整理好", "Markdown is ready"),
+      detail: tx(
+        `已建立 ${task.document_count || 0} 个 Markdown 的索引，可以分页查看和保存。`,
+        `Indexed ${task.document_count || 0} Markdown files. You can page through and save them now.`,
+      ),
+      tone: "done",
+    };
+  }
+  if (task.status === "failed") {
+    return {
+      percent: 100,
+      title: tx("整理目录失败", "Folder organization failed"),
+      detail: task.error || task.progress?.detail || tx("本地索引任务失败。", "The local index task failed."),
+      tone: "error",
+    };
+  }
+  if (task.status === "canceled") {
+    return {
+      percent: 100,
+      title: tx("已取消扫描", "Scan canceled"),
+      detail: tx("本次 Markdown 索引任务已停止，可以重新扫描。", "This Markdown index task stopped. You can scan again."),
+      tone: "idle",
+    };
+  }
+  if (task.status === "canceling") {
+    return {
+      percent: Math.max(10, Math.min(98, task.progress?.percent || 20)),
+      title: tx("正在停止扫描", "Stopping scan"),
+      detail: tx("已收到停止请求，正在结束当前文件处理。", "Stop requested; finishing the current file operation."),
+      tone: "running",
+    };
+  }
+  return {
+    percent: Math.max(8, Math.min(92, task.progress?.percent || 18)),
+    title: tx("扫描 Markdown", "Scanning Markdown"),
+    detail: tx(
+      task.root_count
+        ? `正在读取 ${task.root_count} 个项目目录，结果会分批返回。`
+        : "正在读取项目目录，结果会分批返回。",
+      task.root_count
+        ? `Reading ${task.root_count} project folders. Results will be returned in pages.`
+        : "Reading project folders. Results will be returned in pages.",
+    ),
+    tone: "running",
+  };
+}
+
+function localKnowledgeTaskStatusLabel(
+  status: LocalKnowledgeIndexTaskResponse["status"] | undefined,
+  tx: (zh: string, en: string) => string,
+) {
+  switch (status) {
+    case "queued":
+      return tx("排队中", "Queued");
+    case "running":
+      return tx("扫描中", "Running");
+    case "canceling":
+      return tx("停止中", "Stopping");
+    case "done":
+      return tx("已完成", "Done");
+    case "failed":
+      return tx("失败", "Failed");
+    case "canceled":
+      return tx("已取消", "Canceled");
+    default:
+      return tx("未开始", "Not started");
+  }
+}
+
+function mergeLocalKnowledgeIndexPage(
+  current: LocalKnowledgeIndexResponse | null,
+  page: LocalKnowledgeIndexResponse,
+) {
+  if (!current) {
+    return {
+      ...page,
+      documents: [...(page.documents || [])],
+    };
+  }
+  const seen = new Set(current.documents.map((doc) => doc.path));
+  const nextDocuments = [...current.documents];
+  for (const doc of page.documents || []) {
+    if (!seen.has(doc.path)) {
+      seen.add(doc.path);
+      nextDocuments.push(doc);
+    }
+  }
+  return {
+    ...page,
+    documents: nextDocuments,
+  };
+}
+
 function buildLocalContextGroups(docs: LocalKnowledgeDocument[]) {
   const groups = docs.reduce<Record<LocalContextCategory, LocalKnowledgeDocument[]>>((acc, doc) => {
     const category = classifyMarkdownCandidate(doc);
@@ -277,6 +641,139 @@ function localKnowledgeConceptsForPaths(index: LocalKnowledgeIndexResponse | nul
     });
 }
 
+function mergeLocalKnowledgeGitStatuses(
+  index: LocalKnowledgeIndexResponse | null,
+  statuses: LocalKnowledgeDocumentGitStatus[],
+) {
+  if (!index || !statuses.length) return index;
+  const byPath = new Map(statuses.map((status) => [status.path, status]));
+  return {
+    ...index,
+    documents: index.documents.map((doc) => {
+      const status = byPath.get(doc.path);
+      if (!status) return doc;
+      return {
+        ...doc,
+        git_root: status.git_root,
+        git_relative_path: status.git_relative_path,
+        git_tracked: status.git_tracked,
+        git_ignored: status.git_ignored,
+        git_staged: status.git_staged,
+        git_worktree_status: status.git_worktree_status,
+        git_index_status: status.git_index_status,
+        git_error: status.git_error,
+      };
+    }),
+  };
+}
+
+function localKnowledgeGitSummary(docs: LocalKnowledgeDocument[]) {
+  return docs.reduce(
+    (acc, doc) => {
+      if (doc.git_root) acc.inGit += 1;
+      if (doc.git_tracked) acc.tracked += 1;
+      if (doc.git_staged) acc.staged += 1;
+      if (doc.git_root && !doc.git_tracked && !doc.git_ignored) acc.untracked += 1;
+      if (doc.git_ignored) acc.ignored += 1;
+      if (doc.git_worktree_status && !doc.git_staged) acc.changed += 1;
+      return acc;
+    },
+    { inGit: 0, tracked: 0, staged: 0, untracked: 0, ignored: 0, changed: 0 },
+  );
+}
+
+function localKnowledgeGitLabel(doc: LocalKnowledgeDocument, tx: (zh: string, en: string) => string) {
+  if (doc.git_error) return tx("Git 状态未知", "Git status unknown");
+  if (!doc.git_root) return tx("非 Git 项目", "Not in Git");
+  if (doc.git_ignored) return tx("已忽略", "Ignored");
+  if (doc.git_staged) return tx("已暂存", "Staged");
+  if (!doc.git_tracked) return tx("未跟踪", "Untracked");
+  if (doc.git_worktree_status) return tx("有改动", "Modified");
+  return tx("Git 管理中", "Tracked");
+}
+
+function localKnowledgeGitDetail(doc: LocalKnowledgeDocument, tx: (zh: string, en: string) => string) {
+  if (doc.git_error) return doc.git_error;
+  if (!doc.git_root) return tx("这篇 Markdown 不在项目 Git 仓库里。", "This Markdown file is not inside a project Git repository.");
+  if (doc.git_ignored) return tx("项目 .gitignore 已忽略它，Vola 不会强制加入暂存区。", "The project .gitignore ignores it; Vola will not force-stage it.");
+  if (doc.git_staged) return tx("已经在项目 Git 暂存区。", "Already in the project Git staging area.");
+  if (!doc.git_tracked) return tx("项目 Git 还没有管理这个文件。", "Project Git does not track this file yet.");
+  if (doc.git_worktree_status) return tx("文件有本地改动，可以加入项目 Git 暂存区。", "The file has local changes and can be staged in project Git.");
+  return tx("项目 Git 已管理，当前没有可暂存改动。", "Tracked by project Git with no stageable changes.");
+}
+
+function localKnowledgeGitSavePolicy(doc: LocalKnowledgeDocument, tx: (zh: string, en: string) => string) {
+  if (!doc.git_root) return tx("保存到 Vola 不会写入任何项目 Git。", "Saving to Vola will not write to any project Git repository.");
+  if (doc.git_ignored) return tx("项目 Git 已忽略它；保存到 Vola 仍只保存 Hub 副本。", "Project Git ignores it; saving to Vola still creates a Hub copy only.");
+  if (doc.git_staged) return tx("它已经在项目 Git 暂存区；保存到 Vola 不会改变暂存状态。", "It is already staged in project Git; saving to Vola does not change that state.");
+  return tx("保存到 Vola 只创建 Hub 副本；是否加入项目 Git 由你单独决定。", "Saving to Vola creates a Hub copy only; project Git staging is a separate decision.");
+}
+
+function localKnowledgeGitTone(doc: LocalKnowledgeDocument) {
+  if (doc.git_error || doc.git_ignored) return "warn";
+  if (doc.git_staged) return "ok";
+  if (doc.git_root && !doc.git_tracked) return "new";
+  if (doc.git_worktree_status) return "changed";
+  if (doc.git_tracked) return "tracked";
+  return "plain";
+}
+
+function canStageLocalKnowledgeDoc(doc: LocalKnowledgeDocument) {
+  if (!doc.git_root || doc.git_error || doc.git_ignored || doc.git_staged) return false;
+  return !doc.git_tracked || !!doc.git_worktree_status;
+}
+
+function canUnstageLocalKnowledgeDoc(doc: LocalKnowledgeDocument) {
+  return !!doc.git_root && !doc.git_error && !!doc.git_staged;
+}
+
+function markdownPreviewAnchor(heading: LocalKnowledgeHeading) {
+  return heading.anchor || heading.text.toLowerCase().trim().replace(/[^\p{Letter}\p{Number}\s-]/gu, "").replace(/\s+/g, "-");
+}
+
+function scrollMarkdownPreviewToHeading(heading: LocalKnowledgeHeading) {
+  if (typeof document === "undefined") return;
+  const anchor = markdownPreviewAnchor(heading);
+  const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(anchor) : anchor.replace(/"/g, '\\"');
+  const target = document.querySelector(`#${escaped}, a[href="#${escaped}"]`) as HTMLElement | null;
+  const headingEl = target?.id === anchor ? target : target?.parentElement;
+  headingEl?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+function localContextReviewSuggestedDecision(doc: LocalKnowledgeDocument | null): LocalContextReviewDecision {
+  if (!doc) return "unreviewed";
+  const category = classifyMarkdownCandidate(doc);
+  if (category === "skills") return "skill";
+  if (category === "mcp") return "mcp";
+  if (category === "project" || category === "handoff" || category === "important") return "project";
+  if ((doc.concepts || []).some((concept) => /memory|preference|profile|长期|记忆/i.test(concept))) return "memory";
+  if (isRecommendedMarkdown(doc)) return "project";
+  return "unreviewed";
+}
+
+function localContextReviewHandoffText(
+  doc: LocalKnowledgeDocument | null,
+  decision: LocalContextReviewDecision,
+  note: string,
+  tx: (zh: string, en: string) => string,
+) {
+  if (!doc) return "";
+  const label = localContextReviewDecisionLabel(decision, tx);
+  const lines = [
+    tx("# Agent Context Review", "# Agent Context Review"),
+    "",
+    `${tx("- 文档：", "- Document:")} ${doc.title || fileNameFromPath(doc.path)}`,
+    `${tx("- 原始路径：", "- Original path:")} ${doc.path}`,
+    `${tx("- 审查结论：", "- Review decision:")} ${label}`,
+    `${tx("- 保存策略：", "- Save policy:")} ${tx("原文不自动改写；保存到 Vola 时创建 Hub 副本，默认不加入项目 Git。", "Do not auto-edit the original file; saving to Vola creates a Hub copy and does not add it to project Git by default.")}`,
+    doc.summary ? `${tx("- AI 摘要：", "- AI summary:")} ${doc.summary}` : "",
+    doc.concepts?.length ? `${tx("- 概念：", "- Concepts:")} ${doc.concepts.slice(0, 8).join(", ")}` : "",
+    note.trim() ? `${tx("- 人工备注：", "- Human note:")} ${note.trim()}` : "",
+    tx("- 下一步：请按审查结论把这份资料转成对应的 Agent 资产，执行前说明会写入哪里。", "- Next step: turn this document into the matching Agent asset and state where it will be written before acting."),
+  ].filter(Boolean);
+  return lines.join("\n");
+}
+
 function findFirstTreeDocument(node: LocalKnowledgeTreeNode): string {
   if (node.kind === "document" && node.path) return node.path;
   for (const child of node.children || []) {
@@ -288,9 +785,9 @@ function findFirstTreeDocument(node: LocalKnowledgeTreeNode): string {
 
 function statusTone(status: string | undefined) {
   const value = (status || "").toLowerCase();
-  if (value === "active" || value === "ok" || value === "succeeded" || value === "synced" || value === "accepted" || value === "low") return "ok";
-  if (value === "paused" || value === "warning" || value === "deferred" || value === "review_required" || value === "manual_required" || value === "possible" || value === "medium") return "warn";
-  if (value === "failed" || value === "error" || value === "high") return "bad";
+  if (["active", "ok", "succeeded", "synced", "accepted", "low", "final", "handoff", "evidence", "observed"].includes(value)) return "ok";
+  if (["paused", "warning", "deferred", "review_required", "manual_required", "possible", "medium", "intermediate", "log", "scheduled_unverified"].includes(value)) return "warn";
+  if (["failed", "error", "high", "ignored", "needs_attention"].includes(value)) return "bad";
   return "neutral";
 }
 
@@ -460,6 +957,130 @@ function artifactRoleLabel(role: string | undefined, tx: (zh: string, en: string
   }
 }
 
+function artifactReviewStatusLabel(status: string | undefined, tx: (zh: string, en: string) => string) {
+  switch ((status || "").toLowerCase()) {
+    case "final":
+      return tx("最终交付物", "Final deliverable");
+    case "handoff":
+      return tx("交接材料", "Handoff material");
+    case "evidence":
+      return tx("验证证据", "Evidence");
+    case "intermediate":
+      return tx("中间文件", "Intermediate");
+    case "log":
+      return tx("运行记录", "Run log");
+    case "ignored":
+      return tx("忽略", "Ignored");
+    default:
+      return tx("未标记", "Unmarked");
+  }
+}
+
+function artifactPreviewKindLabel(kind: string | undefined, tx: (zh: string, en: string) => string) {
+  switch ((kind || "").toLowerCase()) {
+    case "image":
+      return tx("图片", "Image");
+    case "html":
+      return tx("HTML 预览", "HTML preview");
+    case "markdown":
+      return tx("Markdown", "Markdown");
+    case "pdf":
+      return tx("PDF", "PDF");
+    case "document":
+      return tx("文档", "Document");
+    case "presentation":
+      return tx("演示文稿", "Presentation");
+    case "spreadsheet":
+      return tx("表格", "Spreadsheet");
+    case "data":
+      return tx("数据文件", "Data file");
+    case "text":
+      return tx("文本", "Text");
+    default:
+      return tx("未知类型", "Unknown type");
+  }
+}
+
+function artifactOpenStatusLabel(status: string | undefined, tx: (zh: string, en: string) => string) {
+  switch ((status || "").toLowerCase()) {
+    case "copy_path":
+      return tx("可复制本机路径", "Local path can be copied");
+    case "copy_relative_path":
+      return tx("可复制项目相对路径", "Project-relative path can be copied");
+    case "source_record_only":
+      return tx("只有来源记录路径", "Only source record path is available");
+    case "unavailable":
+      return tx("不可打开", "Cannot be opened");
+    default:
+      return tx("未确认", "Unknown");
+  }
+}
+
+function artifactOpenReason(item: CodexConsoleArtifact, tx: (zh: string, en: string) => string) {
+  switch ((item.open_status || "").toLowerCase()) {
+    case "copy_path":
+      return tx(
+        "Vola 记录了这个本机 artifact 路径。复制后用浏览器、预览或对应应用打开；Vola 不会自动读取任意本机文件。",
+        "Vola recorded this local artifact path. Copy it and open it with a browser, preview app, or the matching local app. Vola does not auto-read arbitrary local files.",
+      );
+    case "copy_relative_path":
+      return tx(
+        "Codex 只留下项目相对路径。复制后到对应项目目录里打开；如果项目目录没有登记到 Vola，这里不会直接预览。",
+        "Codex only captured a project-relative path. Copy it and open it from the matching project folder; Vola will not preview it directly unless that project is registered.",
+      );
+    case "source_record_only":
+      return tx(
+        "这条记录只有 Codex session 或来源记录路径，没有 artifact 文件路径。可以先复制来源记录路径，再人工追溯文件。",
+        "This item only has a Codex session or source record path, not an artifact file path. Copy the source record path and trace the file manually.",
+      );
+    case "unavailable":
+      return tx(
+        "Codex 记录里没有可用的本机 artifact 路径，所以这里不能打开或预览。",
+        "The Codex record does not include a usable local artifact path, so Vola cannot open or preview it here.",
+      );
+    default:
+      return item.open_reason || tx("没有足够信息判断打开方式。", "There is not enough information to decide how to open it.");
+  }
+}
+
+function artifactCopyPath(item: CodexConsoleArtifact) {
+  return item.artifact_path || item.source_path || "";
+}
+
+function artifactCopyPathLabel(item: CodexConsoleArtifact, tx: (zh: string, en: string) => string) {
+  if (item.artifact_path) return tx("复制 artifact 路径", "Copy artifact path");
+  if (item.source_path) return tx("复制来源记录路径", "Copy source record path");
+  return tx("没有可复制路径", "No path to copy");
+}
+
+const ARTIFACT_REVIEW_OPTIONS: Array<{
+  status: CodexConsoleArtifactReviewStatus;
+  zh: string;
+  en: string;
+}> = [
+  { status: "final", zh: "最终交付物", en: "Final" },
+  { status: "handoff", zh: "交接材料", en: "Handoff" },
+  { status: "evidence", zh: "验证证据", en: "Evidence" },
+  { status: "intermediate", zh: "中间文件", en: "Intermediate" },
+  { status: "log", zh: "运行记录", en: "Log" },
+  { status: "ignored", zh: "忽略", en: "Ignore" },
+];
+
+function automationHealthLabel(health: string | undefined, tx: (zh: string, en: string) => string) {
+  switch ((health || "").toLowerCase()) {
+    case "observed":
+      return tx("最近运行过", "Recently observed");
+    case "scheduled_unverified":
+      return tx("有计划，待观察", "Scheduled, unverified");
+    case "needs_attention":
+      return tx("需要处理", "Needs attention");
+    case "paused":
+      return tx("已暂停", "Paused");
+    default:
+      return tx("未知", "Unknown");
+  }
+}
+
 function artifactHandoffPrompt(item: CodexConsoleArtifact, tx: (zh: string, en: string) => string) {
   if (item.agent_instruction) return item.agent_instruction;
   const role = artifactRoleLabel(item.role, tx);
@@ -472,11 +1093,12 @@ function artifactHandoffPrompt(item: CodexConsoleArtifact, tx: (zh: string, en: 
 export default function CodexConsolePage() {
   const { locale, tx } = useI18n();
   const location = useLocation();
+  const standaloneProjectDocs = location.pathname.startsWith("/project-docs");
   const [data, setData] = useState<CodexConsoleResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [view, setView] = useState<ConsoleView>(() => consoleViewFromSearch(location.search));
+  const [view, setView] = useState<ConsoleView>(() => standaloneProjectDocs ? "context_index" : consoleViewFromSearch(location.search));
   const [selectedThreadID, setSelectedThreadID] = useState("");
   const [selectedRunID, setSelectedRunID] = useState("");
   const [selectedAutomationID, setSelectedAutomationID] = useState("");
@@ -487,7 +1109,7 @@ export default function CodexConsolePage() {
   const [selectedSkillCandidateID, setSelectedSkillCandidateID] = useState("");
   const [copied, setCopied] = useState("");
   const [memorySyncing, setMemorySyncing] = useState<"" | "selected" | "all">("");
-  const [memorySyncTarget, setMemorySyncTarget] = useState<"profile" | "project">("profile");
+  const [memorySyncTarget, setMemorySyncTarget] = useState<CodexConsoleMemorySyncTarget>("profile");
   const [memorySyncProject, setMemorySyncProject] = useState("");
   const [memoryDraftContent, setMemoryDraftContent] = useState("");
   const [memoryConflictDraft, setMemoryConflictDraft] = useState("");
@@ -495,8 +1117,9 @@ export default function CodexConsolePage() {
   const [memoryConflictResolving, setMemoryConflictResolving] = useState<"" | CodexConsoleMemoryConflictResolution>("");
   const [memorySyncMessage, setMemorySyncMessage] = useState("");
   const [memorySyncError, setMemorySyncError] = useState("");
-  const [noticeTarget, setNoticeTarget] = useState<"" | "memory" | "skills" | "projects" | "platforms">("");
+  const [noticeTarget, setNoticeTarget] = useState<"" | "memory" | "skills" | "projects" | "platforms" | "team">("");
   const [artifactSaving, setArtifactSaving] = useState(false);
+  const [artifactReviewNote, setArtifactReviewNote] = useState("");
   const [handoverSaving, setHandoverSaving] = useState("");
   const [handoverDraftContent, setHandoverDraftContent] = useState("");
   const [skillSaving, setSkillSaving] = useState("");
@@ -507,26 +1130,91 @@ export default function CodexConsolePage() {
   const [skillAssignAgentIDs, setSkillAssignAgentIDs] = useState<SkillCandidateAgentID[]>(["codex"]);
   const [showArchivedSkillCandidates, setShowArchivedSkillCandidates] = useState(false);
   const [localKnowledgeIndex, setLocalKnowledgeIndex] = useState<LocalKnowledgeIndexResponse | null>(null);
+  const [codexProjectDocsImport, setCodexProjectDocsImport] = useState<LocalCodexProjectDocsImportResponse | null>(null);
+  const [localContextTrackedRoots, setLocalContextTrackedRoots] = useState<LocalLibraryTrackedRoot[]>([]);
   const [localContextScanning, setLocalContextScanning] = useState(false);
+  const [localContextProgress, setLocalContextProgress] = useState<LocalContextProgress | null>(null);
+  const [localContextTaskID, setLocalContextTaskID] = useState("");
+  const [localContextTaskStatus, setLocalContextTaskStatus] = useState<LocalKnowledgeIndexTaskResponse | null>(null);
+  const [localContextTaskCanceling, setLocalContextTaskCanceling] = useState(false);
+  const [localGitStageUpdating, setLocalGitStageUpdating] = useState<"" | LocalGitStageAction>("");
   const [localContextError, setLocalContextError] = useState("");
   const [localContextQuery, setLocalContextQuery] = useState("");
   const [localContextCategory, setLocalContextCategory] = useState<LocalContextCategory | "all">("all");
   const [selectedLocalContextPaths, setSelectedLocalContextPaths] = useState<string[]>([]);
   const [activeLocalContextPath, setActiveLocalContextPath] = useState("");
+  const [teams, setTeams] = useState<Team[]>([]);
+  const [localDocumentUpload, setLocalDocumentUpload] = useState<LocalDocumentLibraryUploadResponse | null>(null);
+  const [localDocumentUploading, setLocalDocumentUploading] = useState(false);
+  const [localDocumentShareToTeam, setLocalDocumentShareToTeam] = useState(false);
+  const [localDocumentPublicShare, setLocalDocumentPublicShare] = useState(false);
+  const [localDocumentTeamID, setLocalDocumentTeamID] = useState("");
+  const [activeDocumentReadStatus, setActiveDocumentReadStatus] = useState<LocalDocumentReadStatusResponse | null>(null);
+  const [activeDocumentReadStatusLoading, setActiveDocumentReadStatusLoading] = useState(false);
+  const [activeDocumentPreview, setActiveDocumentPreview] = useState<LocalDocumentPreviewResponse | null>(null);
+  const [activeDocumentPreviewLoading, setActiveDocumentPreviewLoading] = useState(false);
+  const [activeDocumentPreviewError, setActiveDocumentPreviewError] = useState("");
+  const [localContextReviewDecisions, setLocalContextReviewDecisions] = useState<Record<string, string>>(() =>
+    readLocalContextReviewRecord(LOCAL_CONTEXT_REVIEW_DECISIONS_KEY),
+  );
+  const [localContextReviewNotes, setLocalContextReviewNotes] = useState<Record<string, string>>(() =>
+    readLocalContextReviewRecord(LOCAL_CONTEXT_REVIEW_NOTES_KEY),
+  );
   const [availableAgents, setAvailableAgents] = useState<SkillAgentTarget[]>([
     { id: "codex", name: "Codex", platform: "codex", install_path_hint: "~/.agents/skills", supports_apply: true, export_supported: true },
     { id: "claude-code", name: "Claude Code", platform: "claude-code", install_path_hint: "~/.claude/skills", supports_apply: true, export_supported: true },
     { id: "cursor", name: "Cursor", platform: "cursor", install_path_hint: ".cursor/rules", supports_apply: false, export_supported: true },
     { id: "gemini-cli", name: "Gemini CLI", platform: "gemini-cli", install_path_hint: "Export package; manual GEMINI.md integration", supports_apply: false, export_supported: true },
   ]);
+  const localContextProgressTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (localContextProgressTimer.current) {
+        window.clearTimeout(localContextProgressTimer.current);
+      }
+    };
+  }, []);
+
+  const clearLocalContextProgressTimer = () => {
+    if (localContextProgressTimer.current) {
+      window.clearTimeout(localContextProgressTimer.current);
+      localContextProgressTimer.current = null;
+    }
+  };
+
+  const setLocalContextProgressStep = (step: LocalContextProgress) => {
+    clearLocalContextProgressTimer();
+    setLocalContextProgress(step);
+  };
+
+  const startLocalContextProgress = (steps: LocalContextProgressStep[]) => {
+    clearLocalContextProgressTimer();
+    if (!steps.length) {
+      setLocalContextProgress(null);
+      return;
+    }
+    let index = 0;
+    setLocalContextProgress(steps[0]);
+    const schedule = () => {
+      const delayMs = steps[index].delayMs;
+      if (!delayMs || index >= steps.length - 1) return;
+      localContextProgressTimer.current = window.setTimeout(() => {
+        index += 1;
+        setLocalContextProgress(steps[index]);
+        schedule();
+      }, delayMs);
+    };
+    schedule();
+  };
 
   const agentOptions = useMemo(() => {
     return availableAgents.map((agent) => getAgentOptionsFromTarget(agent, tx));
   }, [availableAgents, locale]);
 
   useEffect(() => {
-    setView(consoleViewFromSearch(location.search));
-  }, [location.search]);
+    setView(standaloneProjectDocs ? "context_index" : consoleViewFromSearch(location.search));
+  }, [location.search, standaloneProjectDocs]);
 
   const localContextDocs = useMemo(() => {
     const docs = localKnowledgeIndex?.documents || [];
@@ -576,8 +1264,43 @@ export default function CodexConsolePage() {
     () => buildLocalContextPrompt(selectedLocalContextDocs, tx),
     [selectedLocalContextDocs, locale],
   );
+  const activeLocalContextReviewDecision = normalizeLocalContextReviewDecision(
+    activeLocalContextDoc?.path ? localContextReviewDecisions[activeLocalContextDoc.path] : "",
+  );
+  const activeLocalContextReviewNote = activeLocalContextDoc?.path ? localContextReviewNotes[activeLocalContextDoc.path] || "" : "";
+
+  const loadContextIndexShell = async () => {
+    setError("");
+    setLocalContextError("");
+    try {
+      const nextTeams = await api.getTeams();
+      setTeams(nextTeams || []);
+      setLocalDocumentTeamID((current) => current || nextTeams.find((team) => team.can_write)?.id || nextTeams[0]?.id || "");
+    } catch {
+      setTeams([]);
+    }
+    try {
+      const trackedRootsResponse = await api.getLocalLibraryRoots();
+      setLocalContextTrackedRoots(trackedRootsResponse?.roots || []);
+    } catch {
+      setLocalContextTrackedRoots([]);
+    }
+    try {
+      await restoreLatestLocalContextIndex();
+    } catch {
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  };
 
   const load = async (quiet = false) => {
+    if (view === "context_index") {
+      if (quiet) setRefreshing(true);
+      else setLoading(true);
+      await loadContextIndexShell();
+      return;
+    }
     if (quiet) setRefreshing(true);
     else setLoading(true);
     setError("");
@@ -591,6 +1314,13 @@ export default function CodexConsolePage() {
         }
       } catch (e) {
         console.warn("Failed to load skill assignments in CodexConsole", e);
+      }
+      try {
+        const nextTeams = await api.getTeams();
+        setTeams(nextTeams || []);
+        setLocalDocumentTeamID((current) => current || nextTeams.find((team) => team.can_write)?.id || nextTeams[0]?.id || "");
+      } catch (e) {
+        setTeams([]);
       }
       setSelectedThreadID((current) => current || next.threads[0]?.id || "");
       setSelectedRunID((current) => current || next.runs[0]?.id || "");
@@ -612,6 +1342,11 @@ export default function CodexConsolePage() {
     void load();
   }, []);
 
+  useEffect(() => {
+    if (view === "context_index" || data || loading) return;
+    void load();
+  }, [view, data, loading]);
+
   const selectedThread = useMemo(
     () => data?.threads.find((item) => item.id === selectedThreadID) || data?.threads[0] || null,
     [data?.threads, selectedThreadID],
@@ -628,6 +1363,9 @@ export default function CodexConsolePage() {
     () => data?.artifacts.find((item) => item.id === selectedArtifactID) || data?.artifacts[0] || null,
     [data?.artifacts, selectedArtifactID],
   );
+  useEffect(() => {
+    setArtifactReviewNote(selectedArtifact?.review_note || "");
+  }, [selectedArtifact?.id, selectedArtifact?.review_note]);
   const selectedHook = useMemo(
     () => data?.hooks.find((item) => item.id === selectedHookID) || data?.hooks[0] || null,
     [data?.hooks, selectedHookID],
@@ -699,28 +1437,290 @@ export default function CodexConsolePage() {
     window.setTimeout(() => setCopied(""), 1400);
   };
 
+  const applyLocalContextIndexSelection = (index: LocalKnowledgeIndexResponse) => {
+    const recommended = index.documents
+      .filter((doc) => !doc.sensitive_candidate && isRecommendedMarkdown(doc))
+      .slice(0, 40)
+      .map((doc) => doc.path);
+    const recommendedPaths = Array.from(new Set(recommended));
+    setSelectedLocalContextPaths(recommendedPaths);
+    setActiveLocalContextPath(recommendedPaths[0] || index.documents[0]?.path || "");
+    return recommendedPaths;
+  };
+
+  const loadLocalContextIndexTaskPages = async (taskID: string, restore = false) => {
+    let index: LocalKnowledgeIndexResponse | null = null;
+    let offset = 0;
+    while (true) {
+      const page = await api.getLocalLibraryIndexTaskPage(taskID, offset, LOCAL_CONTEXT_INDEX_PAGE_SIZE);
+      setLocalContextTaskStatus(page.task);
+      index = mergeLocalKnowledgeIndexPage(index, page.index);
+      setLocalKnowledgeIndex(index);
+      const loaded = index.documents.length;
+      const total = Math.max(page.total || loaded, 1);
+      setLocalContextProgressStep({
+        percent: Math.min(99, 88 + Math.round((loaded / total) * 10)),
+        title: restore ? tx("读取最近索引", "Loading recent index") : tx("读取索引结果", "Loading index results"),
+        detail: tx(
+          `已读取 ${loaded} / ${page.total} 个 Markdown，列表正在分批更新。`,
+          `Loaded ${loaded} / ${page.total} Markdown files. The list is updating in pages.`,
+        ),
+        tone: "running",
+      });
+      if (page.next_offset === undefined || page.next_offset === null) break;
+      offset = page.next_offset;
+    }
+    if (!index) {
+      throw new Error(tx("建立本地知识索引失败", "Failed to build local knowledge index"));
+    }
+    return index;
+  };
+
+  const restoreLatestLocalContextIndex = async () => {
+    if (localKnowledgeIndex || localContextScanning) return;
+    try {
+      const latest = await api.getLatestLocalLibraryIndexTask();
+      setLocalContextTaskID(latest.id);
+      setLocalContextTaskStatus(latest);
+      if (latest.status !== "done") {
+        setLocalContextProgressStep(localKnowledgeTaskProgress(latest, tx));
+        return;
+      }
+      const index = await loadLocalContextIndexTaskPages(latest.id, true);
+      const recommendedPaths = applyLocalContextIndexSelection(index);
+      setLocalContextProgressStep({
+        percent: 100,
+        title: tx("已恢复最近索引", "Recent index restored"),
+        detail: tx(
+          `已恢复 ${index.documents.length} 个 Markdown，已选中 ${recommendedPaths.length} 个推荐文档。`,
+          `Restored ${index.documents.length} Markdown files and selected ${recommendedPaths.length} recommended files.`,
+        ),
+        tone: "done",
+      });
+    } catch {
+      setLocalContextTaskID("");
+      setLocalContextTaskStatus(null);
+    }
+  };
+
+  const buildLocalContextIndexFromRoots = async (rootsList: LocalLibraryTrackedRoot[]) => {
+    const trackedRoots = rootsList
+      .map((root) => `${root.path || ""}`.trim())
+      .filter(Boolean);
+    const scanRoots = trackedRoots.slice(0, LOCAL_CONTEXT_MAX_PROJECTS);
+    const request = scanRoots.length
+      ? { roots: scanRoots, max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS }
+      : { max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS };
+    setLocalKnowledgeIndex(null);
+    const started = await api.startLocalLibraryIndexTask(request);
+    setLocalContextTaskID(started.id);
+    setLocalContextTaskStatus(started);
+    setLocalContextProgressStep(localKnowledgeTaskProgress(started, tx));
+    let task = started;
+    while (task.status !== "done") {
+      if (task.status === "failed") {
+        throw new Error(task.error || tx("建立本地知识索引失败", "Failed to build local knowledge index"));
+      }
+      if (task.status === "canceled") {
+        const err = new Error(tx("扫描已取消", "Scan canceled"));
+        (err as any).localContextCanceled = true;
+        throw err;
+      }
+      await waitLocalContext(700);
+      task = await api.getLocalLibraryIndexTask(started.id);
+      setLocalContextTaskStatus(task);
+      setLocalContextProgressStep(localKnowledgeTaskProgress(task, tx));
+    }
+    const index = await loadLocalContextIndexTaskPages(started.id);
+    const recommendedPaths = applyLocalContextIndexSelection(index);
+    return { index, trackedRoots: scanRoots, recommendedPaths };
+  };
+
   const scanLocalContextIndex = async () => {
     setLocalContextScanning(true);
     setLocalContextError("");
     setMemorySyncMessage("");
     setNoticeTarget("");
+    setLocalContextTaskID("");
+    setLocalContextTaskStatus(null);
+    setLocalContextTaskCanceling(false);
+    startLocalContextProgress([
+      {
+        percent: 12,
+        title: tx("读取扫描范围", "Reading scan scope"),
+        detail: tx("正在读取 Vola 已登记的项目目录。", "Reading project folders registered in Vola."),
+        tone: "running",
+        delayMs: 600,
+      },
+      {
+        percent: 38,
+        title: tx("读取项目 Markdown", "Reading project Markdown"),
+        detail: tx("优先读取已登记项目目录；自动扫描不读桌面、文稿、下载、音乐、图片和系统应用。", "Reading registered project folders first; automatic scanning skips Desktop, Documents, Downloads, Music, Pictures, and system apps."),
+        tone: "running",
+        delayMs: 1200,
+      },
+      {
+        percent: 68,
+        title: tx("建立 Markdown 索引", "Building Markdown index"),
+        detail: tx("提取标题、概念、链接和反向链接。", "Extracting headings, concepts, links, and backlinks."),
+        tone: "running",
+        delayMs: 1400,
+      },
+      {
+        percent: 86,
+        title: tx("推荐可保存资料", "Recommending files to save"),
+        detail: tx("正在生成文档列表和推荐选择。", "Generating the document list and recommended selection."),
+        tone: "running",
+      },
+    ]);
     try {
-      const index = await api.indexLocalLibrary({ max_markdown: 5000, max_projects: 500 });
-      setLocalKnowledgeIndex(index);
-      const recommended = index.documents
-        .filter((doc) => !doc.sensitive_candidate && isRecommendedMarkdown(doc))
-        .slice(0, 40)
-        .map((doc) => doc.path);
-      setSelectedLocalContextPaths(Array.from(new Set(recommended)));
-      setActiveLocalContextPath((current) => current || recommended[0] || index.documents[0]?.path || "");
+      const trackedRootsResponse = await api.getLocalLibraryRoots().catch(() => null);
+      const trackedRootsList = trackedRootsResponse?.roots || [];
+      setLocalContextTrackedRoots(trackedRootsList);
+      const { index, trackedRoots } = await buildLocalContextIndexFromRoots(trackedRootsList);
       setMemorySyncMessage(tx(
-        `已建立 ${index.documents.length} 个 Markdown 的知识索引，识别 ${index.concepts.length} 个概念。`,
-        `Indexed ${index.documents.length} Markdown files and detected ${index.concepts.length} concepts.`,
+        trackedRoots.length
+          ? `已按 ${trackedRoots.length} 个已登记目录建立 ${index.documents.length} 个 Markdown 的知识索引，识别 ${index.concepts.length} 个概念。`
+          : `已建立 ${index.documents.length} 个 Markdown 的知识索引，识别 ${index.concepts.length} 个概念。`,
+        trackedRoots.length
+          ? `Indexed ${index.documents.length} Markdown files from ${trackedRoots.length} registered project folders and detected ${index.concepts.length} concepts.`
+          : `Indexed ${index.documents.length} Markdown files and detected ${index.concepts.length} concepts.`,
       ));
+      setLocalContextProgressStep({
+        percent: 100,
+        title: tx("Markdown 已整理好", "Markdown is ready"),
+        detail: tx(
+          `已建立 ${index.documents.length} 个 Markdown 的索引，可以保存所选资料到 Vola。`,
+          `Indexed ${index.documents.length} Markdown files.`,
+        ),
+        tone: "done",
+      });
     } catch (err: any) {
-      setLocalContextError(err?.message || tx("建立本地知识索引失败", "Failed to build local knowledge index"));
+      if (err?.localContextCanceled) {
+        setLocalContextError("");
+        setLocalContextProgressStep({
+          percent: 100,
+          title: tx("已取消扫描", "Scan canceled"),
+          detail: tx("本次 Markdown 索引任务已停止，可以重新扫描。", "This Markdown index task stopped. You can scan again."),
+          tone: "idle",
+        });
+        return;
+      }
+      const message = friendlyLocalContextError(err, tx("建立本地知识索引失败", "Failed to build local knowledge index"), tx);
+      setLocalContextError(message);
+      setLocalContextProgressStep({
+        percent: 100,
+        title: tx("整理目录失败", "Folder organization failed"),
+        detail: message,
+        tone: "error",
+      });
     } finally {
       setLocalContextScanning(false);
+    }
+  };
+
+  const importCodexProjectDocs = async () => {
+    setLocalContextScanning(true);
+    setLocalContextError("");
+    setMemorySyncMessage("");
+    setNoticeTarget("");
+    setLocalContextTaskID("");
+    setLocalContextTaskStatus(null);
+    setLocalContextTaskCanceling(false);
+    startLocalContextProgress([
+      {
+        percent: 10,
+        title: tx("读取 Codex 项目", "Reading Codex projects"),
+        detail: tx("正在读取 Codex 记录里的项目目录。", "Reading project folders from Codex records."),
+        tone: "running",
+        delayMs: 700,
+      },
+      {
+        percent: 28,
+        title: tx("登记扫描范围", "Registering scan scope"),
+        detail: tx("只登记非保护区里的项目目录；桌面、文稿、下载、音乐、图片和系统目录会跳过。", "Registering only project folders outside protected areas; Desktop, Documents, Downloads, Music, Pictures, and system folders are skipped."),
+        tone: "running",
+        delayMs: 900,
+      },
+      {
+        percent: 46,
+        title: tx("扫描 Markdown", "Scanning Markdown"),
+        detail: tx("读取已登记项目目录里的 Markdown；原始文件保持不变，受保护目录不会自动展开。", "Reading Markdown from registered project folders; source files stay untouched and protected folders are not expanded automatically."),
+        tone: "running",
+        delayMs: 1300,
+      },
+      {
+        percent: 76,
+        title: tx("推荐资料包", "Preparing doc pack"),
+        detail: tx("正在挑出 README、AGENTS、docs、交接和验收类文档。", "Finding README, AGENTS, docs, handoff, and verification files."),
+        tone: "running",
+      },
+    ]);
+    try {
+      const result = await api.importCodexProjectDocs({ max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS });
+      const payload = result.data;
+      setLocalContextTrackedRoots(payload.tracked_roots || []);
+      setLocalContextProgressStep({
+        percent: 52,
+        title: tx("扫描项目 Markdown", "Scanning project Markdown"),
+        detail: tx(
+          `已登记 ${payload.tracked_roots.length} 个目录，正在建立 Markdown 索引。`,
+          `Registered ${payload.tracked_roots.length} folders; building the Markdown index now.`,
+        ),
+        tone: "running",
+      });
+      const { index, trackedRoots, recommendedPaths } = await buildLocalContextIndexFromRoots(payload.tracked_roots || []);
+      setCodexProjectDocsImport({ ...payload, knowledge_index: index });
+      setMemorySyncMessage(tx(
+        `已从 Codex 登记 ${payload.added_roots.length} 个新项目目录，并从 ${trackedRoots.length || "默认"} 个扫描范围找到 ${index.documents.length} 个 Markdown。已推荐 ${recommendedPaths.length} 个，可直接保存到 Vola。`,
+        `Registered ${payload.added_roots.length} new Codex project folders and found ${index.documents.length} Markdown files from ${trackedRoots.length || "default"} scan scope. ${recommendedPaths.length} are recommended and ready to save to Vola.`,
+      ));
+      setLocalContextProgressStep({
+        percent: 100,
+        title: tx("Markdown 已整理好", "Markdown is ready"),
+        detail: tx(
+          `当前共有 ${payload.tracked_roots.length} 个已登记目录，已选中 ${recommendedPaths.length} 个推荐文档。现在可以保存到 Vola 文档库。`,
+          `${payload.tracked_roots.length} folders are registered, with ${recommendedPaths.length} recommended files selected. You can save them to the Vola document library now.`,
+        ),
+        tone: "done",
+      });
+      setNoticeTarget("");
+    } catch (err: any) {
+      if (err?.localContextCanceled) {
+        setLocalContextError("");
+        setLocalContextProgressStep({
+          percent: 100,
+          title: tx("已取消扫描", "Scan canceled"),
+          detail: tx("本次 Markdown 索引任务已停止，可以重新扫描。", "This Markdown index task stopped. You can scan again."),
+          tone: "idle",
+        });
+        return;
+      }
+      const message = friendlyLocalContextError(err, tx("整理 Codex 项目文档失败", "Failed to organize Codex project docs"), tx);
+      setLocalContextError(message);
+      setLocalContextProgressStep({
+        percent: 100,
+        title: tx("导入失败", "Import failed"),
+        detail: message,
+        tone: "error",
+      });
+    } finally {
+      setLocalContextScanning(false);
+    }
+  };
+
+  const cancelLocalContextIndexTask = async () => {
+    if (!localContextTaskID) return;
+    setLocalContextTaskCanceling(true);
+    setLocalContextError("");
+    try {
+      const task = await api.cancelLocalLibraryIndexTask(localContextTaskID);
+      setLocalContextTaskStatus(task);
+      setLocalContextProgressStep(localKnowledgeTaskProgress(task, tx));
+    } catch (err: any) {
+      setLocalContextError(friendlyLocalContextError(err, tx("取消扫描失败", "Failed to cancel scan"), tx));
+    } finally {
+      setLocalContextTaskCanceling(false);
     }
   };
 
@@ -728,6 +1728,29 @@ export default function CodexConsolePage() {
     setSelectedLocalContextPaths((current) => {
       if (current.includes(path)) return current.filter((item) => item !== path);
       return [...current, path];
+    });
+  };
+
+  const updateLocalContextReviewDecision = (path: string, decision: LocalContextReviewDecision) => {
+    if (!path) return;
+    setLocalContextReviewDecisions((current) => {
+      const next = { ...current };
+      if (decision === "unreviewed") delete next[path];
+      else next[path] = decision;
+      writeLocalContextReviewRecord(LOCAL_CONTEXT_REVIEW_DECISIONS_KEY, next);
+      return next;
+    });
+  };
+
+  const updateLocalContextReviewNote = (path: string, note: string) => {
+    if (!path) return;
+    setLocalContextReviewNotes((current) => {
+      const next = { ...current };
+      const cleanNote = note.slice(0, 2000);
+      if (cleanNote.trim()) next[path] = cleanNote;
+      else delete next[path];
+      writeLocalContextReviewRecord(LOCAL_CONTEXT_REVIEW_NOTES_KEY, next);
+      return next;
     });
   };
 
@@ -743,18 +1766,181 @@ export default function CodexConsolePage() {
     setSelectedLocalContextPaths(Array.from(new Set(localContextDocs.slice(0, 80).map((doc) => doc.path))));
   };
 
+  const saveSelectedLocalDocuments = async (explicitDocs?: LocalKnowledgeDocument[]) => {
+    const docsToSave = explicitDocs?.length ? explicitDocs : selectedLocalContextDocs;
+    if (!docsToSave.length) {
+      setLocalContextError(tx("先选择要保存的 Markdown。", "Select Markdown files to save first."));
+      return;
+    }
+    if (localDocumentShareToTeam && !localDocumentTeamID) {
+      setLocalContextError(tx("选择一个团队后再分享。", "Choose a team before sharing."));
+      return;
+    }
+    setLocalDocumentUploading(true);
+    setLocalContextError("");
+    setMemorySyncMessage("");
+    setMemorySyncError("");
+    setNoticeTarget("");
+    try {
+      const result = await api.uploadLocalDocuments({
+        paths: docsToSave.map((doc) => doc.path),
+        share_to_team: localDocumentShareToTeam,
+        team_id: localDocumentShareToTeam ? localDocumentTeamID : undefined,
+        create_public_share: localDocumentPublicShare,
+        share_title: docsToSave.length === 1
+          ? docsToSave[0].title
+          : tx("Vola Markdown 文档分享", "Vola Markdown document share"),
+      });
+      setLocalDocumentUpload(result);
+      setMemorySyncMessage(tx(
+        `已保存 ${result.files.length} 个 Markdown 到 Vola 文档库${result.team_root ? "，并同步到团队文档" : ""}${result.public_share ? "，公开只读分享已生成" : ""}。`,
+        `Saved ${result.files.length} Markdown files to the Vola document library${result.team_root ? ", copied to team documents" : ""}${result.public_share ? ", and created a public read-only share" : ""}.`,
+      ));
+      setNoticeTarget(result.team_root ? "team" : "projects");
+    } catch (err: any) {
+      setLocalContextError(friendlyLocalContextError(err, tx("保存到文档库失败", "Failed to save to the document library"), tx));
+    } finally {
+      setLocalDocumentUploading(false);
+    }
+  };
+
+  const updateLocalGitStage = async (paths: string[], action: LocalGitStageAction) => {
+    const cleanPaths = Array.from(new Set(paths.map((path) => `${path || ""}`.trim()).filter(Boolean)));
+    if (!cleanPaths.length) {
+      setLocalContextError(tx("请选择要处理的 Markdown。", "Select Markdown files first."));
+      return;
+    }
+    setLocalGitStageUpdating(action);
+    setLocalContextError("");
+    setMemorySyncMessage("");
+    setMemorySyncError("");
+    setNoticeTarget("");
+    try {
+      const result = await api.updateLocalLibraryGitStage({ paths: cleanPaths, action });
+      setLocalKnowledgeIndex((current) => mergeLocalKnowledgeGitStatuses(current, result.files));
+      const stagedCount = result.files.filter((item) => item.git_staged).length;
+      const warningText = result.warnings?.length
+        ? tx(`其中 ${result.warnings.length} 个提醒：${result.warnings[0]}`, `${result.warnings.length} warning(s): ${result.warnings[0]}`)
+        : "";
+      setMemorySyncMessage(tx(
+        action === "stage"
+          ? `已处理 ${cleanPaths.length} 个 Markdown，当前 ${stagedCount} 个在项目 Git 暂存区。${warningText ? ` ${warningText}` : ""}`
+          : `已处理 ${cleanPaths.length} 个 Markdown，已从项目 Git 暂存区移出。${warningText ? ` ${warningText}` : ""}`,
+        action === "stage"
+          ? `Processed ${cleanPaths.length} Markdown file(s); ${stagedCount} are now staged in project Git.${warningText ? ` ${warningText}` : ""}`
+          : `Processed ${cleanPaths.length} Markdown file(s); they were removed from the project Git staging area.${warningText ? ` ${warningText}` : ""}`,
+      ));
+    } catch (err: any) {
+      setLocalContextError(friendlyLocalContextError(err, tx("更新项目 Git 暂存区失败", "Failed to update project Git staging"), tx));
+    } finally {
+      setLocalGitStageUpdating("");
+    }
+  };
+
   const openLocalKnowledgePath = (path: string) => {
     if (!path) return;
     setActiveLocalContextPath(path);
   };
 
-  const saveArtifactRegistry = async () => {
+  useEffect(() => {
+    if (!activeLocalContextDoc?.path) {
+      setActiveDocumentReadStatus(null);
+      return;
+    }
+    let cancelled = false;
+    setActiveDocumentReadStatusLoading(true);
+    api.getLocalDocumentReadStatus(activeLocalContextDoc.path)
+      .then((status) => {
+        if (!cancelled) setActiveDocumentReadStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveDocumentReadStatus(null);
+      })
+      .finally(() => {
+        if (!cancelled) setActiveDocumentReadStatusLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLocalContextDoc?.path]);
+
+  useEffect(() => {
+    if (!activeLocalContextDoc?.path) {
+      setActiveDocumentPreview(null);
+      setActiveDocumentPreviewError("");
+      setActiveDocumentPreviewLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setActiveDocumentPreviewLoading(true);
+    setActiveDocumentPreviewError("");
+    api.getLocalDocumentPreview(activeLocalContextDoc.path)
+      .then((preview) => {
+        if (!cancelled) setActiveDocumentPreview(preview);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setActiveDocumentPreview(null);
+        setActiveDocumentPreviewError(friendlyLocalDocumentPreviewError(err, tx("预览 Markdown 失败", "Failed to preview Markdown"), tx));
+      })
+      .finally(() => {
+        if (!cancelled) setActiveDocumentPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLocalContextDoc?.path, locale]);
+
+  const addTrackedRootSuggestion = async (path: string, label?: string) => {
+    const current = localContextTrackedRoots || [];
+    if (current.some((item) => item.path === path)) {
+      setMemorySyncMessage(tx("这个项目目录已经登记过了。", "This project folder is already registered."));
+      setNoticeTarget("projects");
+      return;
+    }
+    try {
+      const response = await api.updateLocalLibraryRoots({
+        roots: [
+          ...current.map((item) => ({ path: item.path, label: item.label || "" })),
+          { path, label: label || "" },
+        ],
+      });
+      setLocalContextTrackedRoots(response.roots || []);
+      await scanLocalContextIndex();
+      setMemorySyncMessage(tx("已登记项目目录，并重新整理 Markdown 索引。", "Registered the project folder and rebuilt the Markdown index."));
+      setNoticeTarget("projects");
+      if (activeLocalContextDoc?.path) {
+        try {
+          const status = await api.getLocalDocumentReadStatus(activeLocalContextDoc.path);
+          setActiveDocumentReadStatus(status);
+        } catch {}
+      }
+    } catch (err: any) {
+      setLocalContextError(friendlyLocalContextError(err, tx("保存项目目录失败", "Failed to save project folder"), tx));
+    }
+  };
+
+  const pickTrackedRootDirectory = async () => {
+    setLocalContextError("");
+    try {
+      const selected = await pickLocalDirectory();
+      if (!selected) return;
+      await addTrackedRootSuggestion(selected, fileNameFromPath(selected));
+    } catch (err: any) {
+      setLocalContextError(err?.message || tx("选择目录失败。请在桌面端使用这个功能。", "Failed to choose a directory. Use this feature in the desktop app."));
+    }
+  };
+
+  const saveArtifactRegistry = async (artifactReviews?: Record<string, CodexConsoleArtifactReviewRequest>) => {
     setArtifactSaving(true);
     setMemorySyncMessage("");
     setNoticeTarget("");
     setMemorySyncError("");
     try {
-      const result = await api.saveCodexConsoleArtifacts({ overwrite: true });
+      const result = await api.saveCodexConsoleArtifacts({
+        overwrite: true,
+        ...(artifactReviews ? { artifact_reviews: artifactReviews } : {}),
+      });
       setMemorySyncMessage(artifactRegistrySaveMessage(result, tx));
       setNoticeTarget("platforms");
       await load(true);
@@ -763,6 +1949,26 @@ export default function CodexConsolePage() {
     } finally {
       setArtifactSaving(false);
     }
+  };
+
+  const markArtifact = async (id: string, status: CodexConsoleArtifactReviewStatus) => {
+    if (!id) return;
+    await saveArtifactRegistry({
+      [id]: {
+        review_status: status,
+        review_note: artifactReviewNote.trim(),
+      },
+    });
+  };
+
+  const saveArtifactReviewNote = async (id: string, status: string | undefined, note: string) => {
+    if (!id) return;
+    await saveArtifactRegistry({
+      [id]: {
+        review_status: status || undefined,
+        review_note: note.trim(),
+      },
+    });
   };
 
   const saveSkillCandidate = async (id: string, draftOverride: string) => {
@@ -893,7 +2099,11 @@ export default function CodexConsolePage() {
       });
       const skipped = result.skipped > 0 ? tx(`，${result.skipped} 条跳过`, `, ${result.skipped} skipped`) : "";
       const failed = result.failed > 0 ? tx(`，${result.failed} 条失败`, `, ${result.failed} failed`) : "";
-      const targetText = memorySyncTarget === "project" ? tx("项目上下文", "project context") : tx("长期记忆", "profile memory");
+      const targetText = memorySyncTarget === "project"
+        ? tx("项目上下文", "project context")
+        : memorySyncTarget === "people"
+          ? tx("People memory", "people memory")
+          : tx("长期记忆", "profile memory");
       setMemorySyncMessage(tx(
         `已同步 ${result.synced} 条到${targetText}${skipped}${failed}。`,
         `Synced ${result.synced} items to ${targetText}${skipped}${failed}.`,
@@ -965,7 +2175,7 @@ export default function CodexConsolePage() {
     }
   };
 
-  if (loading) return <div className="page-loading">{tx("加载中...", "Loading...")}</div>;
+  if (loading) return <CodexConsoleLoading tx={tx} />;
 
   const overview = data?.overview;
   const hasConsoleData = !!data && (
@@ -978,30 +2188,62 @@ export default function CodexConsolePage() {
     data.memory_candidates.length > 0 ||
     data.runs.length > 0
   );
+  const primaryConsoleTabs: Array<[ConsoleView, string, number]> = [
+    ["brief", tx("简报", "Brief"), 0],
+    ["context_index", tx("项目文档", "Project Docs"), localKnowledgeIndex?.documents.length || 0],
+    ["memory", tx("记忆候选", "Memory"), data?.memory_candidates.length || 0],
+    ["handovers", tx("项目交接", "Handovers"), data?.handovers?.length || 0],
+    ["skill_candidates", tx("Skill 草稿", "Skill Drafts"), visibleSkillCandidates.length],
+  ];
+  const recordConsoleTabs: Array<[ConsoleView, string, number]> = [
+    ["runs", tx("执行记录", "Runs"), data?.runs.length || 0],
+    ["threads", tx("原始线程", "Threads"), data?.threads.length || 0],
+    ["artifacts", tx("交付物", "Artifacts"), data?.artifacts.length || 0],
+    ["automations", tx("自动化", "Automations"), data?.automations.length || 0],
+    ["hooks", tx("Hook 审查", "Hooks"), data?.hooks.length || 0],
+  ];
+  const recordTabCount = recordConsoleTabs.reduce((total, [, , count]) => total + count, 0);
+  const recordTabActive = recordConsoleTabs.some(([key]) => key === view);
+  const pageTitle = standaloneProjectDocs ? tx("项目文档", "Project Docs") : "Codex Console";
+  const pageSubtitle = standaloneProjectDocs
+    ? tx("扫描项目 Markdown，选择资料，保存 Vola 副本。", "Scan project Markdown, choose documents, and save Vola copies.")
+    : tx("把最近 Codex 工作整理成待确认项、交接材料和可复用提示词。", "Turn recent Codex work into review items, handoff context, and reusable prompts.");
+  const showLocalContextDetail = view !== "context_index" || !!localKnowledgeIndex || !!activeLocalContextDoc || selectedLocalContextDocs.length > 0 || !!localDocumentUpload;
 
   return (
     <div className="page codex-console-page">
       <div className="page-header compact-header">
         <div>
-          <h2>Codex Console</h2>
-          <p className="page-subtitle">
-            {tx("把最近 Codex 工作整理成待确认项、交接材料和可复用提示词。", "Turn recent Codex work into review items, handoff context, and reusable prompts.")}
-          </p>
+          <h2>{pageTitle}</h2>
+          <p className="page-subtitle">{pageSubtitle}</p>
         </div>
         <div className="page-actions">
-          <button className="btn" type="button" onClick={() => setView("context_index")}>
-            {tx("本地上下文", "Local context")}
-          </button>
-          <button className="btn" type="button" disabled={refreshing} onClick={() => void load(true)}>
-            {refreshing ? tx("整理中...", "Refreshing...") : tx("重新整理", "Refresh")}
-          </button>
-          <Link className="btn btn-primary" to="/imports/local-apps?platform=codex">
-            {tx("导入 Codex 数据", "Import Codex data")}
-          </Link>
+          {standaloneProjectDocs ? (
+            <>
+              <button className="btn" type="button" disabled={localContextScanning} onClick={() => void importCodexProjectDocs()}>
+                {localContextScanning ? tx("扫描中...", "Scanning...") : tx("扫描 Codex 项目 Markdown", "Scan Codex project Markdown")}
+              </button>
+              <button className="btn" type="button" disabled={localContextScanning} onClick={() => void scanLocalContextIndex()}>
+                {localContextScanning ? tx("索引中...", "Indexing...") : tx("扫描已登记目录", "Scan registered folders")}
+              </button>
+            </>
+          ) : (
+            <>
+              <button className="btn" type="button" onClick={() => setView("context_index")}>
+                {tx("本地上下文", "Local context")}
+              </button>
+              <button className="btn" type="button" disabled={refreshing} onClick={() => void load(true)}>
+                {refreshing ? tx("整理中...", "Refreshing...") : tx("重新整理", "Refresh")}
+              </button>
+              <Link className="btn btn-primary" to="/imports/local-apps?platform=codex">
+                {tx("导入 Codex 数据", "Import Codex data")}
+              </Link>
+            </>
+          )}
         </div>
       </div>
 
-      {error ? <div className="alert alert-warn">{error}</div> : null}
+      {error && !standaloneProjectDocs ? <div className="alert alert-warn">{error}</div> : null}
       {memorySyncMessage ? (
         <div className="alert alert-success">
           {memorySyncMessage}
@@ -1009,9 +2251,18 @@ export default function CodexConsolePage() {
           {noticeTarget === "skills" ? <> <Link to="/skills">{tx("查看 Skills", "View skills")}</Link></> : null}
           {noticeTarget === "projects" ? <> <Link to="/projects">{tx("查看项目", "View projects")}</Link></> : null}
           {noticeTarget === "platforms" ? <> <Link to="/">{tx("查看数据概览", "View data overview")}</Link></> : null}
+          {noticeTarget === "team" ? <> <Link to="/team">{tx("查看团队文档", "View team documents")}</Link></> : null}
         </div>
       ) : null}
       {memorySyncError ? <div className="alert alert-warn">{memorySyncError}</div> : null}
+      {standaloneProjectDocs && codexProjectDocsImport?.knowledge_index ? (
+        <div className="alert alert-success">
+          {tx(
+            `本次自动登记 ${codexProjectDocsImport.added_roots.length} 个目录，当前索引 ${codexProjectDocsImport.knowledge_index.documents.length} 个 Markdown。`,
+            `This run registered ${codexProjectDocsImport.added_roots.length} project folders and indexed ${codexProjectDocsImport.knowledge_index.documents.length} Markdown files.`,
+          )}
+        </div>
+      ) : null}
 
       {!hasConsoleData && view !== "context_index" ? (
         <div className="empty-action-state">
@@ -1025,7 +2276,7 @@ export default function CodexConsolePage() {
         </div>
       ) : (
         <>
-          {view === "brief" ? (
+          {view === "brief" && !standaloneProjectDocs ? (
             <section className="codex-console-brief-shell">
               <BriefDashboard
                 data={data}
@@ -1044,41 +2295,60 @@ export default function CodexConsolePage() {
               />
             </section>
           ) : (
-            <section className="codex-console-layout">
+            <section className={[
+              "codex-console-layout",
+              view === "context_index" ? "is-context-review" : "",
+              view === "context_index" && !showLocalContextDetail ? "is-context-empty" : "",
+            ].filter(Boolean).join(" ")}>
               <div className="codex-console-main">
-                <div className="codex-console-tabs" role="tablist" aria-label="Codex Console views">
-                  {([
-                    ["brief", tx("简报", "Brief"), 0],
-                    ["context_index", tx("项目文档", "Project Docs"), localKnowledgeIndex?.documents.length || 0],
-                    ["memory", tx("记忆候选", "Memory"), data?.memory_candidates.length || 0],
-                    ["handovers", tx("项目交接", "Handovers"), data?.handovers?.length || 0],
-                    ["skill_candidates", tx("Skill 草稿", "Skill Drafts"), visibleSkillCandidates.length],
-                    ["runs", tx("执行记录", "Runs"), data?.runs.length || 0],
-                    ["threads", tx("原始线程", "Threads"), data?.threads.length || 0],
-                    ["artifacts", tx("交付物", "Artifacts"), data?.artifacts.length || 0],
-                    ["automations", tx("自动化", "Automations"), data?.automations.length || 0],
-                    ["hooks", tx("Hook 审查", "Hooks"), data?.hooks.length || 0],
-                  ] as Array<[ConsoleView, string, number]>).map(([key, label, count]) => (
-                    <button key={key} type="button" role="tab" aria-selected={view === key} className={view === key ? "is-active" : ""} onClick={() => setView(key)}>
-                      <span>{label}</span>
-                      {key === "brief" ? null : <strong>{count}</strong>}
-                    </button>
-                  ))}
-                </div>
+                {!standaloneProjectDocs ? (
+                  <div className="codex-console-tabs" aria-label="Codex Console views">
+                    {primaryConsoleTabs.map(([key, label, count]) => (
+                      <button key={key} type="button" aria-current={view === key ? "page" : undefined} className={view === key ? "is-active" : ""} onClick={() => setView(key)}>
+                        <span>{label}</span>
+                        {key === "brief" ? null : <strong>{count}</strong>}
+                      </button>
+                    ))}
+                    <details className={recordTabActive ? "codex-console-tab-more is-active" : "codex-console-tab-more"}>
+                      <summary>
+                        <span>{tx("更多记录", "More records")}</span>
+                        <strong>{recordTabCount}</strong>
+                      </summary>
+                      <div>
+                        {recordConsoleTabs.map(([key, label, count]) => (
+                          <button key={key} type="button" className={view === key ? "is-active" : ""} onClick={() => setView(key)}>
+                            <span>{label}</span>
+                            <strong>{count}</strong>
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                  </div>
+                ) : null}
                 {view === "context_index" ? (
                   <LocalContextIndex
                     index={localKnowledgeIndex}
                     docs={localContextDocs}
+                    trackedRoots={localContextTrackedRoots}
                     selectedPaths={selectedLocalContextPaths}
                     activePath={activeLocalContextDoc?.path || ""}
                     query={localContextQuery}
                     category={localContextCategory}
                     scanning={localContextScanning}
+                    taskStatus={localContextTaskStatus}
+                    taskCanceling={localContextTaskCanceling}
+                    uploading={localDocumentUploading}
+                    gitUpdating={localGitStageUpdating}
+                    progress={localContextProgress}
+                    uiVersion={PROJECT_DOCS_UI_VERSION}
                     error={localContextError}
                     tx={tx}
                     locale={locale}
                     copied={copied}
+                    standalone={standaloneProjectDocs}
                     onScan={() => void scanLocalContextIndex()}
+                    onImportCodex={() => void importCodexProjectDocs()}
+                    onCancelScan={() => void cancelLocalContextIndexTask()}
                     onQueryChange={setLocalContextQuery}
                     onCategoryChange={setLocalContextCategory}
                     onTogglePath={toggleLocalContextPath}
@@ -1086,6 +2356,9 @@ export default function CodexConsolePage() {
                     onSelectRecommended={selectRecommendedLocalContext}
                     onSelectVisible={selectVisibleLocalContext}
                     onClearSelection={() => setSelectedLocalContextPaths([])}
+                    onSaveLibrary={() => void saveSelectedLocalDocuments()}
+                    onGitStage={(paths, action) => void updateLocalGitStage(paths, action)}
+                    onCopySelectedPaths={() => void copyText("local-context-paths", selectedLocalContextDocs.map((doc) => doc.path).join("\n"))}
                     onCopyPath={(path) => void copySource(path)}
                   />
                 ) : null}
@@ -1124,6 +2397,7 @@ export default function CodexConsolePage() {
                 ) : null}
               </div>
 
+              {showLocalContextDetail ? (
               <aside className="codex-console-detail">
                 {view === "context_index" ? (
                   <LocalContextDetail
@@ -1132,12 +2406,38 @@ export default function CodexConsolePage() {
                     selectedDocs={selectedLocalContextDocs}
                     selectedConcepts={selectedLocalContextConcepts}
                     prompt={selectedLocalContextPrompt}
+                    teams={teams}
+                    selectedTeamID={localDocumentTeamID}
+                    shareToTeam={localDocumentShareToTeam}
+                    createPublicShare={localDocumentPublicShare}
+                    uploadResult={localDocumentUpload}
+                    uploading={localDocumentUploading}
+                    gitUpdating={localGitStageUpdating}
+                    activeReadStatus={activeDocumentReadStatus}
+                    activeReadStatusLoading={activeDocumentReadStatusLoading}
+                    preview={activeDocumentPreview}
+                    previewLoading={activeDocumentPreviewLoading}
+                    previewError={activeDocumentPreviewError}
+                    reviewDecision={activeLocalContextReviewDecision}
+                    reviewNote={activeLocalContextReviewNote}
                     tx={tx}
                     copied={copied}
+                    standalone={standaloneProjectDocs}
+                    onTeamChange={setLocalDocumentTeamID}
+                    onShareToTeamChange={setLocalDocumentShareToTeam}
+                    onCreatePublicShareChange={setLocalDocumentPublicShare}
+                    onSaveLibrary={() => void saveSelectedLocalDocuments()}
+                    onSaveActiveDoc={() => activeLocalContextDoc && void saveSelectedLocalDocuments([activeLocalContextDoc])}
+                    onGitStage={(paths, action) => void updateLocalGitStage(paths, action)}
                     onCopyPrompt={() => void copyText("local-context-prompt", selectedLocalContextPrompt)}
                     onCopyPaths={() => void copyText("local-context-paths", selectedLocalContextDocs.map((doc) => doc.path).join("\n"))}
                     onCopyCompilePrompt={() => void copyText("local-context-compile-prompt", localKnowledgeIndex?.compile?.prompt || "")}
+                    onCopyText={(marker, value) => void copyText(marker, value)}
                     onCopyPath={(path) => void copySource(path)}
+                    onReviewDecisionChange={(path, decision) => updateLocalContextReviewDecision(path, decision)}
+                    onReviewNoteChange={(path, note) => updateLocalContextReviewNote(path, note)}
+                    onAddTrackedRootSuggestion={(path, label) => void addTrackedRootSuggestion(path, label)}
+                    onPickTrackedRootDirectory={() => void pickTrackedRootDirectory()}
                   />
                 ) : null}
                 {view === "threads" && selectedThread ? (
@@ -1147,7 +2447,7 @@ export default function CodexConsolePage() {
                   <RunDetail item={selectedRun} locale={locale} tx={tx} copied={copied} onCopy={copySource} />
                 ) : null}
                 {view === "automations" && selectedAutomation ? (
-                  <AutomationDetail item={selectedAutomation} tx={tx} copied={copied} onCopy={copySource} />
+                  <AutomationDetail item={selectedAutomation} locale={locale} tx={tx} copied={copied} onCopy={copySource} />
                 ) : null}
                 {view === "artifacts" && selectedArtifact ? (
                   <ArtifactDetail
@@ -1157,8 +2457,12 @@ export default function CodexConsolePage() {
                     tx={tx}
                     copied={copied}
                     saving={artifactSaving}
+                    reviewNote={artifactReviewNote}
+                    onReviewNoteChange={setArtifactReviewNote}
                     onCopy={copySource}
                     onSave={() => void saveArtifactRegistry()}
+                    onSaveReviewNote={() => void saveArtifactReviewNote(selectedArtifact.id, selectedArtifact.review_status, artifactReviewNote)}
+                    onMark={(status) => void markArtifact(selectedArtifact.id, status)}
                   />
                 ) : null}
                 {view === "hooks" && selectedHook ? (
@@ -1226,10 +2530,11 @@ export default function CodexConsolePage() {
                   />
                 ) : null}
               </aside>
+              ) : null}
             </section>
           )}
 
-          {view !== "brief" && hasConsoleData ? (
+          {!standaloneProjectDocs && view !== "brief" && hasConsoleData ? (
             <section className="codex-console-overview">
               <div className="dashboard-section-head compact">
                 <div>
@@ -1255,19 +2560,48 @@ export default function CodexConsolePage() {
   );
 }
 
+function CodexConsoleLoading({ tx }: { tx: (zh: string, en: string) => string }) {
+  return (
+    <div className="page codex-console-page">
+      <section className="codex-console-loading">
+        <div>
+          <strong>{tx("正在整理本地 Codex 资料", "Organizing local Codex material")}</strong>
+          <p>{tx("Vola 正在读取会话、项目 Markdown、Skill 草稿和交接记录。资料多时可能需要十几秒。", "Vola is reading sessions, project Markdown, skill drafts, and handoff records. Large local archives can take a little while.")}</p>
+        </div>
+        <div className="codex-console-loading-grid" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+          <span />
+          <span />
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function LocalContextIndex({
   index,
   docs,
+  trackedRoots,
   selectedPaths,
   activePath,
   query,
   category,
   scanning,
+  taskStatus,
+  taskCanceling,
+  uploading,
+  gitUpdating,
+  progress,
+  uiVersion,
   error,
   tx,
   locale,
   copied,
+  standalone,
   onScan,
+  onCancelScan,
   onQueryChange,
   onCategoryChange,
   onTogglePath,
@@ -1275,20 +2609,33 @@ function LocalContextIndex({
   onSelectRecommended,
   onSelectVisible,
   onClearSelection,
+  onSaveLibrary,
+  onGitStage,
+  onCopySelectedPaths,
   onCopyPath,
+  onImportCodex,
 }: {
   index: LocalKnowledgeIndexResponse | null;
   docs: LocalKnowledgeDocument[];
+  trackedRoots: LocalLibraryTrackedRoot[];
   selectedPaths: string[];
   activePath: string;
   query: string;
   category: LocalContextCategory | "all";
   scanning: boolean;
+  taskStatus: LocalKnowledgeIndexTaskResponse | null;
+  taskCanceling: boolean;
+  uploading: boolean;
+  gitUpdating: "" | LocalGitStageAction;
+  progress: LocalContextProgress | null;
+  uiVersion: string;
   error: string;
   tx: (zh: string, en: string) => string;
   locale: "zh-CN" | "en";
   copied: string;
+  standalone?: boolean;
   onScan: () => void;
+  onCancelScan: () => void;
   onQueryChange: (value: string) => void;
   onCategoryChange: (value: LocalContextCategory | "all") => void;
   onTogglePath: (path: string) => void;
@@ -1296,28 +2643,76 @@ function LocalContextIndex({
   onSelectRecommended: () => void;
   onSelectVisible: () => void;
   onClearSelection: () => void;
+  onSaveLibrary: () => void;
+  onGitStage: (paths: string[], action: LocalGitStageAction) => void;
+  onCopySelectedPaths: () => void;
   onCopyPath: (path: string) => void;
+  onImportCodex: () => void;
 }) {
   const groups = buildLocalContextGroups(docs);
   const categories: Array<LocalContextCategory | "all"> = ["all", "important", "project", "skills", "mcp", "handoff", "research", "docs", "other"];
+  const gitSummary = localKnowledgeGitSummary(index?.documents || []);
+  const selectedDocsForGit = (index?.documents || []).filter((doc) => selectedPaths.includes(doc.path));
+  const selectedCanStage = selectedDocsForGit.some(canStageLocalKnowledgeDoc);
+  const selectedCanUnstage = selectedDocsForGit.some(canUnstageLocalKnowledgeDoc);
+  const visibleTrackedRoots = trackedRoots.slice(0, LOCAL_CONTEXT_MAX_PROJECTS);
   return (
     <div className="local-context-index">
       <div className="local-context-toolbar">
         <div>
-          <strong>{tx("项目知识索引", "Project knowledge index")}</strong>
-          <p>{tx("把本机 Markdown 整理成项目、概念、链接和反向链接，使用 Codex 时直接复制真实路径。", "Organize local Markdown into projects, concepts, links, and backlinks, then copy real paths for Codex.")}</p>
+          <strong>{tx("项目 Markdown 资料", "Project Markdown library")}</strong>
+          <p>{tx("扫描 Codex 项目或已登记目录。Vola 不自动展开桌面、文稿、下载、音乐、图片或系统应用。", "Scan Codex projects or registered folders. Vola does not expand Desktop, Documents, Downloads, Music, Pictures, or system apps automatically.")}</p>
+          <small className="local-context-ui-version">{uiVersion}</small>
         </div>
-        <button className="btn btn-sm btn-primary" type="button" disabled={scanning} onClick={onScan}>
-          {scanning ? tx("索引中...", "Indexing...") : index ? tx("重新索引", "Re-index") : tx("建立索引", "Build index")}
-        </button>
+        {!standalone || scanning || selectedPaths.length ? (
+          <div className="local-context-toolbar-actions">
+            {!standalone ? (
+              <>
+                <button className="btn btn-sm btn-primary" type="button" disabled={scanning} onClick={onImportCodex}>
+                  {scanning ? tx("扫描中...", "Scanning...") : tx("扫描 Codex 项目 Markdown", "Scan Codex project Markdown")}
+                </button>
+                <button className="btn btn-sm" type="button" disabled={scanning} onClick={onScan}>
+                  {scanning ? tx("索引中...", "Indexing...") : index ? tx("重新扫描 Markdown", "Rescan Markdown") : tx("扫描已登记目录", "Scan registered folders")}
+                </button>
+              </>
+            ) : null}
+            {scanning ? (
+              <button className="btn btn-sm" type="button" disabled={!taskStatus || taskCanceling || taskStatus.status === "canceling"} onClick={onCancelScan}>
+                {taskCanceling || taskStatus?.status === "canceling" ? tx("停止中...", "Stopping...") : tx("停止扫描", "Stop scan")}
+              </button>
+            ) : null}
+            {selectedPaths.length ? (
+              <button className="btn btn-sm btn-primary" type="button" disabled={uploading || scanning} onClick={onSaveLibrary}>
+                {uploading ? tx("保存中...", "Saving...") : tx("保存所选到 Vola", "Save selected to Vola")}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
+      <LocalContextProgressBar progress={progress || {
+        percent: 0,
+        title: tx("准备扫描", "Ready to scan"),
+        detail: tx("点击“扫描 Codex 项目 Markdown”后，只读取非保护区里的项目目录；桌面、文稿、下载、音乐、图片和系统应用会跳过。", "Click Scan Codex project Markdown to read project folders outside protected areas only; Desktop, Documents, Downloads, Music, Pictures, and system apps are skipped."),
+        tone: "idle",
+      }} tx={tx} />
+      {taskStatus ? (
+        <div className="local-context-task-note">
+          <span>{tx("后台任务", "Background task")}: {localKnowledgeTaskStatusLabel(taskStatus.status, tx)}</span>
+          <span>{tx(`${taskStatus.root_count || 0} 个目录`, `${taskStatus.root_count || 0} folders`)}</span>
+          {taskStatus.document_count ? <span>{tx(`${taskStatus.document_count} 个 Markdown`, `${taskStatus.document_count} Markdown files`)}</span> : null}
+          <span>{tx(`每批读取 ${LOCAL_CONTEXT_INDEX_PAGE_SIZE} 个`, `${LOCAL_CONTEXT_INDEX_PAGE_SIZE} per page`)}</span>
+        </div>
+      ) : null}
       {error ? <div className="alert alert-warn">{error}</div> : null}
 
       {index ? (
         <div className="local-context-stats">
           <span>{tx(`${index.stats.projects_shown} 个项目`, `${index.stats.projects_shown} projects`)}</span>
           <span>{tx(`${index.documents.length} 个 Markdown`, `${index.documents.length} Markdown files`)}</span>
+          <span>{tx(`${gitSummary.tracked} 个 Git 管理中`, `${gitSummary.tracked} tracked by Git`)}</span>
+          <span>{tx(`${gitSummary.untracked} 个未跟踪`, `${gitSummary.untracked} untracked`)}</span>
+          <span>{tx(`${gitSummary.staged} 个已暂存`, `${gitSummary.staged} staged`)}</span>
           <span>{tx(`${index.concepts.length} 个概念`, `${index.concepts.length} concepts`)}</span>
           <span>{tx(`${index.links.filter((link) => link.resolved).length} 条已解析链接`, `${index.links.filter((link) => link.resolved).length} resolved links`)}</span>
           <span>{tx(`${selectedPaths.length} 个已选择`, `${selectedPaths.length} selected`)}</span>
@@ -1325,35 +2720,129 @@ function LocalContextIndex({
         </div>
       ) : null}
 
-      <div className="local-context-filters">
-        <input
-          value={query}
-          onChange={(event) => onQueryChange(event.target.value)}
-          placeholder={tx("搜索项目、路径、标题", "Search projects, paths, titles")}
-        />
-        <select
-          value={category}
-          onChange={(event) => onCategoryChange(event.target.value as LocalContextCategory | "all")}
-        >
-          {categories.map((item) => (
-            <option key={item} value={item}>
-              {item === "all" ? tx("全部类型", "All types") : localContextCategoryLabel(item, tx)}
-            </option>
-          ))}
-        </select>
-        <button className="btn btn-sm" type="button" disabled={!index} onClick={onSelectRecommended}>{tx("推荐选择", "Recommended")}</button>
-        <button className="btn btn-sm" type="button" disabled={!docs.length} onClick={onSelectVisible}>{tx("选择当前列表", "Select visible")}</button>
-        <button className="btn btn-sm" type="button" disabled={!selectedPaths.length} onClick={onClearSelection}>{tx("清空", "Clear")}</button>
-      </div>
+      {index ? (
+        <div className="local-context-git-note">
+          <div>
+            <strong>{tx("本次扫描状态", "Current scan status")}</strong>
+            <span>{tx(
+              `找到 ${index.stats.markdown_found} 个 Markdown，当前展示 ${index.stats.markdown_shown} 个；保存后生成 Vola Hub 副本，可云端同步，默认不加入项目 Git。`,
+              `Found ${index.stats.markdown_found} Markdown files and currently showing ${index.stats.markdown_shown}; saving creates Vola Hub copies that can sync through cloud and are not added to project Git by default.`,
+            )}</span>
+          </div>
+          <div className="local-document-read-status-pills">
+            <span>{tx("原文路径保留", "Original path kept")}</span>
+            <span>{tx("Hub 副本可同步", "Hub copy can sync")}</span>
+            <span>{tx("默认不进 Git", "Skips Git by default")}</span>
+          </div>
+        </div>
+      ) : null}
+
+      {index?.warnings?.length ? (
+        <div className="alert alert-warn">
+          <strong>{tx("扫描提醒", "Scan warnings")}</strong>
+          <ul>
+            {index.warnings.slice(0, 4).map((warning) => <li key={warning}>{warning}</li>)}
+          </ul>
+        </div>
+      ) : null}
+
+      {index ? (
+        <div className="local-context-git-note">
+          <div>
+            <strong>{tx("项目 Git 状态", "Project Git status")}</strong>
+            <span>{tx("这里管理的是原项目的 Git 暂存区；保存到 Vola 是另一份云端可同步资料，不会自动提交到项目仓库。", "This controls the original project's Git staging area; saving to Vola creates separate cloud-syncable material and does not commit to the project repository.")}</span>
+          </div>
+          <div>
+            <button className="btn btn-sm" type="button" disabled={!selectedPaths.length || !selectedCanStage || scanning || !!gitUpdating} onClick={() => onGitStage(selectedPaths, "stage")}>
+              {gitUpdating === "stage" ? tx("加入中...", "Staging...") : tx("所选加入项目 Git 暂存区", "Stage selected in project Git")}
+            </button>
+            <button className="btn btn-sm" type="button" disabled={!selectedPaths.length || !selectedCanUnstage || scanning || !!gitUpdating} onClick={() => onGitStage(selectedPaths, "unstage")}>
+              {gitUpdating === "unstage" ? tx("移出中...", "Unstaging...") : tx("所选移出暂存区", "Unstage selected")}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {index ? (
+        <div className="local-context-package-action">
+          <div>
+            <strong>{tx("所选资料包", "Selected doc pack")}</strong>
+            <span>{tx(
+              selectedPaths.length
+                ? `已选 ${selectedPaths.length} 个 Markdown。保存后会生成 Vola 副本、index.md、evolution.md 和给 Codex 的阅读说明。`
+                : "选择 3-5 个关键 Markdown 后保存，Vola 会生成可同步资料包。",
+              selectedPaths.length
+                ? `${selectedPaths.length} Markdown files selected. Saving creates Vola copies, index.md, evolution.md, and Codex reading instructions.`
+                : "Select 3-5 key Markdown files, then save them as a syncable Vola doc pack.",
+            )}</span>
+          </div>
+          <button className="btn btn-primary" type="button" disabled={!selectedPaths.length || uploading || scanning} onClick={onSaveLibrary}>
+            {uploading ? tx("保存中...", "Saving...") : tx("保存所选到 Vola", "Save selected to Vola")}
+          </button>
+        </div>
+      ) : null}
+
+      {index ? (
+        <div className="local-context-filters">
+          <input
+            value={query}
+            onChange={(event) => onQueryChange(event.target.value)}
+            placeholder={tx("搜索项目、路径、标题", "Search projects, paths, titles")}
+          />
+          <select
+            value={category}
+            onChange={(event) => onCategoryChange(event.target.value as LocalContextCategory | "all")}
+          >
+            {categories.map((item) => (
+              <option key={item} value={item}>
+                {item === "all" ? tx("全部类型", "All types") : localContextCategoryLabel(item, tx)}
+              </option>
+            ))}
+          </select>
+          <button className="btn btn-sm" type="button" onClick={onSelectRecommended}>{tx("推荐选择", "Recommended")}</button>
+          <button className="btn btn-sm" type="button" disabled={!docs.length} onClick={onSelectVisible}>{tx("选择当前列表", "Select visible")}</button>
+          <button className="btn btn-sm" type="button" disabled={!selectedPaths.length} onClick={onCopySelectedPaths}>
+            {copied === "local-context-paths" ? tx("已复制路径", "Paths copied") : tx("复制所选路径", "Copy selected paths")}
+          </button>
+          <button className="btn btn-sm" type="button" disabled={!selectedPaths.length} onClick={onClearSelection}>{tx("清空", "Clear")}</button>
+        </div>
+      ) : null}
+
+      {index && trackedRoots.length ? (
+        <div className="local-context-tracked-roots">
+          <div className="local-context-tracked-roots-head">
+            <strong>{tx("当前扫描范围", "Current scan scope")}</strong>
+            <span>{tx(`${visibleTrackedRoots.length} / ${trackedRoots.length} 个 tracked roots`, `${visibleTrackedRoots.length} / ${trackedRoots.length} tracked roots`)}</span>
+          </div>
+          <div className="local-context-tracked-roots-list">
+            {visibleTrackedRoots.map((root) => (
+              <span key={root.path} className={root.exists ? "local-context-tracked-root-chip" : "local-context-tracked-root-chip is-missing"}>
+                <span>
+                  {root.label?.trim() || fileNameFromPath(root.path)}
+                  <em>{root.exists ? tx("可读取原文", "Original available") : tx("本机缺项目", "Missing here")}</em>
+                </span>
+                <small>{sourceShortPath(root.path)}</small>
+              </span>
+            ))}
+          </div>
+          {trackedRoots.length > visibleTrackedRoots.length ? (
+            <small>{tx(`还有 ${trackedRoots.length - visibleTrackedRoots.length} 个目录未显示，本次扫描只读取前 ${LOCAL_CONTEXT_MAX_PROJECTS} 个。`, `${trackedRoots.length - visibleTrackedRoots.length} more folders are hidden; this scan reads the first ${LOCAL_CONTEXT_MAX_PROJECTS}.`)}</small>
+          ) : null}
+        </div>
+      ) : null}
 
       {!index ? (
         <div className="local-context-empty">
-          <strong>{tx("先建立本地知识索引", "Build a local knowledge index first")}</strong>
-          <p>{tx("Vola 会解析 AGENTS.md、README、docs、Skill、MCP 和项目资料，提取标题、概念、链接、反向链接。", "Vola parses AGENTS.md, README, docs, Skill, MCP, and project notes, then extracts headings, concepts, links, and backlinks.")}</p>
+          <strong>{tx("还没有文档列表", "No document list yet")}</strong>
+          <p>{tx("点击上方扫描按钮后，这里会显示可审查的 Markdown。", "Use the scan buttons above to show Markdown files for review.")}</p>
         </div>
       ) : groups.length ? (
         <div className="local-knowledge-layout">
           <div className="local-knowledge-tree">
+            <div className="local-knowledge-column-head">
+              <strong>{tx("索引树", "Index tree")}</strong>
+              <span>{tx("按项目展开", "By project")}</span>
+            </div>
             {(index.tree || []).map((node) => (
               <KnowledgeTreeNodeView
                 key={node.id}
@@ -1368,48 +2857,30 @@ function LocalContextIndex({
             ))}
           </div>
           <div className="local-context-groups">
+            <div className="local-knowledge-column-head">
+              <strong>{tx("Markdown 列表", "Markdown list")}</strong>
+              <span>{tx("可搜索、筛选、勾选", "Search, filter, select")}</span>
+            </div>
             {groups.map((group) => (
               <section key={group.category} className="local-context-group">
                 <div className="local-context-group-head">
                   <strong>{localContextCategoryLabel(group.category, tx)}</strong>
                   <span>{tx(`${group.docs.length} 个文件`, `${group.docs.length} files`)}</span>
                 </div>
-                <div className="local-context-doc-list">
-                  {group.docs.slice(0, 36).map((doc) => {
-                    const selected = selectedPaths.includes(doc.path);
-                    const active = activePath === doc.path;
-                    const recommended = isRecommendedMarkdown(doc);
-                    return (
-                      <div key={doc.path} className={active ? "local-context-doc is-active" : selected ? "local-context-doc is-selected" : "local-context-doc"}>
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          aria-label={tx("选择文档", "Select document")}
-                          onChange={() => onTogglePath(doc.path)}
-                        />
-                        <button className="local-context-doc-main" type="button" onClick={() => onOpenPath(doc.path)}>
-                          <strong>{doc.title || fileNameFromPath(doc.path)}</strong>
-                          <small>{sourceShortPath(doc.path)}</small>
-                          {doc.summary || doc.excerpt ? <p>{shortPreview(doc.summary || doc.excerpt || "", 140)}</p> : null}
-                        </button>
-                        <span className="local-context-doc-meta">
-                          {doc.project_name ? <b>{doc.project_name}</b> : null}
-                          {doc.concepts?.length ? <em>{tx(`${doc.concepts.length} 概念`, `${doc.concepts.length} concepts`)}</em> : null}
-                          {recommended ? <em>{tx("推荐", "Recommended")}</em> : null}
-                          <small>{formatDateTime(doc.updated_at, locale)}</small>
-                        </span>
-                        <button className="btn btn-sm" type="button" onClick={() => onCopyPath(doc.path)}>
-                          {copied === doc.path ? tx("已复制", "Copied") : tx("路径", "Path")}
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {group.docs.length > 36 ? (
-                    <div className="local-context-doc-more">
-                      {tx(`还有 ${group.docs.length - 36} 个文件，搜索关键词可缩小范围。`, `${group.docs.length - 36} more files. Search to narrow the list.`)}
-                    </div>
-                  ) : null}
-                </div>
+                <VirtualLocalContextDocList
+                  docs={group.docs}
+                  selectedPaths={selectedPaths}
+                  activePath={activePath}
+                  scanning={scanning}
+                  gitUpdating={gitUpdating}
+                  copied={copied}
+                  locale={locale}
+                  tx={tx}
+                  onTogglePath={onTogglePath}
+                  onOpenPath={onOpenPath}
+                  onCopyPath={onCopyPath}
+                  onGitStage={onGitStage}
+                />
               </section>
             ))}
           </div>
@@ -1420,6 +2891,216 @@ function LocalContextIndex({
           <p>{tx("换一个关键词或类型再看。", "Try another keyword or type.")}</p>
         </div>
       )}
+    </div>
+  );
+}
+
+function VirtualLocalContextDocList({
+  docs,
+  selectedPaths,
+  activePath,
+  scanning,
+  gitUpdating,
+  copied,
+  locale,
+  tx,
+  onTogglePath,
+  onOpenPath,
+  onCopyPath,
+  onGitStage,
+}: {
+  docs: LocalKnowledgeDocument[];
+  selectedPaths: string[];
+  activePath: string;
+  scanning: boolean;
+  gitUpdating: "" | LocalGitStageAction;
+  copied: string;
+  locale: "zh-CN" | "en";
+  tx: (zh: string, en: string) => string;
+  onTogglePath: (path: string) => void;
+  onOpenPath: (path: string) => void;
+  onCopyPath: (path: string) => void;
+  onGitStage: (paths: string[], action: LocalGitStageAction) => void;
+}) {
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const [viewport, setViewport] = useState({ top: 0, height: LOCAL_CONTEXT_DOC_ROW_HEIGHT * 6 });
+
+  useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node) return;
+    const update = () => setViewport({ top: node.scrollTop, height: node.clientHeight || LOCAL_CONTEXT_DOC_ROW_HEIGHT * 6 });
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", update);
+      return () => window.removeEventListener("resize", update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const docsWindowKey = useMemo(() => {
+    const first = docs[0]?.path || "";
+    const last = docs[docs.length - 1]?.path || "";
+    return `${docs.length}:${first}:${last}`;
+  }, [docs]);
+
+  useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node) return;
+    node.scrollTop = 0;
+    setViewport({ top: 0, height: node.clientHeight || LOCAL_CONTEXT_DOC_ROW_HEIGHT * 6 });
+  }, [docsWindowKey]);
+
+  const selected = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  const start = Math.max(0, Math.floor(viewport.top / LOCAL_CONTEXT_DOC_ROW_HEIGHT) - LOCAL_CONTEXT_DOC_ROW_OVERSCAN);
+  const end = Math.min(
+    docs.length,
+    Math.ceil((viewport.top + viewport.height) / LOCAL_CONTEXT_DOC_ROW_HEIGHT) + LOCAL_CONTEXT_DOC_ROW_OVERSCAN,
+  );
+  const visibleDocs = docs.slice(start, end);
+
+  return (
+    <div
+      className="local-context-doc-list is-virtual"
+      ref={scrollerRef}
+      onScroll={(event) => {
+        const node = event.currentTarget;
+        setViewport({ top: node.scrollTop, height: node.clientHeight || LOCAL_CONTEXT_DOC_ROW_HEIGHT * 6 });
+      }}
+    >
+      <div className="local-context-doc-virtual-spacer" style={{ height: docs.length * LOCAL_CONTEXT_DOC_ROW_HEIGHT }}>
+        {visibleDocs.map((doc, index) => (
+          <div
+            key={doc.path}
+            className="local-context-doc-virtual-row"
+            style={{
+              height: LOCAL_CONTEXT_DOC_ROW_HEIGHT,
+              transform: `translateY(${(start + index) * LOCAL_CONTEXT_DOC_ROW_HEIGHT}px)`,
+            }}
+          >
+            <LocalContextDocRow
+              doc={doc}
+              selected={selected.has(doc.path)}
+              active={activePath === doc.path}
+              scanning={scanning}
+              gitUpdating={gitUpdating}
+              copied={copied}
+              locale={locale}
+              tx={tx}
+              onTogglePath={onTogglePath}
+              onOpenPath={onOpenPath}
+              onCopyPath={onCopyPath}
+              onGitStage={onGitStage}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function LocalContextDocRow({
+  doc,
+  selected,
+  active,
+  scanning,
+  gitUpdating,
+  copied,
+  locale,
+  tx,
+  onTogglePath,
+  onOpenPath,
+  onCopyPath,
+  onGitStage,
+}: {
+  doc: LocalKnowledgeDocument;
+  selected: boolean;
+  active: boolean;
+  scanning: boolean;
+  gitUpdating: "" | LocalGitStageAction;
+  copied: string;
+  locale: "zh-CN" | "en";
+  tx: (zh: string, en: string) => string;
+  onTogglePath: (path: string) => void;
+  onOpenPath: (path: string) => void;
+  onCopyPath: (path: string) => void;
+  onGitStage: (paths: string[], action: LocalGitStageAction) => void;
+}) {
+  const recommended = isRecommendedMarkdown(doc);
+  return (
+    <div className={active ? "local-context-doc is-active" : selected ? "local-context-doc is-selected" : "local-context-doc"}>
+      <input
+        type="checkbox"
+        checked={selected}
+        aria-label={tx("选择文档", "Select document")}
+        onChange={() => onTogglePath(doc.path)}
+      />
+      <button className="local-context-doc-main" type="button" onClick={() => onOpenPath(doc.path)}>
+        <strong>{doc.title || fileNameFromPath(doc.path)}</strong>
+        <small>{sourceShortPath(doc.path)}</small>
+        {doc.summary || doc.excerpt ? <p>{shortPreview(doc.summary || doc.excerpt || "", 140)}</p> : null}
+      </button>
+      <span className="local-context-doc-meta">
+        {doc.project_name ? <b>{doc.project_name}</b> : null}
+        <LocalKnowledgeGitBadge doc={doc} tx={tx} />
+        {doc.concepts?.length ? <em>{tx(`${doc.concepts.length} 概念`, `${doc.concepts.length} concepts`)}</em> : null}
+        {recommended ? <em>{tx("推荐", "Recommended")}</em> : null}
+        <small>{formatDateTime(doc.updated_at, locale)}</small>
+      </span>
+      <div className="local-context-doc-actions">
+        <button className="btn btn-sm" type="button" onClick={() => onCopyPath(doc.path)}>
+          {copied === doc.path ? tx("已复制", "Copied") : tx("路径", "Path")}
+        </button>
+        {canUnstageLocalKnowledgeDoc(doc) ? (
+          <button className="btn btn-sm" type="button" disabled={scanning || !!gitUpdating} onClick={() => onGitStage([doc.path], "unstage")}>
+            {gitUpdating === "unstage" ? tx("移出中", "Unstaging") : tx("移出暂存区", "Unstage")}
+          </button>
+        ) : (
+          <button className="btn btn-sm" type="button" disabled={scanning || !!gitUpdating || !canStageLocalKnowledgeDoc(doc)} onClick={() => onGitStage([doc.path], "stage")}>
+            {gitUpdating === "stage" ? tx("加入中", "Staging") : tx("加入暂存区", "Stage")}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LocalKnowledgeGitBadge({
+  doc,
+  tx,
+}: {
+  doc: LocalKnowledgeDocument;
+  tx: (zh: string, en: string) => string;
+}) {
+  const tone = localKnowledgeGitTone(doc);
+  const detail = localKnowledgeGitDetail(doc, tx);
+  return (
+    <em className={`local-context-git-badge is-${tone}`} title={detail}>
+      {localKnowledgeGitLabel(doc, tx)}
+    </em>
+  );
+}
+
+function LocalContextProgressBar({
+  progress,
+  tx,
+}: {
+  progress: LocalContextProgress;
+  tx: (zh: string, en: string) => string;
+}) {
+  const safePercent = Math.max(0, Math.min(100, Math.round(progress.percent || 0)));
+  const tone = progress.tone || "running";
+  return (
+    <div className={`local-context-progress is-${tone}`} role="status" aria-live="polite">
+      <div className="local-context-progress-head">
+        <strong>{progress.title}</strong>
+        <span>{safePercent}%</span>
+      </div>
+      <div className="local-context-progress-track" aria-label={tx("导入进度", "Import progress")}>
+        <span style={{ width: `${safePercent}%` }} />
+      </div>
+      <p>{progress.detail}</p>
     </div>
   );
 }
@@ -1502,118 +3183,561 @@ function LocalContextDetail({
   selectedDocs,
   selectedConcepts,
   prompt,
+  teams,
+  selectedTeamID,
+  shareToTeam,
+  createPublicShare,
+  uploadResult,
+  uploading,
+  gitUpdating,
+  activeReadStatus,
+  activeReadStatusLoading,
+  preview,
+  previewLoading,
+  previewError,
+  reviewDecision,
+  reviewNote,
   tx,
   copied,
+  standalone,
+  onTeamChange,
+  onShareToTeamChange,
+  onCreatePublicShareChange,
+  onSaveLibrary,
+  onSaveActiveDoc,
+  onGitStage,
   onCopyPrompt,
   onCopyPaths,
   onCopyCompilePrompt,
+  onCopyText,
   onCopyPath,
+  onReviewDecisionChange,
+  onReviewNoteChange,
+  onAddTrackedRootSuggestion,
+  onPickTrackedRootDirectory,
 }: {
   index: LocalKnowledgeIndexResponse | null;
   activeDoc: LocalKnowledgeDocument | null;
   selectedDocs: LocalKnowledgeDocument[];
   selectedConcepts: LocalKnowledgeConcept[];
   prompt: string;
+  teams: Team[];
+  selectedTeamID: string;
+  shareToTeam: boolean;
+  createPublicShare: boolean;
+  uploadResult: LocalDocumentLibraryUploadResponse | null;
+  uploading: boolean;
+  gitUpdating: "" | LocalGitStageAction;
+  activeReadStatus: LocalDocumentReadStatusResponse | null;
+  activeReadStatusLoading: boolean;
+  preview: LocalDocumentPreviewResponse | null;
+  previewLoading: boolean;
+  previewError: string;
+  reviewDecision: LocalContextReviewDecision;
+  reviewNote: string;
   tx: (zh: string, en: string) => string;
   copied: string;
+  standalone?: boolean;
+  onTeamChange: (value: string) => void;
+  onShareToTeamChange: (value: boolean) => void;
+  onCreatePublicShareChange: (value: boolean) => void;
+  onSaveLibrary: () => void;
+  onSaveActiveDoc: () => void;
+  onGitStage: (paths: string[], action: LocalGitStageAction) => void;
   onCopyPrompt: () => void;
   onCopyPaths: () => void;
   onCopyCompilePrompt: () => void;
+  onCopyText: (marker: string, value: string) => void;
   onCopyPath: (path: string) => void;
+  onReviewDecisionChange: (path: string, decision: LocalContextReviewDecision) => void;
+  onReviewNoteChange: (path: string, note: string) => void;
+  onAddTrackedRootSuggestion: (path: string, label?: string) => void;
+  onPickTrackedRootDirectory: () => void;
 }) {
   const selectedProjects = Array.from(new Set(selectedDocs.map((doc) => doc.project_name || dirnameFromPath(doc.path)).filter(Boolean)));
+  const questionCard = buildQuestionCard(selectedDocs, selectedConcepts, tx);
+  const decisionCard = buildDecisionCard(selectedDocs, activeDoc, tx);
+  const handoffCard = buildHandoffCard(selectedDocs, uploadResult, tx);
+  const libraryResultCard = buildLibraryResultCard(uploadResult, tx);
+  const suggestedDecision = localContextReviewSuggestedDecision(activeDoc);
+  const effectiveDecision = reviewDecision === "unreviewed" ? suggestedDecision : reviewDecision;
+  const reviewHandoff = localContextReviewHandoffText(activeDoc, effectiveDecision, reviewNote, tx);
+  const previewSource = preview?.content || activeDoc?.excerpt || "";
+  const previewHeadings = preview?.heading_items?.length ? preview.heading_items : activeDoc?.heading_items || [];
+  const readModeLabel = activeReadStatus?.mode === "prefer_original"
+    ? tx("当前读原文", "Reading original")
+    : activeReadStatus?.mode === "hub_fallback"
+      ? tx("当前读 Hub 副本", "Reading Hub copy")
+      : activeReadStatus?.mode === "hub_only"
+        ? tx("只读 Hub 副本", "Hub copy only")
+        : tx("当前读原文", "Reading original");
+  const hasReviewContext = !!activeDoc || selectedDocs.length > 0 || !!uploadResult;
   return (
-    <div className="local-context-detail">
-      <h3>{tx("知识索引", "Knowledge index")}</h3>
-      <p>{tx("先把路径、概念和反向链接交给 Codex，让它读取真实文件后再工作。", "Give Codex paths, concepts, and backlinks first so it can read real files before working.")}</p>
-      <div className="local-context-detail-stats">
-        <span><strong>{selectedDocs.length}</strong>{tx("已选文件", "files")}</span>
-        <span><strong>{selectedProjects.length}</strong>{tx("相关项目", "projects")}</span>
-        <span><strong>{selectedConcepts.length}</strong>{tx("相关概念", "concepts")}</span>
-        <span><strong>{index?.warnings?.length || 0}</strong>{tx("提醒", "warnings")}</span>
+    <div className={standalone ? "local-context-detail is-standalone" : "local-context-detail"}>
+      <div className="agent-context-review-head">
+        <div>
+          <h3>{tx("Agent Context Review", "Agent Context Review")}</h3>
+          <p>{tx("只审查资料如何进入 Vola 和 Agent 资产，不自动改写原文。", "Review how a document becomes Vola and Agent context; the original file is not edited automatically.")}</p>
+        </div>
+        {activeDoc ? (
+          <span className={`agent-context-review-state is-${effectiveDecision}`}>
+            {localContextReviewDecisionLabel(effectiveDecision, tx)}
+          </span>
+        ) : null}
       </div>
+      {hasReviewContext ? (
+        <div className="local-context-detail-stats">
+          <span><strong>{selectedDocs.length}</strong>{tx("已选文件", "files")}</span>
+          <span><strong>{selectedProjects.length}</strong>{tx("相关项目", "projects")}</span>
+          <span><strong>{selectedConcepts.length}</strong>{tx("相关概念", "concepts")}</span>
+          <span><strong>{index?.warnings?.length || 0}</strong>{tx("提醒", "warnings")}</span>
+        </div>
+      ) : null}
 
       {activeDoc ? (
-        <section className="local-knowledge-active">
-          <div className="local-knowledge-active-head">
-            <div>
-              <strong>{activeDoc.title || fileNameFromPath(activeDoc.path)}</strong>
-              <small>{activeDoc.path}</small>
-            </div>
-            <button className="btn btn-sm" type="button" onClick={() => onCopyPath(activeDoc.path)}>
-              {copied === activeDoc.path ? tx("已复制", "Copied") : tx("复制路径", "Copy path")}
-            </button>
-          </div>
-          {activeDoc.summary ? <p>{activeDoc.summary}</p> : null}
-          {activeDoc.concepts?.length ? (
-            <div className="local-knowledge-chip-list">
-              {activeDoc.concepts.slice(0, 12).map((concept, index) => <span key={`${concept}:${index}`}>{concept}</span>)}
-            </div>
-          ) : null}
-          {activeDoc.heading_items?.length ? (
-            <div className="local-knowledge-outline">
-              <strong>{tx("标题结构", "Outline")}</strong>
-              {activeDoc.heading_items.slice(0, 12).map((heading) => (
-                <small key={`${heading.level}:${heading.anchor}`} style={{ paddingLeft: `${Math.max(0, heading.level - 1) * 10}px` }}>
-                  {heading.text}
-                </small>
-              ))}
-            </div>
-          ) : null}
-          <div className="local-knowledge-relations">
-            <div>
-              <strong>{tx("反向链接", "Backlinks")}</strong>
-              {activeDoc.backlinks?.length ? activeDoc.backlinks.slice(0, 8).map((backlink) => (
-                <button key={`${backlink.source_path}:${backlink.text}`} type="button" onClick={() => onCopyPath(backlink.source_path)}>
-                  <span>{backlink.source_title || fileNameFromPath(backlink.source_path)}</span>
-                  <small>{sourceShortPath(backlink.source_path)}</small>
+        <section className="agent-context-review">
+          <div className="agent-context-review-preview">
+            <div className="agent-context-review-preview-head">
+              <div>
+                <strong>{activeDoc.title || fileNameFromPath(activeDoc.path)}</strong>
+                <small>{activeDoc.path}</small>
+              </div>
+              <div className="agent-context-review-preview-actions">
+                <span>{readModeLabel}</span>
+                {preview?.truncated ? <span>{tx("预览已截断", "Preview truncated")}</span> : null}
+                <button className="btn btn-sm" type="button" onClick={() => onCopyPath(activeDoc.path)}>
+                  {copied === activeDoc.path ? tx("已复制", "Copied") : tx("复制路径", "Copy path")}
                 </button>
-              )) : <small>{tx("暂时没有其他文档链接到它", "No document links to it yet")}</small>}
+              </div>
             </div>
-            <div>
-              <strong>{tx("链接出去", "Outgoing")}</strong>
-              {activeDoc.outgoing_links?.length ? activeDoc.outgoing_links.slice(0, 8).map((link) => (
-                <button key={`${link.kind}:${link.target}:${link.text}`} type="button" onClick={() => link.target_path ? onCopyPath(link.target_path) : undefined}>
-                  <span>{link.text || link.target}</span>
-                  <small>{link.resolved ? sourceShortPath(link.target_path) : link.kind}</small>
-                </button>
-              )) : <small>{tx("没有检测到链接", "No links detected")}</small>}
+            {previewHeadings.length ? (
+              <div className="agent-context-review-outline" aria-label={tx("标题目录", "Outline")}>
+                {previewHeadings.slice(0, 14).map((heading, index) => (
+                  <button
+                    key={`${heading.level}:${heading.anchor || heading.text}:${index}`}
+                    type="button"
+                    style={{ paddingLeft: `${Math.max(0, heading.level - 1) * 12 + 10}px` }}
+                    onClick={() => scrollMarkdownPreviewToHeading(heading)}
+                  >
+                    {heading.text}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <div className="agent-context-review-markdown" data-color-mode="light">
+              {previewLoading ? (
+                <div className="agent-context-review-placeholder">
+                  <strong>{tx("正在读取 Markdown 预览...", "Loading Markdown preview...")}</strong>
+                  <span>{tx("只读取安全的 Markdown 内容，系统保护目录不会自动展开。", "Only safe Markdown content is read; protected system folders are not expanded automatically.")}</span>
+                </div>
+              ) : previewError ? (
+                <div className="agent-context-review-placeholder is-warning">
+                  <strong>{tx("无法自动预览", "Preview unavailable")}</strong>
+                  <span>{previewError}</span>
+                </div>
+              ) : previewSource ? (
+                <Suspense
+                  fallback={(
+                    <div className="agent-context-review-placeholder">
+                      <strong>{tx("正在准备阅读内容...", "Preparing reading content...")}</strong>
+                    </div>
+                  )}
+                >
+                  <MarkdownPreview
+                    source={previewSource}
+                    className="agent-context-review-rendered"
+                    style={{ background: "transparent" }}
+                  />
+                </Suspense>
+              ) : (
+                <div className="agent-context-review-placeholder">
+                  <strong>{tx("还没有可读预览", "No readable preview yet")}</strong>
+                  <span>{tx("选择左侧 Markdown 后，这里显示只读预览和标题目录。", "Select a Markdown file on the left to show a read-only preview and outline.")}</span>
+                </div>
+              )}
             </div>
           </div>
+
+          <aside className="agent-context-review-side">
+            <section className="agent-context-review-panel">
+              <div className="agent-context-review-panel-head">
+                <strong>{tx("来源与副本", "Source and copy")}</strong>
+                <span>{activeReadStatusLoading ? tx("检查中", "Checking") : readModeLabel}</span>
+              </div>
+              {activeReadStatusLoading ? (
+                <p>{tx("正在检查原文和 Vola 保存的副本。", "Checking the original file and Vola saved copy.")}</p>
+              ) : activeReadStatus ? (
+                <>
+                  <p>{activeReadStatus.message || tx("Vola 优先说明当前读取来源。", "Vola shows the current reading source first.")}</p>
+                  <div className="local-document-read-status-pills">
+                    <span>{activeReadStatus.original_exists ? tx("原文可用", "Original available") : tx("原文缺失", "Original missing")}</span>
+                    <span>{activeReadStatus.hub_exists ? tx("Hub 副本可用", "Hub copy available") : tx("还未保存 Hub 副本", "No Hub copy yet")}</span>
+                  </div>
+                  <div className="local-document-read-status-paths">
+                    {activeReadStatus.original_path ? (
+                      <button type="button" onClick={() => onCopyPath(activeReadStatus.original_path || "")}>
+                        <span>{tx("原始路径", "Original path")}</span>
+                        <small>{activeReadStatus.original_path}</small>
+                      </button>
+                    ) : null}
+                    {activeReadStatus.hub_path ? (
+                      <button type="button" onClick={() => onCopyPath(activeReadStatus.hub_path || "")}>
+                        <span>{tx("Vola Hub 副本", "Vola Hub copy")}</span>
+                        <small>{activeReadStatus.hub_path}</small>
+                      </button>
+                    ) : null}
+                  </div>
+                  {activeReadStatus.original_path && !activeReadStatus.original_exists ? (
+                    <div className="local-document-read-status-suggestions">
+                      <strong>{tx("重新绑定项目目录", "Reconnect project root")}</strong>
+                      {(activeReadStatus.suggestions || []).map((item) => (
+                        <button key={item.path} type="button" onClick={() => onAddTrackedRootSuggestion(item.path, item.label)}>
+                          <span>{item.label || fileNameFromPath(item.path)}</span>
+                          <small>{item.reason || item.path}</small>
+                        </button>
+                      ))}
+                      <button className="btn btn-sm" type="button" onClick={onPickTrackedRootDirectory}>
+                        {tx("手动选择目录", "Choose directory")}
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <p>{tx("这篇资料还没有保存到 Vola。当前预览读取的是原始 Markdown 文件。", "This document has not been saved to Vola yet. The preview reads the original Markdown file.")}</p>
+                  <div className="local-document-read-status-pills">
+                    <span>{tx("当前读原文", "Reading original")}</span>
+                    <span>{tx("尚无 Hub 副本", "No Hub copy yet")}</span>
+                  </div>
+                </>
+              )}
+            </section>
+
+            <section className="agent-context-review-panel">
+              <div className="agent-context-review-panel-head">
+                <strong>{tx("保存策略", "Save policy")}</strong>
+                <span>{tx("原文不改", "Original unchanged")}</span>
+              </div>
+              <p>{localKnowledgeGitSavePolicy(activeDoc, tx)}</p>
+              <div className="agent-context-review-policy-pills">
+                <span>{tx("保存 Hub 副本", "Hub copy")}</span>
+                <span>{tx("可云端同步", "Cloud syncable")}</span>
+                <span>{tx("不自动进 Git", "No auto Git")}</span>
+              </div>
+              <div className="local-document-git-status">
+                <div>
+                  <strong>{tx("项目 Git", "Project Git")}</strong>
+                  <LocalKnowledgeGitBadge doc={activeDoc} tx={tx} />
+                  <span>{localKnowledgeGitDetail(activeDoc, tx)}</span>
+                  {activeDoc.git_root ? <small>{sourceShortPath(activeDoc.git_root)} / {activeDoc.git_relative_path}</small> : null}
+                </div>
+                {canUnstageLocalKnowledgeDoc(activeDoc) ? (
+                  <button className="btn btn-sm" type="button" disabled={!!gitUpdating} onClick={() => onGitStage([activeDoc.path], "unstage")}>
+                    {gitUpdating === "unstage" ? tx("处理中...", "Working...") : tx("移出暂存区", "Unstage")}
+                  </button>
+                ) : (
+                  <button className="btn btn-sm" type="button" disabled={!!gitUpdating || !canStageLocalKnowledgeDoc(activeDoc)} onClick={() => onGitStage([activeDoc.path], "stage")}>
+                    {gitUpdating === "stage" ? tx("处理中...", "Working...") : tx("加入暂存区", "Stage")}
+                  </button>
+                )}
+              </div>
+            </section>
+
+            <section className="agent-context-review-panel">
+              <div className="agent-context-review-panel-head">
+                <strong>{tx("AI 提炼", "AI extraction")}</strong>
+                <span>{activeDoc.concepts?.length ? tx(`${activeDoc.concepts.length} 个概念`, `${activeDoc.concepts.length} concepts`) : tx("待补充", "Pending")}</span>
+              </div>
+              <p>{activeDoc.summary || activeDoc.excerpt || tx("这篇资料还没有摘要。保存后可让 AI 提炼为项目决策、Skill、MCP 说明或长期上下文。", "No summary yet. After saving, AI can turn it into a project decision, Skill, MCP note, or long-term context.")}</p>
+              {activeDoc.concepts?.length ? (
+                <div className="local-knowledge-chip-list">
+                  {activeDoc.concepts.slice(0, 12).map((concept, index) => <span key={`${concept}:${index}`}>{concept}</span>)}
+                </div>
+              ) : null}
+            </section>
+
+            <section className="agent-context-review-panel">
+              <div className="agent-context-review-panel-head">
+                <strong>{tx("人工审查", "Human review")}</strong>
+                <span>{reviewDecision === "unreviewed" && suggestedDecision !== "unreviewed" ? tx("已有建议", "Suggested") : localContextReviewDecisionLabel(effectiveDecision, tx)}</span>
+              </div>
+              {suggestedDecision !== "unreviewed" ? (
+                <button
+                  className="agent-context-review-suggestion"
+                  type="button"
+                  onClick={() => onReviewDecisionChange(activeDoc.path, suggestedDecision)}
+                >
+                  <span>{tx("建议归类", "Suggested classification")}</span>
+                  <strong>{localContextReviewDecisionLabel(suggestedDecision, tx)}</strong>
+                </button>
+              ) : null}
+              <div className="agent-context-review-actions">
+                {LOCAL_CONTEXT_REVIEW_OPTIONS.map((option) => (
+                  <button
+                    key={option.decision}
+                    type="button"
+                    className={effectiveDecision === option.decision ? "is-active" : ""}
+                    onClick={() => onReviewDecisionChange(activeDoc.path, option.decision)}
+                  >
+                    {tx(option.zh, option.en)}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                className="agent-context-review-note"
+                value={reviewNote}
+                maxLength={2000}
+                placeholder={tx("只写审查备注或 AI 建议确认，不改原文。", "Write review notes or confirm AI suggestions; the original file stays untouched.")}
+                onChange={(event) => onReviewNoteChange(activeDoc.path, event.target.value)}
+              />
+              <div className="agent-context-review-panel-actions">
+                <button className="btn btn-primary btn-sm" type="button" disabled={uploading} onClick={onSaveActiveDoc}>
+                  {uploading ? tx("保存中...", "Saving...") : tx("保存当前资料到 Vola", "Save current to Vola")}
+                </button>
+                <button className="btn btn-sm" type="button" disabled={!reviewHandoff} onClick={() => onCopyText("local-context-review-handoff", reviewHandoff)}>
+                  {copied === "local-context-review-handoff" ? tx("已复制", "Copied") : tx("复制审查交接", "Copy review handoff")}
+                </button>
+              </div>
+            </section>
+
+            <section className="agent-context-review-panel">
+              <div className="agent-context-review-panel-head">
+                <strong>{tx("链接关系", "Linked context")}</strong>
+                <span>{tx("给 AI 找上下文", "For AI context")}</span>
+              </div>
+              <div className="local-knowledge-relations">
+                <div>
+                  <strong>{tx("反向链接", "Backlinks")}</strong>
+                  {activeDoc.backlinks?.length ? activeDoc.backlinks.slice(0, 6).map((backlink) => (
+                    <button key={`${backlink.source_path}:${backlink.text}`} type="button" onClick={() => onCopyPath(backlink.source_path)}>
+                      <span>{backlink.source_title || fileNameFromPath(backlink.source_path)}</span>
+                      <small>{sourceShortPath(backlink.source_path)}</small>
+                    </button>
+                  )) : <small>{tx("暂时没有其他文档链接到它", "No document links to it yet")}</small>}
+                </div>
+                <div>
+                  <strong>{tx("链接出去", "Outgoing")}</strong>
+                  {activeDoc.outgoing_links?.length ? activeDoc.outgoing_links.slice(0, 6).map((link) => (
+                    <button key={`${link.kind}:${link.target}:${link.text}`} type="button" onClick={() => link.target_path ? onCopyPath(link.target_path) : undefined}>
+                      <span>{link.text || link.target}</span>
+                      <small>{link.resolved ? sourceShortPath(link.target_path) : link.kind}</small>
+                    </button>
+                  )) : <small>{tx("没有检测到链接", "No links detected")}</small>}
+                </div>
+              </div>
+            </section>
+          </aside>
         </section>
+      ) : (
+        <section className="agent-context-review-empty">
+          <strong>{tx("还没有可审查的 Markdown", "No Markdown selected for review")}</strong>
+          <p>{tx("扫描后从左侧选择一篇资料，再确认来源、Hub 副本和保存策略。", "After scanning, choose a document on the left to review source, Hub copy, and save policy.")}</p>
+        </section>
+      )}
+
+      {hasReviewContext ? (
+      <section className="local-document-library-panel">
+        <div className="local-document-library-head">
+          <div>
+            <strong>{tx("保存到 Vola 文档库", "Save to Vola document library")}</strong>
+            <p>{tx("原始文件保持不变；Vola 会保存副本，并生成 index.md、evolution.md 和给 Codex 的下一步提示词。这批资料可以同步到云端，默认不会加入 Git 备份。", "Source files stay untouched; Vola saves copies and creates index.md, evolution.md, and a next prompt for Codex. This batch can sync to the cloud and is not added to Git backup by default.")}</p>
+          </div>
+          <button className="btn btn-primary btn-sm" type="button" disabled={!selectedDocs.length || uploading} onClick={onSaveLibrary}>
+            {uploading ? tx("保存中...", "Saving...") : tx("保存所选文档", "Save selected")}
+          </button>
+        </div>
+        <div className="local-document-share-options">
+          <label>
+            <input
+              type="checkbox"
+              checked={shareToTeam}
+              disabled={!teams.length}
+              onChange={(event) => onShareToTeamChange(event.target.checked)}
+            />
+            <span>{tx("同步到团队文档", "Copy to team documents")}</span>
+          </label>
+          <select
+            value={selectedTeamID}
+            disabled={!shareToTeam || !teams.length}
+            onChange={(event) => onTeamChange(event.target.value)}
+            aria-label={tx("选择团队", "Select team")}
+          >
+            {teams.length ? teams.map((team) => (
+              <option key={team.id} value={team.id}>{team.name} / {team.slug}</option>
+            )) : <option value="">{tx("暂无团队", "No teams")}</option>}
+          </select>
+          <label>
+            <input
+              type="checkbox"
+              checked={createPublicShare}
+              onChange={(event) => onCreatePublicShareChange(event.target.checked)}
+            />
+            <span>{tx("生成公开只读分享", "Create public read-only share")}</span>
+          </label>
+        </div>
+        <div className="local-document-thinking-rule">
+          <strong>{tx("防止只收藏不思考", "Avoid passive collecting")}</strong>
+          <span>{tx("保存后先写当前问题，只读 3-5 篇，最后必须产出 Skill、MCP 说明、项目决策或待验证问题。", "After saving, state the current question, read only 3-5 docs, then produce a Skill, MCP note, project decision, or verification question.")}</span>
+        </div>
+        {uploadResult ? (
+          <div className="local-document-result">
+            <div className="local-document-result-policy">
+              <strong>{tx("保存策略", "Save policy")}</strong>
+              <span>{tx("当前保存的是 Vola Hub 副本；可以云端同步和团队共享，默认不会写入原项目 Git。", "These are Vola Hub copies; they can sync through cloud and team sharing, and are not written into the original project Git by default.")}</span>
+              <div className="local-document-read-status-pills">
+                <span>{tx("Hub 副本", "Hub copy")}</span>
+                <span>{tx("云端可同步", "Cloud syncable")}</span>
+                <span>{tx("跳过 Git", "Skips Git")}</span>
+              </div>
+            </div>
+            <div className="local-document-result-paths">
+              {uploadResult.index_path ? <button type="button" onClick={() => onCopyPath(uploadResult.index_path || "")}><span>index.md</span><small>{uploadResult.index_path}</small></button> : null}
+              {uploadResult.evolution_path ? <button type="button" onClick={() => onCopyPath(uploadResult.evolution_path || "")}><span>evolution.md</span><small>{uploadResult.evolution_path}</small></button> : null}
+              {uploadResult.wiki_index_path ? <button type="button" onClick={() => onCopyPath(uploadResult.wiki_index_path || "")}><span>.vola/index/index.md</span><small>{uploadResult.wiki_index_path}</small></button> : null}
+              {uploadResult.wiki_log_path ? <button type="button" onClick={() => onCopyPath(uploadResult.wiki_log_path || "")}><span>.vola/index/log.md</span><small>{uploadResult.wiki_log_path}</small></button> : null}
+              {uploadResult.public_share?.url ? <button type="button" onClick={() => onCopyText("local-document-public-share", uploadResult.public_share?.url || "")}><span>{copied === "local-document-public-share" ? tx("已复制公开链接", "Public link copied") : tx("公开分享", "Public share")}</span><small>{uploadResult.public_share.url}</small></button> : null}
+            </div>
+            <div className="local-document-result-actions">
+              <button className="btn btn-sm" type="button" onClick={() => onCopyText("local-document-codex-prompt", uploadResult.codex_prompt)}>
+                {copied === "local-document-codex-prompt" ? tx("已复制", "Copied") : tx("复制给 Codex 的说明", "Copy instructions for Codex")}
+              </button>
+              <button className="btn btn-sm" type="button" onClick={() => onCopyText("local-document-thinking-prompt", uploadResult.thinking_prompt)}>
+                {copied === "local-document-thinking-prompt" ? tx("已复制", "Copied") : tx("复制思考提示词", "Copy thinking prompt")}
+              </button>
+            </div>
+            {uploadResult.warnings?.length ? (
+              <div className="local-document-warnings">
+                {uploadResult.warnings.slice(0, 3).map((warning) => <span key={warning}>{warning}</span>)}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
       ) : null}
 
-      <div className="local-context-copy-actions">
-        <button className="btn btn-primary" type="button" disabled={!prompt} onClick={onCopyPrompt}>
-          {copied === "local-context-prompt" ? tx("已复制提示词", "Prompt copied") : tx("复制提示词", "Copy prompt")}
-        </button>
-        <button className="btn" type="button" disabled={!selectedDocs.length} onClick={onCopyPaths}>
-          {copied === "local-context-paths" ? tx("已复制路径", "Paths copied") : tx("只复制路径", "Copy paths")}
-        </button>
-        <button className="btn" type="button" disabled={!index?.compile?.prompt} onClick={onCopyCompilePrompt}>
-          {copied === "local-context-compile-prompt" ? tx("已复制编译提示词", "Compile prompt copied") : tx("复制编译提示词", "Copy compile prompt")}
-        </button>
-      </div>
-      <pre className="local-context-prompt-preview">{prompt || tx("选择 Markdown 后，这里会生成可直接贴给 Codex 的提示词。", "Select Markdown files to generate a prompt you can paste into Codex.")}</pre>
-      {selectedConcepts.length ? (
-        <div className="local-knowledge-concepts">
-          <strong>{tx("已选概念", "Selected concepts")}</strong>
-          <div className="local-knowledge-chip-list">
-            {selectedConcepts.slice(0, 20).map((concept, index) => <span key={`${concept.slug}:${index}`}>{concept.name}<small>{concept.count}</small></span>)}
+      {hasReviewContext ? (
+      <section className="local-context-short-pack-shell">
+        <div className="local-context-short-pack-head">
+          <div>
+            <strong>{tx("AI 交接包", "AI handoff pack")}</strong>
+            <p>{tx("把已审查的资料、路径和结论交给下个 AI，继续生成 Skill、MCP 说明、项目决策或长期上下文。", "Hand reviewed documents, paths, and decisions to the next AI so it can create Skills, MCP notes, project decisions, or long-term context.")}</p>
+          </div>
+          <div className="local-context-copy-actions">
+            <button className="btn btn-primary btn-sm" type="button" disabled={!prompt} onClick={onCopyPrompt}>
+              {copied === "local-context-prompt" ? tx("已复制提示词", "Prompt copied") : tx("复制提示词", "Copy prompt")}
+            </button>
+            <button className="btn btn-sm" type="button" disabled={!selectedDocs.length} onClick={onCopyPaths}>
+              {copied === "local-context-paths" ? tx("已复制路径", "Paths copied") : tx("只复制路径", "Copy paths")}
+            </button>
+            <button className="btn btn-sm" type="button" disabled={!index?.compile?.prompt} onClick={onCopyCompilePrompt}>
+              {copied === "local-context-compile-prompt" ? tx("已复制编译提示词", "Compile prompt copied") : tx("复制编译提示词", "Copy compile prompt")}
+            </button>
           </div>
         </div>
-      ) : null}
-      {selectedDocs.length ? (
-        <div className="local-context-selected-list">
-          {selectedDocs.slice(0, 14).map((doc) => (
-            <div key={doc.path}>
-              <strong>{doc.title || fileNameFromPath(doc.path)}</strong>
-              <small>{doc.path}</small>
-            </div>
-          ))}
-          {selectedDocs.length > 14 ? <p>{tx(`还有 ${selectedDocs.length - 14} 个文件未展示。`, `${selectedDocs.length - 14} more files not shown.`)}</p> : null}
+        <div className="local-context-short-pack-grid">
+          <LocalContextShortPackCard
+            title={tx("问题卡", "Question card")}
+            hint={tx("先问问题，再读资料。", "Question first, then read.")}
+            body={questionCard}
+            copied={copied === "local-context-question-card"}
+            copyLabel={tx("复制问题卡", "Copy question card")}
+            copiedLabel={tx("已复制", "Copied")}
+            onCopy={() => onCopyText("local-context-question-card", questionCard)}
+          />
+          <LocalContextShortPackCard
+            title={tx("决策卡", "Decision card")}
+            hint={tx("沉淀结论和依据。", "Capture the decision and evidence.")}
+            body={decisionCard}
+            copied={copied === "local-context-decision-card"}
+            copyLabel={tx("复制决策卡", "Copy decision card")}
+            copiedLabel={tx("已复制", "Copied")}
+            onCopy={() => onCopyText("local-context-decision-card", decisionCard)}
+          />
+          <LocalContextShortPackCard
+            title={tx("交接卡", "Handoff card")}
+            hint={tx("换会话也能继续。", "Keep the next session moving.")}
+            body={handoffCard}
+            copied={copied === "local-context-handoff-card"}
+            copyLabel={tx("复制交接卡", "Copy handoff card")}
+            copiedLabel={tx("已复制", "Copied")}
+            onCopy={() => onCopyText("local-context-handoff-card", handoffCard)}
+          />
+          {reviewHandoff ? (
+            <LocalContextShortPackCard
+              title={tx("审查交接", "Review handoff")}
+              hint={tx("说明这篇资料该进哪里。", "Show where this document should go.")}
+              body={reviewHandoff}
+              copied={copied === "local-context-review-handoff"}
+              copyLabel={tx("复制审查交接", "Copy review handoff")}
+              copiedLabel={tx("已复制", "Copied")}
+              onCopy={() => onCopyText("local-context-review-handoff", reviewHandoff)}
+            />
+          ) : null}
+          {libraryResultCard ? (
+            <LocalContextShortPackCard
+              title={tx("文档库结果", "Library result")}
+              hint={tx("保存后给下个 AI。", "Hand this to the next AI after saving.")}
+              body={libraryResultCard}
+              copied={copied === "local-context-library-card"}
+              copyLabel={tx("复制结果包", "Copy result pack")}
+              copiedLabel={tx("已复制", "Copied")}
+              onCopy={() => onCopyText("local-context-library-card", libraryResultCard)}
+            />
+          ) : null}
         </div>
+        <pre className="local-context-prompt-preview">{prompt || tx("选择 Markdown 后，这里会生成可直接贴给 Codex 的提示词。", "Select Markdown files to generate a prompt you can paste into Codex.")}</pre>
+        {selectedConcepts.length ? (
+          <div className="local-knowledge-concepts">
+            <strong>{tx("已选概念", "Selected concepts")}</strong>
+            <div className="local-knowledge-chip-list">
+              {selectedConcepts.slice(0, 20).map((concept, index) => <span key={`${concept.slug}:${index}`}>{concept.name}<small>{concept.count}</small></span>)}
+            </div>
+          </div>
+        ) : null}
+        {selectedDocs.length ? (
+          <div className="local-context-selected-list">
+            {selectedDocs.slice(0, 14).map((doc) => (
+              <div key={doc.path}>
+                <strong>{doc.title || fileNameFromPath(doc.path)}</strong>
+                <small>{doc.path}</small>
+              </div>
+            ))}
+            {selectedDocs.length > 14 ? <p>{tx(`还有 ${selectedDocs.length - 14} 个文件未展示。`, `${selectedDocs.length - 14} more files not shown.`)}</p> : null}
+          </div>
+        ) : null}
+      </section>
       ) : null}
+    </div>
+  );
+}
+
+function LocalContextShortPackCard({
+  title,
+  hint,
+  body,
+  copied,
+  copyLabel,
+  copiedLabel,
+  onCopy,
+}: {
+  title: string;
+  hint: string;
+  body: string;
+  copied: boolean;
+  copyLabel: string;
+  copiedLabel: string;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="local-context-short-pack-card">
+      <div className="local-context-short-pack-meta">
+        <strong>{title}</strong>
+        <span>{hint}</span>
+      </div>
+      <pre>{body}</pre>
+      <button className="btn btn-sm" type="button" onClick={onCopy}>
+        {copied ? copiedLabel : copyLabel}
+      </button>
     </div>
   );
 }
@@ -2449,9 +4573,10 @@ function AutomationList({
     <div className="codex-console-card-list">
       {items.map((item) => (
         <button key={item.id} type="button" className={selectedID === item.id ? "is-selected" : ""} onClick={() => onSelect(item.id)}>
+          <span className={`codex-console-pill tone-${statusTone(item.health || item.status)}`}>{automationHealthLabel(item.health, tx)}</span>
           <span className={`codex-console-pill tone-${statusTone(item.status)}`}>{item.status || "unknown"}</span>
           <strong>{item.name}</strong>
-          <small>{item.kind || "automation"} · {item.schedule || item.id}</small>
+          <small>{item.kind || "automation"} · {item.next_run_at || item.schedule || item.id}</small>
         </button>
       ))}
     </div>
@@ -2494,6 +4619,8 @@ function ArtifactList({
         item.thread_title,
         item.handoff_note,
         item.agent_instruction,
+        item.review_note,
+        item.artifact_path,
         item.source_path,
       ].some((value) => (value || "").toLowerCase().includes(needle));
     });
@@ -2532,6 +4659,7 @@ function ArtifactList({
       {visibleItems.map((item) => (
         <button key={item.id} type="button" className={selectedID === item.id ? "is-selected" : ""} onClick={() => onSelect(item.id)}>
           <span className="codex-console-pill tone-neutral">{artifactRoleLabel(item.role, tx)}</span>
+          {item.review_status ? <span className={`codex-console-pill tone-${statusTone(item.review_status)}`}>{artifactReviewStatusLabel(item.review_status, tx)}</span> : null}
           <strong>{item.name}</strong>
           <small>{item.handoff_note || item.project || item.thread_title || sourceShortPath(item.source_path)}</small>
         </button>
@@ -2931,11 +5059,13 @@ function RunDetail({
 
 function AutomationDetail({
   item,
+  locale,
   tx,
   copied,
   onCopy,
 }: {
   item: CodexConsoleAutomation;
+  locale: "zh-CN" | "en";
   tx: (zh: string, en: string) => string;
   copied: string;
   onCopy: (path?: string) => void;
@@ -2947,7 +5077,11 @@ function AutomationDetail({
       <dl className="preview-meta">
         <div><dt>Kind</dt><dd>{item.kind || "—"}</dd></div>
         <div><dt>Status</dt><dd>{item.status || "—"}</dd></div>
+        <div><dt>Health</dt><dd>{automationHealthLabel(item.health, tx)}</dd></div>
         <div><dt>Schedule</dt><dd>{item.schedule || "—"}</dd></div>
+        <div><dt>Last run</dt><dd>{formatDateTime(item.last_run_at, locale)}</dd></div>
+        <div><dt>Next run</dt><dd>{formatDateTime(item.next_run_at, locale)}</dd></div>
+        <div><dt>Last error</dt><dd>{item.last_error || "—"}</dd></div>
         <div><dt>Source</dt><dd><code>{sourceShortPath(item.source_path) || "—"}</code></dd></div>
       </dl>
       <div className="drawer-actions">
@@ -2966,8 +5100,12 @@ function ArtifactDetail({
   tx,
   copied,
   saving,
+  reviewNote,
+  onReviewNoteChange,
   onCopy,
   onSave,
+  onSaveReviewNote,
+  onMark,
 }: {
   item: CodexConsoleArtifact;
   registry: CodexConsoleArtifactRegistrySummary | undefined;
@@ -2975,12 +5113,19 @@ function ArtifactDetail({
   tx: (zh: string, en: string) => string;
   copied: string;
   saving: boolean;
+  reviewNote: string;
+  onReviewNoteChange: (value: string) => void;
   onCopy: (path?: string) => void;
   onSave: () => void;
+  onSaveReviewNote: () => void;
+  onMark: (status: CodexConsoleArtifactReviewStatus) => void;
 }) {
   const registryStatus = registry?.status || "not_saved";
   const canSave = (registry?.artifact_count || 0) > 0;
   const handoffPrompt = artifactHandoffPrompt(item, tx);
+  const copyPath = artifactCopyPath(item);
+  const copyLabel = artifactCopyPathLabel(item, tx);
+  const canCopyPath = !!copyPath;
   return (
     <>
       <h3>{item.name}</h3>
@@ -2990,16 +5135,74 @@ function ArtifactDetail({
         <p>{item.handoff_note || tx("先确认它是最终交付物、验证证据还是中间文件，再继续任务。", "Confirm whether it is a final deliverable, verification evidence, or intermediate file before continuing.")}</p>
         <PromptTemplateBox text={handoffPrompt} tx={tx} />
       </div>
+      <div className="codex-console-artifact-access">
+        <div>
+          <strong>{tx("打开 / 预览", "Open / preview")}</strong>
+          <span className={`codex-console-pill tone-${canCopyPath ? "ok" : "warn"}`}>{artifactOpenStatusLabel(item.open_status, tx)}</span>
+        </div>
+        <p>{artifactOpenReason(item, tx)}</p>
+        <dl className="preview-meta">
+          <div><dt>{tx("Artifact 路径", "Artifact path")}</dt><dd><code>{item.artifact_path || "—"}</code></dd></div>
+          <div><dt>{tx("预览类型", "Preview type")}</dt><dd>{artifactPreviewKindLabel(item.preview_kind, tx)}</dd></div>
+          <div><dt>{tx("来源记录", "Source record")}</dt><dd><code>{sourceShortPath(item.source_path) || "—"}</code></dd></div>
+        </dl>
+        <div className="drawer-actions">
+          <button className="btn btn-outline" type="button" disabled={!canCopyPath} onClick={() => onCopy(copyPath)}>
+            {copied === copyPath ? tx("已复制", "Copied") : copyLabel}
+          </button>
+        </div>
+      </div>
+      <div className="codex-console-artifact-review">
+        <div>
+          <strong>{tx("人工审查标记", "Human review mark")}</strong>
+          <span className={`codex-console-pill tone-${statusTone(item.review_status)}`}>{artifactReviewStatusLabel(item.review_status, tx)}</span>
+        </div>
+        <p>{tx("标记后会写回 Vola 的 Codex 交付物索引，后续 Agent 会优先看到最终交付物和验证证据。", "Marks are saved to Vola's Codex artifact registry so later agents see final deliverables and evidence first.")}</p>
+        <label className="codex-console-review-note">
+          <span>{tx("审查备注", "Review note")}</span>
+          <textarea
+            value={reviewNote}
+            onChange={(event) => onReviewNoteChange(event.target.value)}
+            rows={3}
+            placeholder={tx("例如：最终报告，先读它；或：仅作为验证截图。", "For example: final report, read this first; or: verification screenshot only.")}
+          />
+        </label>
+        <div className="drawer-actions">
+          {ARTIFACT_REVIEW_OPTIONS.map((option) => (
+            <button
+              key={option.status}
+              className={item.review_status === option.status ? "btn btn-primary" : "btn btn-outline"}
+              type="button"
+              disabled={saving}
+              onClick={() => onMark(option.status)}
+            >
+              {tx(option.zh, option.en)}
+            </button>
+          ))}
+          <button
+            className="btn btn-outline"
+            type="button"
+            disabled={saving || (!item.review_status && !reviewNote.trim() && !item.review_note)}
+            onClick={onSaveReviewNote}
+          >
+            {saving ? tx("保存中...", "Saving...") : tx("保存备注", "Save note")}
+          </button>
+        </div>
+      </div>
       <dl className="preview-meta">
         <div><dt>Kind</dt><dd>{item.kind}</dd></div>
         <div><dt>Role</dt><dd>{artifactRoleLabel(item.role, tx)}</dd></div>
+        <div><dt>Review</dt><dd>{artifactReviewStatusLabel(item.review_status, tx)}</dd></div>
+        <div><dt>Reviewed</dt><dd>{formatDateTime(item.reviewed_at || item.marked_at, locale)}</dd></div>
+        <div><dt>Marked</dt><dd>{formatDateTime(item.marked_at, locale)}</dd></div>
         <div><dt>Project</dt><dd>{item.project || "—"}</dd></div>
         <div><dt>Thread</dt><dd>{item.thread_title || "—"}</dd></div>
+        <div><dt>Artifact path</dt><dd><code>{item.artifact_path || "—"}</code></dd></div>
         <div><dt>Source</dt><dd><code>{sourceShortPath(item.source_path) || "—"}</code></dd></div>
         <div><dt>Registry</dt><dd>{artifactRegistryStatusLabel(registryStatus, tx)}</dd></div>
         <div><dt>Registry path</dt><dd><code>{sourceShortPath(registry?.path) || "—"}</code></dd></div>
         <div><dt>Saved</dt><dd>{formatDateTime(registry?.saved_at, locale)}</dd></div>
-        <div><dt>Indexed</dt><dd>{tx(`${registry?.artifact_count || 0} 个交付物 / ${registry?.project_count || 0} 个项目`, `${registry?.artifact_count || 0} artifacts / ${registry?.project_count || 0} projects`)}</dd></div>
+        <div><dt>Indexed</dt><dd>{tx(`${registry?.artifact_count || 0} 个交付物 / ${registry?.project_count || 0} 个项目 / ${registry?.reviewed_count || 0} 个已审查`, `${registry?.artifact_count || 0} artifacts / ${registry?.project_count || 0} projects / ${registry?.reviewed_count || 0} reviewed`)}</dd></div>
       </dl>
       <div className="drawer-actions">
         <button className="btn btn-primary" type="button" disabled={!canSave || saving} onClick={onSave}>
@@ -3009,8 +5212,8 @@ function ArtifactDetail({
               ? tx("更新交付物索引", "Update artifact registry")
               : tx("保存交付物索引", "Save artifact registry")}
         </button>
-        <button className="btn btn-outline" type="button" disabled={!item.source_path} onClick={() => onCopy(item.source_path)}>
-          {copied === item.source_path ? tx("已复制", "Copied") : tx("复制来源路径", "Copy source path")}
+        <button className="btn btn-outline" type="button" disabled={!canCopyPath} onClick={() => onCopy(copyPath)}>
+          {copied === copyPath ? tx("已复制", "Copied") : copyLabel}
         </button>
       </div>
     </>
@@ -3092,14 +5295,14 @@ function MemoryDetail({
   locale: "zh-CN" | "en";
   copied: string;
   syncing: "" | "selected" | "all";
-  syncTarget: "profile" | "project";
+  syncTarget: CodexConsoleMemorySyncTarget;
   syncProject: string;
   draftContent: string;
   conflictDraftContent: string;
   reviewing: string;
   conflictResolving: "" | CodexConsoleMemoryConflictResolution;
   onCopy: (path?: string) => void;
-  onSyncTargetChange: (target: "profile" | "project") => void;
+  onSyncTargetChange: (target: CodexConsoleMemorySyncTarget) => void;
   onSyncProjectChange: (project: string) => void;
   onDraftContentChange: (content: string) => void;
   onDraftReset: () => void;
@@ -3190,9 +5393,10 @@ function MemoryDetail({
       <div className="codex-console-sync-target">
         <label>
           <span>{tx("同步目标", "Sync target")}</span>
-          <select value={syncTarget} onChange={(event) => onSyncTargetChange(event.target.value === "project" ? "project" : "profile")}>
+          <select value={syncTarget} onChange={(event) => onSyncTargetChange(event.target.value as CodexConsoleMemorySyncTarget)}>
             <option value="profile">{tx("Profile memory", "Profile memory")}</option>
             <option value="project">{tx("Project context", "Project context")}</option>
+            <option value="people">{tx("People memory", "People memory")}</option>
           </select>
         </label>
         {syncTarget === "project" ? (
@@ -3200,6 +5404,12 @@ function MemoryDetail({
             <span>{tx("项目名", "Project")}</span>
             <input value={syncProject} onChange={(event) => onSyncProjectChange(event.target.value)} placeholder="vola" />
           </label>
+        ) : null}
+        {syncTarget === "people" ? (
+          <div className="codex-console-sync-target-note">
+            <strong>/memory/people</strong>
+            <span>{tx("会保存为人物长期上下文 Markdown，重复候选会被识别并跳过。", "Saved as person-level long-term context Markdown; duplicate candidates are detected and skipped.")}</span>
+          </div>
         ) : null}
       </div>
       <div className="drawer-actions">

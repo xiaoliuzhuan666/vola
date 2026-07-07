@@ -70,8 +70,9 @@ type App struct {
 }
 
 const (
-	DefaultLocalStorage  = "sqlite"
-	DefaultServerStorage = "postgres"
+	DefaultLocalStorage               = "sqlite"
+	DefaultServerStorage              = "postgres"
+	defaultLocalUserStorageQuotaBytes = 5 * 1024 * 1024 * 1024
 )
 
 func ResolveStorageBackend(explicitStorage, explicitSQLitePath, explicitDatabaseURL, defaultStorage string) string {
@@ -619,7 +620,14 @@ func loadSQLiteConfig(opts Options) (*config.Config, error) {
 	if strings.TrimSpace(sqliteOpts.VaultMasterKey) == "" {
 		sqliteOpts.VaultMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	}
-	return loadConfig(sqliteOpts)
+	cfg, err := loadConfig(sqliteOpts)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("USER_STORAGE_QUOTA_BYTES") == "" && cfg.UserStorageQuotaBytes == 100*1024*1024 {
+		cfg.UserStorageQuotaBytes = defaultLocalUserStorageQuotaBytes
+	}
+	return cfg, nil
 }
 
 func resolveMigrationsDir() string {

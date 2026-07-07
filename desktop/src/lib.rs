@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,13 +169,18 @@ fn get_api_base(state: tauri::State<'_, DesktopState>) -> Result<String, String>
         .ok_or_else(|| "Vola local service is not ready".to_string())
 }
 
+#[tauri::command]
+fn pick_directory() -> Result<Option<String>, String> {
+    let path: Option<PathBuf> = rfd::FileDialog::new().pick_folder();
+    Ok(path.map(|value| value.to_string_lossy().into_owned()))
+}
+
 pub fn run() {
     let state = DesktopState::new();
     let window_stop_state = state.clone();
     let exit_stop_state = state.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(state.clone())
         .setup(move |app| {
@@ -188,7 +194,7 @@ pub fn run() {
                 Err(err) => Err(Box::<dyn std::error::Error>::from(err)),
             }
         })
-        .invoke_handler(tauri::generate_handler![get_api_base])
+        .invoke_handler(tauri::generate_handler![get_api_base, pick_directory])
         .on_window_event(move |_window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window_stop_state.stop();

@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
+  isTauri,
+  pickLocalDirectory,
   type FileNode,
+  type LocalCodexProjectDocsImportResponse,
   type LocalLibraryImportResponse,
   type LocalLibraryMarkdownCandidate,
   type LocalLibraryProjectCandidate,
   type LocalLibraryScanResponse,
+  type LocalLibraryTrackedRoot,
+  type LocalLibraryTrackedRootInput,
   type LocalPlatformImportSummary,
 } from '../api'
 import GitHubTreeList from '../components/GitHubTreeList'
@@ -52,6 +57,53 @@ interface Project {
   metadata?: Record<string, any>
 }
 
+interface TrackedRootSuggestion {
+  path: string
+  label: string
+  projectName: string
+}
+
+const PROJECT_SOURCE_FILE_EXTENSIONS = [
+  '.json',
+  '.jsonl',
+  '.md',
+  '.markdown',
+  '.txt',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.rules',
+  '.js',
+  '.jsx',
+  '.ts',
+  '.tsx',
+  '.go',
+  '.py',
+  '.sh',
+  '.zsh',
+]
+
+const LOCAL_LIBRARY_MAX_MARKDOWN = 900
+const LOCAL_LIBRARY_MAX_PROJECTS = 160
+
+function normalizeSuggestedRootPath(rawPath: string): string {
+  const path = `${rawPath || ''}`.trim()
+  if (!path) return ''
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const normalized = trimmed || path
+  const lastSegment = normalized.split(/[\\/]/).filter(Boolean).pop() || ''
+  const lowerSegment = lastSegment.toLowerCase()
+  const looksLikeFile = PROJECT_SOURCE_FILE_EXTENSIONS.some((extension) => lowerSegment.endsWith(extension))
+  if (!looksLikeFile) return normalized
+  const parts = normalized.split(/[\\/]/)
+  parts.pop()
+  return parts.join(normalized.includes('\\') ? '\\' : '/') || normalized
+}
+
+function isAbsoluteLocalPath(path: string): boolean {
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)
+}
+
 export default function ProjectsPage() {
   const { locale, tx } = useI18n()
   const navigate = useNavigate()
@@ -79,12 +131,17 @@ export default function ProjectsPage() {
   const [archiveTarget, setArchiveTarget] = useState<Project | null>(null)
   const [archiveSubmitting, setArchiveSubmitting] = useState(false)
   const [localModeAvailable, setLocalModeAvailable] = useState(false)
+  const [trackedRoots, setTrackedRoots] = useState<LocalLibraryTrackedRoot[]>([])
+  const [trackedRootsLoading, setTrackedRootsLoading] = useState(false)
+  const [trackedRootsSaving, setTrackedRootsSaving] = useState(false)
+  const [trackedRootPath, setTrackedRootPath] = useState('')
   const [localLibraryScan, setLocalLibraryScan] = useState<LocalLibraryScanResponse | null>(null)
   const [localLibraryImport, setLocalLibraryImport] = useState<LocalLibraryImportResponse | null>(null)
   const [localLibraryScanning, setLocalLibraryScanning] = useState(false)
   const [localLibraryImporting, setLocalLibraryImporting] = useState(false)
   const [localLibraryNotice, setLocalLibraryNotice] = useState('')
   const [codexImport, setCodexImport] = useState<LocalPlatformImportSummary | null>(null)
+  const [codexProjectDocsImport, setCodexProjectDocsImport] = useState<LocalCodexProjectDocsImportResponse | null>(null)
   const [codexImporting, setCodexImporting] = useState(false)
   const { activeMenuId, closeMenu, isMenuOpen, toggleMenu } = useResourceCardMenu()
 
@@ -138,6 +195,42 @@ export default function ProjectsPage() {
       active = false
     }
   }, [])
+
+  const trackedRootInputs = useCallback((roots: LocalLibraryTrackedRoot[]): LocalLibraryTrackedRootInput[] => (
+    roots.map((root) => ({ path: root.path, label: root.label || '' }))
+  ), [])
+
+  const loadTrackedRoots = useCallback(async () => {
+    if (!localModeAvailable) return
+    setTrackedRootsLoading(true)
+    try {
+      const response = await api.getLocalLibraryRoots()
+      setTrackedRoots(response.roots || [])
+    } catch (err: any) {
+      setError(err.message || tx('加载已登记目录失败', 'Failed to load tracked roots'))
+    } finally {
+      setTrackedRootsLoading(false)
+    }
+  }, [localModeAvailable, tx])
+
+  useEffect(() => {
+    if (!localModeAvailable) return
+    void loadTrackedRoots()
+  }, [localModeAvailable, loadTrackedRoots])
+
+  const saveTrackedRoots = useCallback(async (roots: LocalLibraryTrackedRoot[], successMessage: string) => {
+    setTrackedRootsSaving(true)
+    setError('')
+    try {
+      const response = await api.updateLocalLibraryRoots({ roots: trackedRootInputs(roots) })
+      setTrackedRoots(response.roots || [])
+      setLocalLibraryNotice(successMessage)
+    } catch (err: any) {
+      setError(err.message || tx('保存目录失败', 'Failed to save tracked roots'))
+    } finally {
+      setTrackedRootsSaving(false)
+    }
+  }, [trackedRootInputs, tx])
 
   const currentBundleContext = bundleNode?.bundle_context
   const bundleEntries = bundleNode?.children || []
@@ -204,8 +297,15 @@ export default function ProjectsPage() {
     setLocalLibraryImport(null)
     setError('')
     try {
-      const scan = await api.scanLocalLibrary({ max_markdown: 5000, max_projects: 500 })
+      const scanRoots = trackedRoots.map((root) => root.path).slice(0, LOCAL_LIBRARY_MAX_PROJECTS)
+      const request = trackedRoots.length
+        ? { roots: scanRoots, max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+        : { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+      const scan = await api.scanLocalLibrary(request)
       setLocalLibraryScan(scan)
+      if (trackedRoots.length) {
+        await loadTrackedRoots()
+      }
     } catch (err: any) {
       setError(err.message || tx('扫描本地资料失败', 'Failed to scan local material'))
     } finally {
@@ -218,12 +318,17 @@ export default function ProjectsPage() {
     setLocalLibraryNotice('')
     setError('')
     try {
-      const response = await api.importLocalPlatform({ platform: 'codex', mode: 'agent' })
-      setCodexImport(response.data)
-      const agent = response.data.agent
+      const response = await api.importCodexProjectDocs({ max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS })
+      setCodexProjectDocsImport(response.data)
+      setCodexImport(response.data.codex_import)
+      setLocalLibraryScan(response.data.local_library_scan || null)
+      setTrackedRoots(response.data.tracked_roots || [])
+      const agent = response.data.codex_import.agent
+      const addedRoots = response.data.added_roots?.length || 0
+      const indexedDocs = response.data.knowledge_index?.documents.length || response.data.local_library_scan?.stats.markdown_shown || 0
       setLocalLibraryNotice(tx(
-        `Codex 已整理到 Vola：${agent?.profile_categories || 0} 组偏好、${agent?.memory_items || 0} 条记忆、${agent?.projects || 0} 个项目、${agent?.bundles || 0} 个 Skill、${agent?.conversations || 0} 个会话。`,
-        `Codex imported into Vola: ${agent?.profile_categories || 0} profile groups, ${agent?.memory_items || 0} memory items, ${agent?.projects || 0} projects, ${agent?.bundles || 0} skills, ${agent?.conversations || 0} conversations.`,
+        `Codex 项目文档已整理：导入 ${agent?.projects || 0} 个项目，自动登记 ${addedRoots} 个目录，建立 ${indexedDocs} 个 Markdown 索引。`,
+        `Codex project docs organized: imported ${agent?.projects || 0} projects, auto-tracked ${addedRoots} roots, and indexed ${indexedDocs} Markdown files.`,
       ))
       await load()
     } catch (err: any) {
@@ -238,12 +343,19 @@ export default function ProjectsPage() {
     setLocalLibraryNotice('')
     setError('')
     try {
-      const result = await api.importLocalLibrary({ max_markdown: 5000, max_projects: 500 })
+      const scanRoots = trackedRoots.map((root) => root.path).slice(0, LOCAL_LIBRARY_MAX_PROJECTS)
+      const request = trackedRoots.length
+        ? { roots: scanRoots, max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+        : { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+      const result = await api.importLocalLibrary(request)
       setLocalLibraryImport(result)
       setLocalLibraryNotice(tx(
         `已导入 ${result.stats.projects_shown} 个项目候选和 ${result.stats.markdown_shown} 个 Markdown 索引。`,
         `Imported ${result.stats.projects_shown} project candidates and ${result.stats.markdown_shown} Markdown index rows.`,
       ))
+      if (trackedRoots.length) {
+        await loadTrackedRoots()
+      }
       await load()
     } catch (err: any) {
       setError(err.message || tx('导入本地资料索引失败', 'Failed to import local material index'))
@@ -285,6 +397,114 @@ export default function ProjectsPage() {
     }
   }
 
+  const isTrackedRoot = useCallback((path: string) => trackedRoots.some((root) => root.path === path), [trackedRoots])
+  const trackedRootPathSet = useMemo(() => new Set(trackedRoots.map((root) => root.path)), [trackedRoots])
+  const visibleTrackedRoots = useMemo(() => trackedRoots.slice(0, LOCAL_LIBRARY_MAX_PROJECTS), [trackedRoots])
+
+  const trackedRootDisplayName = useCallback((root: Pick<LocalLibraryTrackedRoot, 'label' | 'path'>) => {
+    if (root.label?.trim()) return root.label.trim()
+    const segments = root.path.split('/').filter(Boolean)
+    return segments[segments.length - 1] || root.path
+  }, [])
+
+  const addTrackedRoots = useCallback(async (
+    rootsToAdd: Array<Pick<LocalLibraryTrackedRoot, 'path' | 'label'>>,
+    successMessage: string,
+  ) => {
+    const nextRoots = [...trackedRoots]
+    const seen = new Set(nextRoots.map((root) => root.path))
+    let added = 0
+    for (const root of rootsToAdd) {
+      const path = root.path.trim()
+      if (!path || seen.has(path)) continue
+      nextRoots.push({ path, label: root.label || '', exists: false })
+      seen.add(path)
+      added += 1
+    }
+    if (added === 0) {
+      setLocalLibraryNotice(tx('这些目录已经登记过了。', 'These roots are already tracked.'))
+      return
+    }
+    await saveTrackedRoots(nextRoots, successMessage)
+  }, [saveTrackedRoots, trackedRoots, tx])
+
+  const addTrackedRoot = useCallback(async (rawPath: string, label = '') => {
+    const path = rawPath.trim()
+    if (!path) return
+    if (trackedRoots.find((root) => root.path === path)) {
+      setLocalLibraryNotice(tx('这个目录已经登记过了。', 'This root is already tracked.'))
+      return
+    }
+    await addTrackedRoots(
+      [{ path, label }],
+      tx('已登记新的项目目录。后续索引会优先扫描这些目录。', 'Tracked a new project root. Future indexing will prioritize these roots.'),
+    )
+    setTrackedRootPath('')
+  }, [addTrackedRoots, trackedRoots, tx])
+
+  const handleAddTrackedRoot = async () => {
+    await addTrackedRoot(trackedRootPath)
+  }
+
+  const handlePickTrackedRoot = async () => {
+    try {
+      const selected = await pickLocalDirectory()
+      if (!selected) return
+      await addTrackedRoot(selected)
+    } catch (err: any) {
+      setError(err?.message || tx('打开目录选择器失败', 'Failed to open directory picker'))
+    }
+  }
+
+  const handleRemoveTrackedRoot = async (path: string) => {
+    const nextRoots = trackedRoots.filter((root) => root.path !== path)
+    await saveTrackedRoots(nextRoots, tx('已移除这个目录。', 'Removed the tracked root.'))
+  }
+
+  const handleRememberProjectCandidate = async (project: LocalLibraryProjectCandidate) => {
+    if (isTrackedRoot(project.path)) return
+    await addTrackedRoot(project.path, project.name)
+    setLocalLibraryNotice(tx(`已记住 ${project.name}，后续会优先整理这个项目里的 Markdown。`, `Saved ${project.name} as a tracked root for future Markdown indexing.`))
+  }
+
+  const trackedRootSuggestions = useMemo<TrackedRootSuggestion[]>(() => {
+    const seen = new Set<string>()
+    return projects
+      .map((project) => {
+        const metadata = project.metadata || {}
+        const sourcePlatform = `${metadata?.source_platform || ''}`.trim().toLowerCase()
+        const sourcePaths = Array.isArray(metadata?.source_paths) ? metadata.source_paths : []
+        if (sourcePlatform !== 'codex' || sourcePaths.length === 0) return null
+        const rootPath = normalizeSuggestedRootPath(`${sourcePaths[0] || ''}`)
+        if (!rootPath || !isAbsoluteLocalPath(rootPath) || trackedRootPathSet.has(rootPath) || seen.has(rootPath)) {
+          return null
+        }
+        seen.add(rootPath)
+        return {
+          path: rootPath,
+          label: project.name,
+          projectName: project.name,
+        }
+      })
+      .filter((value): value is TrackedRootSuggestion => Boolean(value))
+  }, [projects, trackedRootPathSet])
+
+  const handleAddTrackedRootSuggestion = async (suggestion: TrackedRootSuggestion) => {
+    await addTrackedRoot(suggestion.path, suggestion.label)
+    setLocalLibraryNotice(tx(`已把 ${suggestion.projectName} 的工作目录加入整理范围。`, `Added ${suggestion.projectName}'s workspace to tracked roots.`))
+  }
+
+  const handleAddAllTrackedRootSuggestions = async () => {
+    if (trackedRootSuggestions.length === 0) return
+    await addTrackedRoots(
+      trackedRootSuggestions.map((suggestion) => ({ path: suggestion.path, label: suggestion.label })),
+      tx(
+        `已加入 ${trackedRootSuggestions.length} 个 Codex 项目目录。后续索引会优先整理这些项目。`,
+        `Added ${trackedRootSuggestions.length} Codex project roots. Future indexing will prioritize them.`,
+      ),
+    )
+  }
+
   const localMarkdownCategoryLabel = (category: string) => {
     switch (category) {
       case 'skill':
@@ -308,6 +528,16 @@ export default function ProjectsPage() {
     <div key={project.path} className="project-bundle-path-row">
       <span className="project-bundle-path-label">{project.name}</span>
       <code className="project-bundle-path-value">{project.path}</code>
+      <div className="project-bundle-path-actions">
+        <button
+          className="btn btn-sm"
+          type="button"
+          disabled={trackedRootsSaving || isTrackedRoot(project.path)}
+          onClick={() => { void handleRememberProjectCandidate(project) }}
+        >
+          {isTrackedRoot(project.path) ? tx('已登记', 'Tracked') : tx('记住目录', 'Track root')}
+        </button>
+      </div>
     </div>
   )
 
@@ -317,6 +547,40 @@ export default function ProjectsPage() {
         {doc.title} · {localMarkdownCategoryLabel(doc.category)}
       </span>
       <code className="project-bundle-path-value">{doc.path}</code>
+    </div>
+  )
+
+  const renderTrackedRootPreview = (root: LocalLibraryTrackedRoot) => (
+    <div key={root.path} className="project-bundle-path-row">
+      <span className="project-bundle-path-label">{trackedRootDisplayName(root)}</span>
+      <div className="project-bundle-path-value">
+        <div>{root.path}</div>
+        <small>
+          {root.exists ? tx('目录可用', 'Available') : tx('目录不存在', 'Missing')}
+          {root.last_scanned_at ? ` · ${tx('上次扫描', 'Last scan')} ${formatTime(root.last_scanned_at)}` : ''}
+          {root.last_markdown ? ` · ${root.last_markdown} ${tx('篇 Markdown', 'Markdown files')}` : ''}
+        </small>
+      </div>
+      <div className="project-bundle-path-actions">
+        <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleRemoveTrackedRoot(root.path) }}>
+          {tx('移除', 'Remove')}
+        </button>
+      </div>
+    </div>
+  )
+
+  const renderTrackedRootSuggestion = (suggestion: TrackedRootSuggestion) => (
+    <div key={suggestion.path} className="project-bundle-path-row">
+      <span className="project-bundle-path-label">{tx('建议', 'Suggested')}</span>
+      <div className="project-bundle-path-value">
+        <div>{suggestion.projectName}</div>
+        <small>{suggestion.path}</small>
+      </div>
+      <div className="project-bundle-path-actions">
+        <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleAddTrackedRootSuggestion(suggestion) }}>
+          {tx('加入目录', 'Add root')}
+        </button>
+      </div>
     </div>
   )
 
@@ -650,9 +914,99 @@ export default function ProjectsPage() {
                 {localLibraryImporting ? tx('生成中...', 'Creating...') : tx('生成项目索引', 'Create project index')}
               </button>
               <button className="btn btn-sm btn-primary materials-toolbar-control" onClick={() => void handleCodexImport()} disabled={localLibraryScanning || localLibraryImporting || codexImporting}>
-                {codexImporting ? tx('导入中...', 'Importing...') : tx('导入 Codex 资料', 'Import Codex')}
+                {codexImporting ? tx('整理中...', 'Organizing...') : tx('一键整理 Codex 项目文档', 'Organize Codex project docs')}
               </button>
             </div>
+          </div>
+
+          <div className="project-bundle-paths" style={{ marginTop: 12 }}>
+            <div className="project-bundle-path-row">
+              <span className="project-bundle-path-label">{tx('已登记目录', 'Tracked roots')}</span>
+              <div className="project-bundle-path-value">
+                <div>
+                  {tx(
+                    '先记住真正要整理的项目根目录。后面的预览资料索引和生成项目索引会优先只扫描这些目录。',
+                    'Track the project roots you actually care about. Preview index and create project index will prioritize these roots.',
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="project-bundle-path-row">
+              <span className="project-bundle-path-label">{tx('新增目录', 'Add root')}</span>
+              <div className="project-bundle-path-actions" style={{ flex: 1 }}>
+                <input
+                  className="form-control"
+                  type="text"
+                  value={trackedRootPath}
+                  onChange={(event) => setTrackedRootPath(event.target.value)}
+                  placeholder={tx('/Users/name/work/my-project', '/Users/name/work/my-project')}
+                  disabled={trackedRootsSaving}
+                />
+                {isTauri ? (
+                  <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handlePickTrackedRoot() }}>
+                    {tx('选择目录', 'Choose folder')}
+                  </button>
+                ) : null}
+                <button className="btn btn-sm btn-primary" type="button" disabled={trackedRootsSaving || !trackedRootPath.trim()} onClick={() => { void handleAddTrackedRoot() }}>
+                  {trackedRootsSaving ? tx('保存中...', 'Saving...') : tx('登记目录', 'Track root')}
+                </button>
+              </div>
+            </div>
+            {trackedRootsLoading ? (
+              <div className="project-bundle-path-row">
+                <span className="project-bundle-path-label">{tx('状态', 'Status')}</span>
+                <div className="project-bundle-path-value">{tx('目录列表加载中...', 'Loading tracked roots...')}</div>
+              </div>
+            ) : trackedRoots.length ? (
+              <>
+                {visibleTrackedRoots.map(renderTrackedRootPreview)}
+                {trackedRoots.length > visibleTrackedRoots.length ? (
+                  <div className="project-bundle-path-row">
+                    <span className="project-bundle-path-label">{tx('更多目录', 'More roots')}</span>
+                    <div className="project-bundle-path-value">
+                      {tx(`还有 ${trackedRoots.length - visibleTrackedRoots.length} 个目录未显示，本次扫描只读取前 ${LOCAL_LIBRARY_MAX_PROJECTS} 个。`, `${trackedRoots.length - visibleTrackedRoots.length} more folders are hidden; this scan reads the first ${LOCAL_LIBRARY_MAX_PROJECTS}.`)}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="project-bundle-path-row">
+                <span className="project-bundle-path-label">{tx('状态', 'Status')}</span>
+                <div className="project-bundle-path-value">{tx('现在还没有登记目录。你可以手动输入项目根目录，或者先预览资料索引，再从候选项目里直接记住。', 'No tracked roots yet. Paste a project root here, or preview the index first and save a candidate project directly.')}</div>
+              </div>
+            )}
+            {trackedRootSuggestions.length > 0 && (
+              <>
+                <div className="project-bundle-path-row">
+                  <span className="project-bundle-path-label">{tx('Codex 建议', 'Codex picks')}</span>
+                  <div className="project-bundle-path-value">
+                    <div>
+                      {tx(
+                        '这些目录来自你已经导入到 Vola 的 Codex 项目，可以直接加入到整理范围里。',
+                        'These roots come from Codex projects already imported into Vola, so you can add them directly.',
+                      )}
+                    </div>
+                    <small>
+                      {tx(`共 ${trackedRootSuggestions.length} 个，仅展示还没登记过的目录。`, `${trackedRootSuggestions.length} suggestions, showing only roots that are not tracked yet.`)}
+                    </small>
+                  </div>
+                  <div className="project-bundle-path-actions">
+                    <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleAddAllTrackedRootSuggestions() }}>
+                      {tx('全部加入', 'Add all')}
+                    </button>
+                  </div>
+                </div>
+                {trackedRootSuggestions.slice(0, 6).map(renderTrackedRootSuggestion)}
+                {trackedRootSuggestions.length > 6 && (
+                  <div className="project-bundle-path-row">
+                    <span className="project-bundle-path-label">{tx('更多', 'More')}</span>
+                    <div className="project-bundle-path-value">
+                      {tx(`还有 ${trackedRootSuggestions.length - 6} 个目录，使用“全部加入”会一起登记。`, `${trackedRootSuggestions.length - 6} more roots are available. Use "Add all" to register them together.`)}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           {localLibraryNotice && <div className="alert alert-success" style={{ marginTop: 12 }}>{localLibraryNotice}</div>}
@@ -661,12 +1015,20 @@ export default function ProjectsPage() {
             <div className="data-record-list" style={{ marginTop: 16 }}>
               <div className="data-record-item">
                 <div className="data-record-title">{tx('扫描结果', 'Scan result')}</div>
-                <div className="data-record-secondary">
-                  {tx(
-                    `${localLibraryScan.stats.roots_scanned} 个目录，${localLibraryScan.stats.projects_found} 个项目候选，${localLibraryScan.stats.markdown_found} 个 Markdown。`,
-                    `${localLibraryScan.stats.roots_scanned} roots, ${localLibraryScan.stats.projects_found} project candidates, ${localLibraryScan.stats.markdown_found} Markdown files.`,
-                  )}
-                </div>
+	                <div className="data-record-secondary">
+	                  {tx(
+	                    `${localLibraryScan.stats.roots_scanned} 个目录，找到 ${localLibraryScan.stats.markdown_found} 个 Markdown，当前展示 ${localLibraryScan.stats.markdown_shown} 个。`,
+	                    `${localLibraryScan.stats.roots_scanned} roots, found ${localLibraryScan.stats.markdown_found} Markdown files, showing ${localLibraryScan.stats.markdown_shown}.`,
+	                  )}
+	                </div>
+	                {localLibraryScan.warnings?.length ? (
+	                  <div className="alert alert-warn" style={{ marginTop: 10 }}>
+	                    <strong>{tx('扫描提醒', 'Scan warnings')}</strong>
+	                    <ul>
+	                      {localLibraryScan.warnings.slice(0, 4).map((warning) => <li key={warning}>{warning}</li>)}
+	                    </ul>
+	                  </div>
+	                ) : null}
                 {localLibraryScan.stats.sensitive_files > 0 && (
                   <div className="data-record-secondary">
                     {tx(
@@ -735,6 +1097,25 @@ export default function ProjectsPage() {
                 <strong>{codexImport.agent.conversations}</strong>
                 <span>{tx('会话', 'Conversations')}</span>
               </Link>
+            </div>
+          )}
+          {codexProjectDocsImport?.knowledge_index && (
+            <div className="data-record-card">
+              <div className="data-record-title">{tx('一键整理结果', 'One-click result')}</div>
+              <div className="project-bundle-path-list">
+                <div className="project-bundle-path-row">
+                  <span className="project-bundle-path-label">{tx('自动登记目录', 'Auto-tracked roots')}</span>
+                  <code className="project-bundle-path-value">{codexProjectDocsImport.added_roots.length}</code>
+                </div>
+                <div className="project-bundle-path-row">
+                  <span className="project-bundle-path-label">{tx('Markdown 索引', 'Markdown index')}</span>
+                  <code className="project-bundle-path-value">{codexProjectDocsImport.knowledge_index.documents.length}</code>
+                </div>
+                <div className="project-bundle-path-row">
+                  <span className="project-bundle-path-label">{tx('识别概念', 'Concepts')}</span>
+                  <code className="project-bundle-path-value">{codexProjectDocsImport.knowledge_index.concepts.length}</code>
+                </div>
+              </div>
             </div>
           )}
         </div>

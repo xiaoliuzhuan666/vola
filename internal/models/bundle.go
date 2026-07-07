@@ -6,14 +6,15 @@ const (
 )
 
 type Bundle struct {
-	Version   string                 `json:"version"`
-	CreatedAt string                 `json:"created_at"`
-	Source    string                 `json:"source,omitempty"`
-	Mode      string                 `json:"mode,omitempty"`
-	Profile   map[string]string      `json:"profile,omitempty"`
-	Skills    map[string]BundleSkill `json:"skills,omitempty"`
-	Memory    []BundleMemoryItem     `json:"memory,omitempty"`
-	Stats     BundleStats            `json:"stats,omitempty"`
+	Version   string                        `json:"version"`
+	CreatedAt string                        `json:"created_at"`
+	Source    string                        `json:"source,omitempty"`
+	Mode      string                        `json:"mode,omitempty"`
+	Profile   map[string]string             `json:"profile,omitempty"`
+	Skills    map[string]BundleSkill        `json:"skills,omitempty"`
+	Memory    []BundleMemoryItem            `json:"memory,omitempty"`
+	Documents map[string]BundleDocumentFile `json:"documents,omitempty"`
+	Stats     BundleStats                   `json:"stats,omitempty"`
 }
 
 type BundleSkill struct {
@@ -36,13 +37,21 @@ type BundleMemoryItem struct {
 	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
+type BundleDocumentFile struct {
+	Content     string                 `json:"content"`
+	ContentType string                 `json:"content_type,omitempty"`
+	Kind        string                 `json:"kind,omitempty"`
+	Metadata    map[string]interface{} `json:"metadata,omitempty"`
+}
+
 type BundleStats struct {
-	TotalSkills  int   `json:"total_skills,omitempty"`
-	TotalFiles   int   `json:"total_files,omitempty"`
-	TotalBytes   int64 `json:"total_bytes,omitempty"`
-	BinaryFiles  int   `json:"binary_files,omitempty"`
-	ProfileItems int   `json:"profile_items,omitempty"`
-	MemoryItems  int   `json:"memory_items,omitempty"`
+	TotalSkills   int   `json:"total_skills,omitempty"`
+	TotalFiles    int   `json:"total_files,omitempty"`
+	TotalBytes    int64 `json:"total_bytes,omitempty"`
+	BinaryFiles   int   `json:"binary_files,omitempty"`
+	ProfileItems  int   `json:"profile_items,omitempty"`
+	MemoryItems   int   `json:"memory_items,omitempty"`
+	DocumentFiles int   `json:"document_files,omitempty"`
 }
 
 type BundleImportResult struct {

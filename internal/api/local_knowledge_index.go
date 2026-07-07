@@ -9,18 +9,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/agi-bar/vola/internal/runtimecfg"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 const (
-	localKnowledgeIndexVersion = "vola.local_knowledge_index/v1"
-	maxKnowledgeIndexReadBytes = 256 * 1024
+	localKnowledgeIndexVersion          = "vola.local_knowledge_index/v1"
+	localKnowledgeIndexTaskVersion      = "vola.local_knowledge_index_task/v1"
+	maxKnowledgeIndexReadBytes          = 256 * 1024
+	localKnowledgeIndexTaskPageLimit    = 120
+	localKnowledgeIndexTaskPageLimitMax = 300
+	localKnowledgeIndexTaskRetention    = 6 * time.Hour
+	localKnowledgeIndexTaskDiskVersion  = "vola.local_knowledge_index_task_cache/v1"
 )
 
 type localKnowledgeIndexRequest struct {
@@ -71,6 +84,14 @@ type localKnowledgeDocument struct {
 	Excerpt             string                   `json:"excerpt,omitempty"`
 	Summary             string                   `json:"summary,omitempty"`
 	SuggestedOutputPath string                   `json:"suggested_output_path,omitempty"`
+	GitRoot             string                   `json:"git_root,omitempty"`
+	GitRelativePath     string                   `json:"git_relative_path,omitempty"`
+	GitTracked          bool                     `json:"git_tracked"`
+	GitIgnored          bool                     `json:"git_ignored"`
+	GitStaged           bool                     `json:"git_staged"`
+	GitWorktreeStatus   string                   `json:"git_worktree_status,omitempty"`
+	GitIndexStatus      string                   `json:"git_index_status,omitempty"`
+	GitError            string                   `json:"git_error,omitempty"`
 }
 
 type localKnowledgeConcept struct {
@@ -113,6 +134,79 @@ type localKnowledgeIndexResponse struct {
 	Warnings    []string                       `json:"warnings,omitempty"`
 }
 
+type localKnowledgeIndexTaskStatus string
+
+const (
+	localKnowledgeIndexTaskQueued    localKnowledgeIndexTaskStatus = "queued"
+	localKnowledgeIndexTaskRunning   localKnowledgeIndexTaskStatus = "running"
+	localKnowledgeIndexTaskCanceling localKnowledgeIndexTaskStatus = "canceling"
+	localKnowledgeIndexTaskDone      localKnowledgeIndexTaskStatus = "done"
+	localKnowledgeIndexTaskFailed    localKnowledgeIndexTaskStatus = "failed"
+	localKnowledgeIndexTaskCanceled  localKnowledgeIndexTaskStatus = "canceled"
+)
+
+type localKnowledgeIndexTaskProgress struct {
+	Percent int    `json:"percent"`
+	Title   string `json:"title"`
+	Detail  string `json:"detail"`
+}
+
+type localKnowledgeIndexTaskResponse struct {
+	Version       string                          `json:"version"`
+	ID            string                          `json:"id"`
+	Status        localKnowledgeIndexTaskStatus   `json:"status"`
+	StartedAt     string                          `json:"started_at,omitempty"`
+	UpdatedAt     string                          `json:"updated_at,omitempty"`
+	FinishedAt    string                          `json:"finished_at,omitempty"`
+	Progress      localKnowledgeIndexTaskProgress `json:"progress"`
+	Roots         []string                        `json:"roots,omitempty"`
+	RootCount     int                             `json:"root_count"`
+	MaxMarkdown   int                             `json:"max_markdown,omitempty"`
+	MaxProjects   int                             `json:"max_projects,omitempty"`
+	DocumentCount int                             `json:"document_count"`
+	ProjectCount  int                             `json:"project_count"`
+	ConceptCount  int                             `json:"concept_count"`
+	WarningCount  int                             `json:"warning_count"`
+	Stats         *localLibraryStats              `json:"stats,omitempty"`
+	Error         string                          `json:"error,omitempty"`
+	Done          bool                            `json:"done"`
+	Failed        bool                            `json:"failed"`
+	Canceled      bool                            `json:"canceled"`
+}
+
+type localKnowledgeIndexTaskPageResponse struct {
+	Version    string                          `json:"version"`
+	Task       localKnowledgeIndexTaskResponse `json:"task"`
+	Offset     int                             `json:"offset"`
+	Limit      int                             `json:"limit"`
+	Total      int                             `json:"total"`
+	NextOffset *int                            `json:"next_offset,omitempty"`
+	Index      localKnowledgeIndexResponse     `json:"index"`
+}
+
+type localKnowledgeIndexTask struct {
+	mu         sync.Mutex
+	id         string
+	userID     uuid.UUID
+	req        localKnowledgeIndexRequest
+	roots      []string
+	cancel     context.CancelFunc
+	status     localKnowledgeIndexTaskStatus
+	startedAt  time.Time
+	updatedAt  time.Time
+	finishedAt time.Time
+	progress   localKnowledgeIndexTaskProgress
+	result     *localKnowledgeIndexResponse
+	err        string
+}
+
+type localKnowledgeIndexTaskDiskRecord struct {
+	Version string                          `json:"version"`
+	UserID  string                          `json:"user_id,omitempty"`
+	Task    localKnowledgeIndexTaskResponse `json:"task"`
+	Result  *localKnowledgeIndexResponse    `json:"result,omitempty"`
+}
+
 type parsedKnowledgeDocument struct {
 	doc   localKnowledgeDocument
 	links []localKnowledgeLink
@@ -128,12 +222,619 @@ func (s *Server) handleLocalKnowledgeIndex(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
 		return
 	}
-	resp, err := buildLocalKnowledgeIndex(r.Context(), req.Roots, req.MaxMarkdown, req.MaxProjects)
+	userID, _ := userIDFromCtx(r.Context())
+	roots := req.Roots
+	if userID != uuid.Nil {
+		resolvedRoots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+		if err != nil {
+			respondInternalError(w, err)
+			return
+		}
+		roots = resolvedRoots
+	}
+	resp, err := buildLocalKnowledgeIndex(r.Context(), roots, req.MaxMarkdown, req.MaxProjects)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		return
 	}
+	if userID != uuid.Nil {
+		s.syncLocalLibraryTrackedRootStats(r.Context(), userID, localKnowledgeIndexScanSummary(resp))
+	}
 	respondOK(w, resp)
+}
+
+func (s *Server) handleLocalKnowledgeIndexTaskStart(w http.ResponseWriter, r *http.Request) {
+	if !s.isLocalMode() {
+		respondError(w, http.StatusNotImplemented, ErrCodeUnsupported, "local knowledge index task is only available in local mode")
+		return
+	}
+	var req localKnowledgeIndexRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
+		return
+	}
+	userID, _ := userIDFromCtx(r.Context())
+	roots := req.Roots
+	if userID != uuid.Nil {
+		resolvedRoots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+		if err != nil {
+			respondInternalError(w, err)
+			return
+		}
+		roots = resolvedRoots
+	}
+	s.pruneLocalKnowledgeIndexTasks(time.Now().UTC())
+	taskCtx, cancel := context.WithCancel(context.Background())
+	now := time.Now().UTC()
+	task := &localKnowledgeIndexTask{
+		id:        uuid.NewString(),
+		userID:    userID,
+		req:       req,
+		roots:     append([]string{}, roots...),
+		cancel:    cancel,
+		status:    localKnowledgeIndexTaskQueued,
+		startedAt: now,
+		updatedAt: now,
+		progress: localKnowledgeIndexTaskProgress{
+			Percent: 5,
+			Title:   "queued",
+			Detail:  "waiting to start local knowledge indexing",
+		},
+	}
+	s.localKnowledgeIndexJobs.Store(task.id, task)
+	_ = s.saveLocalKnowledgeIndexTask(task)
+	go s.runLocalKnowledgeIndexTask(taskCtx, task)
+	writeJSON(w, http.StatusAccepted, APISuccess{OK: true, Data: task.snapshot()})
+}
+
+func (s *Server) handleLocalKnowledgeIndexTaskLatest(w http.ResponseWriter, r *http.Request) {
+	if !s.isLocalMode() {
+		respondError(w, http.StatusNotImplemented, ErrCodeUnsupported, "local knowledge index task is only available in local mode")
+		return
+	}
+	s.pruneLocalKnowledgeIndexTasks(time.Now().UTC())
+	userID, _ := userIDFromCtx(r.Context())
+	task, ok := s.latestLocalKnowledgeIndexTask(userID)
+	if !ok {
+		respondError(w, http.StatusNotFound, ErrCodeNotFound, "local knowledge index task not found")
+		return
+	}
+	respondOK(w, task.snapshot())
+}
+
+func (s *Server) handleLocalKnowledgeIndexTaskGet(w http.ResponseWriter, r *http.Request) {
+	task, ok := s.localKnowledgeIndexTaskFromRequest(w, r)
+	if !ok {
+		return
+	}
+	respondOK(w, task.snapshot())
+}
+
+func (s *Server) handleLocalKnowledgeIndexTaskCancel(w http.ResponseWriter, r *http.Request) {
+	task, ok := s.localKnowledgeIndexTaskFromRequest(w, r)
+	if !ok {
+		return
+	}
+	task.requestCancel()
+	if task.cancel != nil {
+		task.cancel()
+	}
+	respondOK(w, task.snapshot())
+}
+
+func (s *Server) handleLocalKnowledgeIndexTaskPage(w http.ResponseWriter, r *http.Request) {
+	task, ok := s.localKnowledgeIndexTaskFromRequest(w, r)
+	if !ok {
+		return
+	}
+	offset := parseLocalKnowledgeIndexTaskQueryInt(r, "offset", 0)
+	limit := parseLocalKnowledgeIndexTaskQueryInt(r, "limit", localKnowledgeIndexTaskPageLimit)
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = localKnowledgeIndexTaskPageLimit
+	}
+	if limit > localKnowledgeIndexTaskPageLimitMax {
+		limit = localKnowledgeIndexTaskPageLimitMax
+	}
+	result, status := task.resultSnapshot()
+	if status != localKnowledgeIndexTaskDone || result == nil {
+		respondError(w, http.StatusConflict, ErrCodeConflict, "local knowledge index task is not finished")
+		return
+	}
+	total := len(result.Documents)
+	if offset > total {
+		offset = total
+	}
+	end := min(offset+limit, total)
+	pageIndex := *result
+	pageIndex.Documents = append([]localKnowledgeDocument{}, result.Documents[offset:end]...)
+	var nextOffset *int
+	if end < total {
+		next := end
+		nextOffset = &next
+	}
+	respondOK(w, localKnowledgeIndexTaskPageResponse{
+		Version:    localKnowledgeIndexTaskVersion,
+		Task:       task.snapshot(),
+		Offset:     offset,
+		Limit:      limit,
+		Total:      total,
+		NextOffset: nextOffset,
+		Index:      pageIndex,
+	})
+}
+
+func (s *Server) localKnowledgeIndexTaskFromRequest(w http.ResponseWriter, r *http.Request) (*localKnowledgeIndexTask, bool) {
+	if !s.isLocalMode() {
+		respondError(w, http.StatusNotImplemented, ErrCodeUnsupported, "local knowledge index task is only available in local mode")
+		return nil, false
+	}
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	if id == "" {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "task id is required")
+		return nil, false
+	}
+	value, ok := s.localKnowledgeIndexJobs.Load(id)
+	if !ok {
+		task, err := s.loadLocalKnowledgeIndexTask(id)
+		if err != nil {
+			respondError(w, http.StatusNotFound, ErrCodeNotFound, "local knowledge index task not found")
+			return nil, false
+		}
+		value = task
+		s.localKnowledgeIndexJobs.Store(id, task)
+	}
+	task, ok := value.(*localKnowledgeIndexTask)
+	if !ok {
+		s.localKnowledgeIndexJobs.Delete(id)
+		respondError(w, http.StatusNotFound, ErrCodeNotFound, "local knowledge index task not found")
+		return nil, false
+	}
+	userID, _ := userIDFromCtx(r.Context())
+	if task.userID != uuid.Nil && userID != uuid.Nil && task.userID != userID {
+		respondError(w, http.StatusNotFound, ErrCodeNotFound, "local knowledge index task not found")
+		return nil, false
+	}
+	return task, true
+}
+
+func (s *Server) runLocalKnowledgeIndexTask(ctx context.Context, task *localKnowledgeIndexTask) {
+	task.startRunning()
+	_ = s.saveLocalKnowledgeIndexTask(task)
+	resp, err := buildLocalKnowledgeIndex(ctx, task.roots, task.req.MaxMarkdown, task.req.MaxProjects)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			task.finishCanceled()
+			_ = s.saveLocalKnowledgeIndexTask(task)
+			return
+		}
+		task.finishFailed(err)
+		_ = s.saveLocalKnowledgeIndexTask(task)
+		return
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		task.finishCanceled()
+		_ = s.saveLocalKnowledgeIndexTask(task)
+		return
+	}
+	task.setProgress(88, "updating tracked roots", "saving scan stats for registered project folders")
+	if task.userID != uuid.Nil {
+		s.syncLocalLibraryTrackedRootStats(ctx, task.userID, localKnowledgeIndexScanSummary(resp))
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		task.finishCanceled()
+		_ = s.saveLocalKnowledgeIndexTask(task)
+		return
+	}
+	task.finishDone(resp)
+	_ = s.saveLocalKnowledgeIndexTask(task)
+}
+
+func (s *Server) pruneLocalKnowledgeIndexTasks(now time.Time) {
+	s.localKnowledgeIndexJobs.Range(func(key, value any) bool {
+		task, ok := value.(*localKnowledgeIndexTask)
+		if !ok {
+			s.localKnowledgeIndexJobs.Delete(key)
+			return true
+		}
+		task.mu.Lock()
+		finishedAt := task.finishedAt
+		startedAt := task.startedAt
+		task.mu.Unlock()
+		if !finishedAt.IsZero() && now.Sub(finishedAt) > localKnowledgeIndexTaskRetention {
+			s.localKnowledgeIndexJobs.Delete(key)
+		} else if finishedAt.IsZero() && !startedAt.IsZero() && now.Sub(startedAt) > 24*time.Hour {
+			s.localKnowledgeIndexJobs.Delete(key)
+		}
+		return true
+	})
+	if dir, err := localKnowledgeIndexTaskCacheDir(); err == nil {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			if now.Sub(info.ModTime()) > localKnowledgeIndexTaskRetention {
+				_ = os.Remove(filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+}
+
+func (s *Server) saveLocalKnowledgeIndexTask(task *localKnowledgeIndexTask) error {
+	if task == nil {
+		return nil
+	}
+	dir, err := localKnowledgeIndexTaskCacheDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	task.mu.Lock()
+	record := localKnowledgeIndexTaskDiskRecord{
+		Version: localKnowledgeIndexTaskDiskVersion,
+		Task:    task.snapshotLocked(),
+		Result:  task.result,
+	}
+	if task.userID != uuid.Nil {
+		record.UserID = task.userID.String()
+	}
+	id := task.id
+	task.mu.Unlock()
+	path, err := localKnowledgeIndexTaskCachePath(id)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (s *Server) loadLocalKnowledgeIndexTask(id string) (*localKnowledgeIndexTask, error) {
+	path, err := localKnowledgeIndexTaskCachePath(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var record localKnowledgeIndexTaskDiskRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, err
+	}
+	if record.Version != localKnowledgeIndexTaskDiskVersion {
+		return nil, fmt.Errorf("unsupported task cache version")
+	}
+	task := taskFromLocalKnowledgeIndexDiskRecord(record)
+	if task.id == "" {
+		return nil, fmt.Errorf("task id is required")
+	}
+	return task, nil
+}
+
+func (s *Server) latestLocalKnowledgeIndexTask(userID uuid.UUID) (*localKnowledgeIndexTask, bool) {
+	var latest *localKnowledgeIndexTask
+	latestTime := time.Time{}
+	s.localKnowledgeIndexJobs.Range(func(_, value any) bool {
+		task, ok := value.(*localKnowledgeIndexTask)
+		if !ok || !localKnowledgeIndexTaskVisibleToUser(task, userID) {
+			return true
+		}
+		updated := task.sortTime()
+		if latest == nil || updated.After(latestTime) {
+			latest = task
+			latestTime = updated
+		}
+		return true
+	})
+	dir, err := localKnowledgeIndexTaskCacheDir()
+	if err != nil {
+		return latest, latest != nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return latest, latest != nil
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		task, err := s.loadLocalKnowledgeIndexTask(id)
+		if err != nil || !localKnowledgeIndexTaskVisibleToUser(task, userID) {
+			continue
+		}
+		updated := task.sortTime()
+		if latest == nil || updated.After(latestTime) {
+			latest = task
+			latestTime = updated
+		}
+	}
+	if latest != nil {
+		s.localKnowledgeIndexJobs.Store(latest.id, latest)
+	}
+	return latest, latest != nil
+}
+
+func localKnowledgeIndexTaskVisibleToUser(task *localKnowledgeIndexTask, userID uuid.UUID) bool {
+	if task == nil {
+		return false
+	}
+	return task.userID == uuid.Nil || userID == uuid.Nil || task.userID == userID
+}
+
+func taskFromLocalKnowledgeIndexDiskRecord(record localKnowledgeIndexTaskDiskRecord) *localKnowledgeIndexTask {
+	taskResp := record.Task
+	taskID := strings.TrimSpace(taskResp.ID)
+	startedAt, _ := time.Parse(time.RFC3339, taskResp.StartedAt)
+	updatedAt, _ := time.Parse(time.RFC3339, taskResp.UpdatedAt)
+	finishedAt, _ := time.Parse(time.RFC3339, taskResp.FinishedAt)
+	userID := uuid.Nil
+	if strings.TrimSpace(record.UserID) != "" {
+		if parsed, err := uuid.Parse(record.UserID); err == nil {
+			userID = parsed
+		}
+	}
+	status := taskResp.Status
+	errText := taskResp.Error
+	if status == localKnowledgeIndexTaskQueued || status == localKnowledgeIndexTaskRunning || status == localKnowledgeIndexTaskCanceling {
+		status = localKnowledgeIndexTaskFailed
+		errText = "task stopped before completion"
+		if finishedAt.IsZero() {
+			finishedAt = time.Now().UTC()
+		}
+		taskResp.Progress = localKnowledgeIndexTaskProgress{
+			Percent: 100,
+			Title:   "task stopped",
+			Detail:  errText,
+		}
+	}
+	return &localKnowledgeIndexTask{
+		id:         taskID,
+		userID:     userID,
+		req:        localKnowledgeIndexRequest{Roots: append([]string{}, taskResp.Roots...), MaxMarkdown: taskResp.MaxMarkdown, MaxProjects: taskResp.MaxProjects},
+		roots:      append([]string{}, taskResp.Roots...),
+		status:     status,
+		startedAt:  startedAt,
+		updatedAt:  updatedAt,
+		finishedAt: finishedAt,
+		progress:   taskResp.Progress,
+		result:     record.Result,
+		err:        errText,
+	}
+}
+
+func localKnowledgeIndexTaskCacheDir() (string, error) {
+	base := filepath.Dir(runtimecfg.DefaultSQLitePath())
+	if strings.TrimSpace(base) == "" || base == "." {
+		return "", fmt.Errorf("local app data directory is unavailable")
+	}
+	return filepath.Join(base, "cache", "local-knowledge-index-tasks"), nil
+}
+
+func localKnowledgeIndexTaskCachePath(id string) (string, error) {
+	parsed, err := uuid.Parse(strings.TrimSpace(id))
+	if err != nil {
+		return "", err
+	}
+	dir, err := localKnowledgeIndexTaskCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, parsed.String()+".json"), nil
+}
+
+func localKnowledgeIndexScanSummary(resp *localKnowledgeIndexResponse) *localLibraryScanResponse {
+	if resp == nil {
+		return nil
+	}
+	markdown := make([]localLibraryMarkdownCandidate, 0, len(resp.Documents))
+	for _, doc := range resp.Documents {
+		markdown = append(markdown, localLibraryMarkdownCandidate{Path: doc.Path})
+	}
+	return &localLibraryScanResponse{
+		Version:     resp.Version,
+		GeneratedAt: resp.GeneratedAt,
+		Roots:       resp.Roots,
+		Stats:       resp.Stats,
+		Projects:    resp.Projects,
+		Markdown:    markdown,
+		Warnings:    append([]string{}, resp.Warnings...),
+	}
+}
+
+func parseLocalKnowledgeIndexTaskQueryInt(r *http.Request, key string, fallback int) int {
+	value := strings.TrimSpace(r.URL.Query().Get(key))
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func (task *localKnowledgeIndexTask) startRunning() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.isFinishedLocked() {
+		return
+	}
+	now := time.Now().UTC()
+	task.status = localKnowledgeIndexTaskRunning
+	task.updatedAt = now
+	task.progress = localKnowledgeIndexTaskProgress{
+		Percent: 18,
+		Title:   "scanning Markdown",
+		Detail:  "reading project folders and parsing Markdown files",
+	}
+}
+
+func (task *localKnowledgeIndexTask) setProgress(percent int, title, detail string) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.isFinishedLocked() {
+		return
+	}
+	task.updatedAt = time.Now().UTC()
+	task.progress = localKnowledgeIndexTaskProgress{
+		Percent: percent,
+		Title:   title,
+		Detail:  detail,
+	}
+}
+
+func (task *localKnowledgeIndexTask) requestCancel() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.isFinishedLocked() {
+		return
+	}
+	task.status = localKnowledgeIndexTaskCanceling
+	task.updatedAt = time.Now().UTC()
+	if task.progress.Percent < 10 {
+		task.progress.Percent = 10
+	}
+	task.progress.Title = "cancel requested"
+	task.progress.Detail = "stopping local knowledge indexing"
+}
+
+func (task *localKnowledgeIndexTask) finishDone(resp *localKnowledgeIndexResponse) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.isFinishedLocked() {
+		return
+	}
+	now := time.Now().UTC()
+	task.status = localKnowledgeIndexTaskDone
+	task.updatedAt = now
+	task.finishedAt = now
+	task.result = resp
+	task.err = ""
+	count := 0
+	if resp != nil {
+		count = len(resp.Documents)
+	}
+	task.progress = localKnowledgeIndexTaskProgress{
+		Percent: 100,
+		Title:   "index ready",
+		Detail:  fmt.Sprintf("indexed %d Markdown files", count),
+	}
+}
+
+func (task *localKnowledgeIndexTask) finishFailed(err error) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.isFinishedLocked() {
+		return
+	}
+	now := time.Now().UTC()
+	task.status = localKnowledgeIndexTaskFailed
+	task.updatedAt = now
+	task.finishedAt = now
+	task.err = err.Error()
+	task.progress = localKnowledgeIndexTaskProgress{
+		Percent: 100,
+		Title:   "index failed",
+		Detail:  task.err,
+	}
+}
+
+func (task *localKnowledgeIndexTask) finishCanceled() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.status == localKnowledgeIndexTaskDone || task.status == localKnowledgeIndexTaskFailed || task.status == localKnowledgeIndexTaskCanceled {
+		return
+	}
+	now := time.Now().UTC()
+	task.status = localKnowledgeIndexTaskCanceled
+	task.updatedAt = now
+	task.finishedAt = now
+	task.err = ""
+	task.progress = localKnowledgeIndexTaskProgress{
+		Percent: 100,
+		Title:   "index canceled",
+		Detail:  "local knowledge indexing was canceled",
+	}
+}
+
+func (task *localKnowledgeIndexTask) resultSnapshot() (*localKnowledgeIndexResponse, localKnowledgeIndexTaskStatus) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return task.result, task.status
+}
+
+func (task *localKnowledgeIndexTask) snapshot() localKnowledgeIndexTaskResponse {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return task.snapshotLocked()
+}
+
+func (task *localKnowledgeIndexTask) snapshotLocked() localKnowledgeIndexTaskResponse {
+	resp := localKnowledgeIndexTaskResponse{
+		Version:     localKnowledgeIndexTaskVersion,
+		ID:          task.id,
+		Status:      task.status,
+		Progress:    task.progress,
+		Roots:       append([]string{}, task.roots...),
+		RootCount:   len(task.roots),
+		MaxMarkdown: task.req.MaxMarkdown,
+		MaxProjects: task.req.MaxProjects,
+		Error:       task.err,
+		Done:        task.status == localKnowledgeIndexTaskDone,
+		Failed:      task.status == localKnowledgeIndexTaskFailed,
+		Canceled:    task.status == localKnowledgeIndexTaskCanceled,
+	}
+	if !task.startedAt.IsZero() {
+		resp.StartedAt = task.startedAt.Format(time.RFC3339)
+	}
+	if !task.updatedAt.IsZero() {
+		resp.UpdatedAt = task.updatedAt.Format(time.RFC3339)
+	}
+	if !task.finishedAt.IsZero() {
+		resp.FinishedAt = task.finishedAt.Format(time.RFC3339)
+	}
+	if task.result != nil {
+		resp.DocumentCount = len(task.result.Documents)
+		resp.ProjectCount = len(task.result.Projects)
+		resp.ConceptCount = len(task.result.Concepts)
+		resp.WarningCount = len(task.result.Warnings)
+		stats := task.result.Stats
+		resp.Stats = &stats
+	}
+	return resp
+}
+
+func (task *localKnowledgeIndexTask) sortTime() time.Time {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if !task.finishedAt.IsZero() {
+		return task.finishedAt
+	}
+	if !task.updatedAt.IsZero() {
+		return task.updatedAt
+	}
+	return task.startedAt
+}
+
+func (task *localKnowledgeIndexTask) isFinishedLocked() bool {
+	return task.status == localKnowledgeIndexTaskDone || task.status == localKnowledgeIndexTaskFailed || task.status == localKnowledgeIndexTaskCanceled
 }
 
 func buildLocalKnowledgeIndex(ctx context.Context, roots []string, maxMarkdown, maxProjects int) (*localKnowledgeIndexResponse, error) {
@@ -170,6 +871,7 @@ func buildLocalKnowledgeIndex(ctx context.Context, roots []string, maxMarkdown, 
 		parsed = append(parsed, parsedKnowledgeDocument{doc: doc, links: links})
 	}
 
+	annotateKnowledgeDocumentsGitStatus(ctx, parsed)
 	resolveKnowledgeLinks(parsed)
 	index.Documents = make([]localKnowledgeDocument, 0, len(parsed))
 	for _, item := range parsed {
@@ -226,6 +928,323 @@ func parseKnowledgeDocument(candidate localLibraryMarkdownCandidate) (localKnowl
 		doc.Title = headingItems[0].Text
 	}
 	return doc, links, nil
+}
+
+type localKnowledgeDocumentGitStatus struct {
+	Path              string `json:"path"`
+	GitRoot           string `json:"git_root,omitempty"`
+	GitRelativePath   string `json:"git_relative_path,omitempty"`
+	GitTracked        bool   `json:"git_tracked"`
+	GitIgnored        bool   `json:"git_ignored"`
+	GitStaged         bool   `json:"git_staged"`
+	GitWorktreeStatus string `json:"git_worktree_status,omitempty"`
+	GitIndexStatus    string `json:"git_index_status,omitempty"`
+	GitError          string `json:"git_error,omitempty"`
+}
+
+func annotateKnowledgeDocumentGitStatus(ctx context.Context, doc *localKnowledgeDocument) {
+	if doc == nil || strings.TrimSpace(doc.Path) == "" {
+		return
+	}
+	status := inspectLocalKnowledgeGitStatus(ctx, doc.Path)
+	applyLocalKnowledgeGitStatus(doc, status)
+}
+
+func applyLocalKnowledgeGitStatus(doc *localKnowledgeDocument, status localKnowledgeDocumentGitStatus) {
+	doc.GitRoot = status.GitRoot
+	doc.GitRelativePath = status.GitRelativePath
+	doc.GitTracked = status.GitTracked
+	doc.GitIgnored = status.GitIgnored
+	doc.GitStaged = status.GitStaged
+	doc.GitWorktreeStatus = status.GitWorktreeStatus
+	doc.GitIndexStatus = status.GitIndexStatus
+	doc.GitError = status.GitError
+}
+
+type localKnowledgeGitRootCacheEntry struct {
+	root string
+	err  error
+}
+
+type localKnowledgeGitDocRef struct {
+	index int
+	rel   string
+}
+
+func annotateKnowledgeDocumentsGitStatus(ctx context.Context, parsed []parsedKnowledgeDocument) {
+	if len(parsed) == 0 {
+		return
+	}
+	rootCache := map[string]localKnowledgeGitRootCacheEntry{}
+	groups := map[string][]localKnowledgeGitDocRef{}
+
+	for index := range parsed {
+		doc := &parsed[index].doc
+		status := localKnowledgeDocumentGitStatus{Path: filepath.Clean(doc.Path)}
+		if strings.TrimSpace(doc.Path) == "" {
+			status.GitError = "path is required"
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		if !filepath.IsAbs(doc.Path) {
+			status.GitError = "path must be absolute"
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		absPath, err := filepath.Abs(doc.Path)
+		if err != nil {
+			status.GitError = err.Error()
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		absPath = filepath.Clean(absPath)
+		status.Path = absPath
+		info, err := os.Stat(absPath)
+		if err != nil {
+			status.GitError = err.Error()
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		if info.IsDir() {
+			status.GitError = "path is a directory"
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+
+		root, err := localKnowledgeGitRootCached(ctx, filepath.Dir(absPath), rootCache)
+		if err != nil || strings.TrimSpace(root) == "" {
+			if err != nil {
+				if _, ok := err.(*exec.Error); ok {
+					status.GitError = "git is not installed"
+				}
+			}
+			if status.GitError == "" && err != nil {
+				status.GitError = err.Error()
+			}
+			if status.GitError == "" {
+				status.GitError = "git is not installed"
+			}
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		root = filepath.Clean(root)
+		comparePath := absPath
+		compareRoot := root
+		if resolvedPath, err := filepath.EvalSymlinks(absPath); err == nil {
+			comparePath = filepath.Clean(resolvedPath)
+		}
+		if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+			compareRoot = filepath.Clean(resolvedRoot)
+		}
+		if !pathIsWithin(comparePath, compareRoot) {
+			status.GitError = "path is outside git root"
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		rel, err := filepath.Rel(compareRoot, comparePath)
+		if err != nil {
+			status.GitError = err.Error()
+			applyLocalKnowledgeGitStatus(doc, status)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		status.GitRoot = root
+		status.GitRelativePath = rel
+		applyLocalKnowledgeGitStatus(doc, status)
+		groups[root] = append(groups[root], localKnowledgeGitDocRef{index: index, rel: rel})
+	}
+
+	for root, refs := range groups {
+		rels := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			rels = append(rels, ref.rel)
+		}
+		tracked := localKnowledgeGitFilesTrackedBatch(ctx, root, rels)
+		porcelain := localKnowledgeGitPorcelainStatusBatch(ctx, root, rels)
+		for _, ref := range refs {
+			doc := &parsed[ref.index].doc
+			doc.GitTracked = tracked[ref.rel]
+			if status, ok := porcelain[ref.rel]; ok {
+				doc.GitIndexStatus = status.index
+				doc.GitWorktreeStatus = status.worktree
+				doc.GitIgnored = status.ignored
+				if status.index != "" && status.index != "?" && status.index != "!" {
+					doc.GitStaged = true
+				}
+			}
+		}
+	}
+}
+
+func localKnowledgeGitRootCached(ctx context.Context, dir string, cache map[string]localKnowledgeGitRootCacheEntry) (string, error) {
+	dir = filepath.Clean(dir)
+	if cached, ok := cache[dir]; ok {
+		return cached.root, cached.err
+	}
+	root, err := localKnowledgeGitRoot(ctx, dir)
+	cache[dir] = localKnowledgeGitRootCacheEntry{root: root, err: err}
+	return root, err
+}
+
+func localKnowledgeGitFilesTrackedBatch(ctx context.Context, root string, rels []string) map[string]bool {
+	out := map[string]bool{}
+	for start := 0; start < len(rels); start += 200 {
+		end := min(start+200, len(rels))
+		args := append([]string{"-C", root, "ls-files", "-z", "--"}, rels[start:end]...)
+		output, err := exec.CommandContext(ctx, "git", args...).Output()
+		if err != nil {
+			continue
+		}
+		for _, record := range strings.Split(string(output), "\x00") {
+			record = filepath.ToSlash(strings.TrimSpace(record))
+			if record != "" {
+				out[record] = true
+			}
+		}
+	}
+	return out
+}
+
+type localKnowledgePorcelainStatus struct {
+	index    string
+	worktree string
+	ignored  bool
+}
+
+func localKnowledgeGitPorcelainStatusBatch(ctx context.Context, root string, rels []string) map[string]localKnowledgePorcelainStatus {
+	out := map[string]localKnowledgePorcelainStatus{}
+	for start := 0; start < len(rels); start += 200 {
+		end := min(start+200, len(rels))
+		args := append([]string{"-C", root, "status", "--porcelain=v1", "-z", "--ignored", "--"}, rels[start:end]...)
+		output, err := exec.CommandContext(ctx, "git", args...).Output()
+		if err != nil || len(output) == 0 {
+			continue
+		}
+		records := strings.Split(string(output), "\x00")
+		for i := 0; i < len(records); i++ {
+			record := records[i]
+			if len(record) < 4 {
+				continue
+			}
+			code := record[:2]
+			rel := filepath.ToSlash(record[3:])
+			if rel == "" {
+				continue
+			}
+			if code == "??" {
+				out[rel] = localKnowledgePorcelainStatus{index: "?", worktree: "?"}
+			} else if code == "!!" {
+				out[rel] = localKnowledgePorcelainStatus{index: "!", worktree: "!", ignored: true}
+			} else {
+				out[rel] = localKnowledgePorcelainStatus{
+					index:    strings.TrimSpace(code[:1]),
+					worktree: strings.TrimSpace(code[1:2]),
+				}
+			}
+			if (code[0] == 'R' || code[0] == 'C') && i+1 < len(records) {
+				i++
+			}
+		}
+	}
+	return out
+}
+
+func inspectLocalKnowledgeGitStatus(ctx context.Context, pathValue string) localKnowledgeDocumentGitStatus {
+	status := localKnowledgeDocumentGitStatus{Path: filepath.Clean(pathValue)}
+	if strings.TrimSpace(pathValue) == "" {
+		status.GitError = "path is required"
+		return status
+	}
+	if !filepath.IsAbs(pathValue) {
+		status.GitError = "path must be absolute"
+		return status
+	}
+	absPath, err := filepath.Abs(pathValue)
+	if err != nil {
+		status.GitError = err.Error()
+		return status
+	}
+	absPath = filepath.Clean(absPath)
+	status.Path = absPath
+	if info, err := os.Stat(absPath); err != nil {
+		status.GitError = err.Error()
+		return status
+	} else if info.IsDir() {
+		status.GitError = "path is a directory"
+		return status
+	}
+
+	root, err := localKnowledgeGitRoot(ctx, filepath.Dir(absPath))
+	if err != nil || strings.TrimSpace(root) == "" {
+		if _, ok := err.(*exec.Error); ok {
+			status.GitError = "git is not installed"
+		}
+		return status
+	}
+	root = filepath.Clean(root)
+	comparePath := absPath
+	compareRoot := root
+	if resolvedPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		comparePath = filepath.Clean(resolvedPath)
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		compareRoot = filepath.Clean(resolvedRoot)
+	}
+	if !pathIsWithin(comparePath, compareRoot) {
+		status.GitError = "path is outside git root"
+		return status
+	}
+	rel, err := filepath.Rel(compareRoot, comparePath)
+	if err != nil {
+		status.GitError = err.Error()
+		return status
+	}
+	rel = filepath.ToSlash(rel)
+	status.GitRoot = root
+	status.GitRelativePath = rel
+
+	status.GitTracked = localKnowledgeGitFileTracked(ctx, root, rel)
+	status.GitIndexStatus, status.GitWorktreeStatus, status.GitIgnored = localKnowledgeGitPorcelainStatus(ctx, root, rel)
+	if status.GitIndexStatus != "" && status.GitIndexStatus != "?" && status.GitIndexStatus != "!" {
+		status.GitStaged = true
+	}
+	return status
+}
+
+func localKnowledgeGitRoot(ctx context.Context, dir string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+func localKnowledgeGitFileTracked(ctx context.Context, root, relPath string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--stage", "--error-unmatch", "--", relPath)
+	return cmd.Run() == nil
+}
+
+func localKnowledgeGitPorcelainStatus(ctx context.Context, root, relPath string) (string, string, bool) {
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "status", "--porcelain=v1", "-z", "--ignored", "--", relPath)
+	output, err := cmd.Output()
+	if err != nil || len(output) < 2 {
+		return "", "", false
+	}
+	record := strings.SplitN(string(output), "\x00", 2)[0]
+	if len(record) < 2 {
+		return "", "", false
+	}
+	code := record[:2]
+	if code == "??" {
+		return "?", "?", false
+	}
+	if code == "!!" {
+		return "!", "!", true
+	}
+	indexStatus := strings.TrimSpace(code[:1])
+	worktreeStatus := strings.TrimSpace(code[1:2])
+	return indexStatus, worktreeStatus, false
 }
 
 func extractKnowledgeHeadings(text string) ([]localKnowledgeHeading, []string) {

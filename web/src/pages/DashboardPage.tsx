@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { api, type ConnectionResponse, type DashboardStats, type FileNode, type OAuthGrantResponse } from '../api'
-import DashboardFileBrowser from '../components/DashboardFileBrowser'
-import AgentAuditStream from '../components/AgentAuditStream'
 import { useI18n } from '../i18n'
 
 interface DashboardPageProps {
@@ -103,6 +101,135 @@ function PlatformIcon({ id }: { id: string }) {
   )
 }
 
+function DashboardIcon({ name }: { name: 'bell' | 'help' | 'rocket' | 'extension' | 'history' | 'pulse' | 'plus' | 'arrow' | 'terminal' | 'data' | 'shield' | 'memory' | 'copy' | 'file' | 'folder' | 'scan' | 'cable' | 'refresh' | 'user' | 'dots' }) {
+  const common = { fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const }
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      {name === 'bell' && (
+        <>
+          <path {...common} d="M15.2 18.2a3.2 3.2 0 0 1-6.4 0" />
+          <path {...common} d="M5.7 16.8h12.6l-1.4-2.3V10a4.9 4.9 0 0 0-9.8 0v4.5l-1.4 2.3Z" />
+        </>
+      )}
+      {name === 'help' && (
+        <>
+          <circle {...common} cx="12" cy="12" r="8.4" />
+          <path {...common} d="M9.7 9.6a2.45 2.45 0 0 1 4.65 1.1c0 1.7-1.95 2.25-2.25 3.55" />
+          <path {...common} d="M12 17.2h.01" />
+        </>
+      )}
+      {name === 'rocket' && (
+        <>
+          <path {...common} d="M13.4 5.6c1.7-1 3.8-1.4 5.2-.8.6 1.4.2 3.5-.8 5.2l-5.5 5.5-3.9-3.9 5-6Z" />
+          <path {...common} d="M9.3 10.8 6.5 11.3 4.7 13l3.1.9" />
+          <path {...common} d="m13.2 14.7.9 3.1 1.7-1.8.5-2.8" />
+          <circle cx="15.3" cy="8.4" r="1.2" fill="currentColor" />
+          <path {...common} d="M7.4 16.6 5.8 18.2" />
+        </>
+      )}
+      {name === 'extension' && (
+        <>
+          <path {...common} d="M8.2 5.4h7.6a1.8 1.8 0 0 1 1.8 1.8v3.1h-1.2a1.7 1.7 0 0 0 0 3.4h1.2v3.1a1.8 1.8 0 0 1-1.8 1.8H8.2a1.8 1.8 0 0 1-1.8-1.8v-3.1h1.1a1.7 1.7 0 1 0 0-3.4H6.4V7.2a1.8 1.8 0 0 1 1.8-1.8Z" />
+        </>
+      )}
+      {name === 'history' && (
+        <>
+          <path {...common} d="M7.7 7.2A6.4 6.4 0 1 1 6.1 12" />
+          <path {...common} d="M7.7 7.2H4.8V4.3" />
+          <path {...common} d="M12 8.8v3.7l2.5 1.5" />
+        </>
+      )}
+      {name === 'pulse' && (
+        <>
+          <path {...common} d="M3.8 12h3.4l1.6-3.6 3.2 7.3 2-4.8h6.2" />
+          <rect {...common} x="4.6" y="5.6" width="14.8" height="12.8" rx="3" />
+        </>
+      )}
+      {name === 'plus' && (
+        <>
+          <circle {...common} cx="12" cy="12" r="7.2" />
+          <path {...common} d="M12 8.7v6.6M8.7 12h6.6" />
+        </>
+      )}
+      {name === 'arrow' && <path {...common} d="M5 12h13M13 7l5 5-5 5" />}
+      {name === 'terminal' && (
+        <>
+          <rect {...common} x="3.8" y="5" width="16.4" height="14" rx="3" />
+          <path {...common} d="m7.5 10 2.4 2-2.4 2M11.5 15h4.6" />
+        </>
+      )}
+      {name === 'data' && (
+        <>
+          <ellipse {...common} cx="12" cy="6.5" rx="6" ry="2.8" />
+          <path {...common} d="M6 6.5v5c0 1.6 2.7 2.8 6 2.8s6-1.2 6-2.8v-5" />
+          <path {...common} d="M6 11.5v5c0 1.6 2.7 2.8 6 2.8s6-1.2 6-2.8v-5" />
+        </>
+      )}
+      {name === 'shield' && (
+        <>
+          <path {...common} d="M12 3.8 18.2 6v5.2c0 4-2.5 7.1-6.2 8.9-3.7-1.8-6.2-4.9-6.2-8.9V6L12 3.8Z" />
+          <path {...common} d="m8.9 12.3 2.1 2.1 4.2-4.8" />
+        </>
+      )}
+      {name === 'memory' && (
+        <>
+          <rect {...common} x="5.3" y="5.3" width="13.4" height="13.4" rx="2.6" />
+          <path {...common} d="M9 3.4v2M12 3.4v2M15 3.4v2M9 18.6v2M12 18.6v2M15 18.6v2M3.4 9h2M3.4 12h2M3.4 15h2M18.6 9h2M18.6 12h2M18.6 15h2" />
+        </>
+      )}
+      {name === 'copy' && (
+        <>
+          <rect {...common} x="8" y="8" width="10.5" height="10.5" rx="2" />
+          <path {...common} d="M5.5 14.2V7.5c0-1.1.9-2 2-2h6.7" />
+        </>
+      )}
+      {name === 'file' && (
+        <>
+          <path {...common} d="M7 3.8h6.3L18 8.5v11.7H7a2 2 0 0 1-2-2V5.8a2 2 0 0 1 2-2Z" />
+          <path {...common} d="M13 4v5h5M8.5 13h7M8.5 16h5" />
+        </>
+      )}
+      {name === 'folder' && (
+        <>
+          <path {...common} d="M3.8 7.4a2 2 0 0 1 2-2h4l2 2h6.4a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2H5.8a2 2 0 0 1-2-2V7.4Z" />
+        </>
+      )}
+      {name === 'scan' && (
+        <>
+          <path {...common} d="M5 8V5h3M16 5h3v3M19 16v3h-3M8 19H5v-3" />
+          <path {...common} d="M8 10h8M8 14h5" />
+        </>
+      )}
+      {name === 'cable' && (
+        <>
+          <path {...common} d="M7.5 7.5 5.7 5.7M16.5 16.5l1.8 1.8M8.9 5.1 5.1 8.9M18.9 15.1l-3.8 3.8" />
+          <path {...common} d="M8.3 8.3 15.7 15.7M10.6 5.8l7.6 7.6M5.8 10.6l7.6 7.6" />
+        </>
+      )}
+      {name === 'refresh' && (
+        <>
+          <path {...common} d="M7.2 7.2A6.6 6.6 0 0 1 18.7 11" />
+          <path {...common} d="M18.7 6.2V11h-4.8M16.8 16.8A6.6 6.6 0 0 1 5.3 13" />
+          <path {...common} d="M5.3 17.8V13h4.8" />
+        </>
+      )}
+      {name === 'user' && (
+        <>
+          <circle {...common} cx="12" cy="8.8" r="3.4" />
+          <path {...common} d="M5.8 19.5c.9-3 3.1-4.6 6.2-4.6s5.3 1.6 6.2 4.6" />
+        </>
+      )}
+      {name === 'dots' && (
+        <>
+          <circle cx="6.5" cy="12" r="1.4" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" />
+          <circle cx="17.5" cy="12" r="1.4" fill="currentColor" />
+        </>
+      )}
+    </svg>
+  )
+}
+
 function formatBytes(value: number) {
   if (!Number.isFinite(value) || value <= 0) return '0 B'
   if (value < 1024) return `${value} B`
@@ -130,6 +257,7 @@ function latestTimestamp(entries: FileNode[]) {
 
 export default function DashboardPage({ localMode = false }: DashboardPageProps) {
   const { locale, tx } = useI18n()
+  const navigate = useNavigate()
   const [stats, setStats] = useState<DashboardStats>(emptyStats)
   const [connections, setConnections] = useState<ConnectionResponse[]>([])
   const [grants, setGrants] = useState<OAuthGrantResponse[]>([])
@@ -138,6 +266,7 @@ export default function DashboardPage({ localMode = false }: DashboardPageProps)
   const [error, setError] = useState('')
   const [teamNotifications, setTeamNotifications] = useState<any[]>([])
   const [mcpHealth, setMcpHealth] = useState<Record<string, { status: 'online' | 'offline'; latency_ms: number }>>({})
+  const [contextCopied, setContextCopied] = useState(false)
 
   const loadOverview = async () => {
     setError('')
@@ -145,7 +274,7 @@ export default function DashboardPage({ localMode = false }: DashboardPageProps)
       api.getStats(),
       api.getConnections(),
       api.getOAuthGrants(),
-      api.getTreeSnapshot('/'),
+      api.getTree('/'),
       api.getTree('/settings/personal-update-notifications.json'),
       api.getLocalMcpHealth(),
     ])
@@ -153,7 +282,7 @@ export default function DashboardPage({ localMode = false }: DashboardPageProps)
     else setError(statsResult.reason?.message || tx('加载概览失败', 'Failed to load overview'))
     if (connectionsResult.status === 'fulfilled') setConnections(connectionsResult.value || [])
     if (grantsResult.status === 'fulfilled') setGrants(grantsResult.value || [])
-    if (treeResult.status === 'fulfilled') setTreeEntries(Array.isArray(treeResult.value.entries) ? treeResult.value.entries : [])
+    if (treeResult.status === 'fulfilled') setTreeEntries(Array.isArray(treeResult.value.children) ? treeResult.value.children : [])
     if (healthResult.status === 'fulfilled') setMcpHealth(healthResult.value || {})
     
     if (notificationsResult.status === 'fulfilled') {
@@ -298,8 +427,9 @@ export default function DashboardPage({ localMode = false }: DashboardPageProps)
     },
   ], [tx])
 
+  const pending = Array.isArray(stats.pending) ? stats.pending : []
+  const pendingCount = pending.reduce((total, item) => total + Math.max(0, item.count || 0), 0)
   const storageBytes = useMemo(() => treeEntries.reduce((total, entry) => total + entrySize(entry), 0), [treeEntries])
-  const folderCount = useMemo(() => treeEntries.filter((entry) => entry.is_dir).length, [treeEntries])
   const lastSyncTime = latestTimestamp(treeEntries)
   const lastSyncLabel = lastSyncTime
     ? new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
@@ -308,285 +438,390 @@ export default function DashboardPage({ localMode = false }: DashboardPageProps)
         hour: 'numeric',
         minute: '2-digit',
       }).format(new Date(lastSyncTime))
-    : '-'
-  const pending = Array.isArray(stats.pending) ? stats.pending : []
-  const pendingCount = pending.reduce((total, item) => total + Math.max(0, item.count || 0), 0)
-  const summaryItems = [
-    { label: tx('连接', 'Connections'), value: stats.connections },
-    { label: tx('存储', 'Storage'), value: formatBytes(storageBytes) },
-    { label: tx('上次同步', 'Last sync'), value: lastSyncLabel, compact: true },
-    { label: tx('文件夹', 'Folders'), value: folderCount },
-    { label: tx('待处理', 'Pending'), value: pendingCount },
-  ]
-
-  if (teamNotifications.length > 0) {
-    summaryItems.push({
-      label: tx('团队更新', 'Team Updates'),
-      value: (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: '#be2edd', fontWeight: 'bold' }}>
-          {teamNotifications.length}
-          <span style={{
-            display: 'inline-block',
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            backgroundColor: '#be2edd',
-            boxShadow: '0 0 8px #be2edd',
-            animation: 'pulse 1.5s infinite'
-          }} />
-        </span>
-      ),
-      compact: false
-    } as any)
-  }
+    : tx('尚未索引', 'Not indexed yet')
 
   if (loading) return <div className="page-loading">{tx('加载中...', 'Loading...')}</div>
 
   const offlineMcps = Object.entries(mcpHealth).filter(([_, info]) => info.status === 'offline')
   const offlineCount = offlineMcps.length
   const connectedMethods = connectionMethods.filter((method) => hasConnectedPlatform(connections, grants, method.aliases))
-  const connectedCount = connectedMethods.length
+  const connectedCount = Math.max(connectedMethods.length, Math.max(0, Number(stats.connections || 0)))
   const dataItemCount = Math.max(0, stats.files + stats.memory + stats.skills + stats.projects + stats.conversations)
   const hasImportedData = dataItemCount > 0 || treeEntries.length > 0
+  const packagePath = localMode ? '/project-docs' : '/data/projects'
   const featuredConnectionIDs = localMode
-    ? ['codex', 'claude-code', 'claude', 'chatgpt']
-    : ['claude', 'chatgpt', 'cursor', 'api']
+    ? ['codex', 'claude-code', 'chatgpt']
+    : ['claude', 'chatgpt', 'cursor']
   const featuredConnectionMethods = featuredConnectionIDs
     .map((id) => connectionMethods.find((method) => method.id === id))
     .filter(Boolean) as typeof connectionMethods
-  const workspaceModeLabel = localMode ? tx('本地单机', 'Local-only') : tx('云端账号', 'Cloud')
-  const statusItems = [
-    {
-      label: tx('AI 工具', 'AI tools'),
-      value: connectedCount > 0 ? tx(`已连接 ${connectedCount} 个`, `${connectedCount} connected`) : tx('还未连接', 'Not connected'),
-      tone: connectedCount > 0 ? 'good' : 'warn',
-    },
-    {
-      label: tx('资料量', 'Data'),
-      value: hasImportedData ? tx(`${dataItemCount || treeEntries.length} 项`, `${dataItemCount || treeEntries.length} items`) : tx('还没有资料', 'No data yet'),
-      tone: hasImportedData ? 'good' : 'warn',
-    },
-    {
-      label: tx('工作模式', 'Workspace'),
-      value: workspaceModeLabel,
-      tone: localMode ? 'neutral' : 'good',
-    },
+  const customConnectionMethod = connectionMethods.find((method) => method.id === 'api')
+  const connectionCards = customConnectionMethod
+    ? [...featuredConnectionMethods, customConnectionMethod]
+    : featuredConnectionMethods
+  const connectionDescriptions: Record<string, string> = {
+    codex: tx('通过 CLI 或本地 MCP 连接，让 Codex 读取项目文档、Skill 与短上下文包。', 'Connect through CLI or local MCP so Codex can read project docs, skills, and short context packs.'),
+    'claude-code': tx('连接 Claude Code，面向长上下文审查、代码库理解和文档生成。', 'Connect Claude Code for long-context review, repo understanding, and document generation.'),
+    claude: tx('连接 Claude 到 Vola，验证 profile、memory 和团队资料授权。', 'Connect Claude to Vola to verify profile, memory, and team data access.'),
+    chatgpt: tx('通过本地代理或应用连接，实现对话式查询和任务辅助。', 'Connect through the app or local bridge for conversational lookup and task help.'),
+    cursor: tx('把 Cursor 接到同一份 Hub，用项目资料辅助编辑器内协作。', 'Connect Cursor to the same hub for editor-side project context.'),
+    api: tx('为自定义 Agent、脚本或私有服务创建专用访问入口。', 'Create a dedicated access entry for custom agents, scripts, or private services.'),
+  }
+  const recentActivity = [
+    ...teamNotifications.slice(0, 3).map((notification: any, index) => ({
+      title: notification?.title || notification?.summary || tx('团队资料更新', 'Team update'),
+      body: notification?.message || notification?.path || tx('有新的团队资料等待处理。', 'New team data is waiting.'),
+      time: notification?.created_at || notification?.updated_at || `${index + 1}`,
+    })),
+    ...offlineMcps.slice(0, 2).map(([name]) => ({
+      title: tx('共享 MCP 离线', 'Shared MCP offline'),
+      body: name,
+      time: tx('刚刚', 'Now'),
+    })),
   ]
-  const nextActions = [
+  const isConnectedWorkbench = connectedCount > 0
+  const preferredConnectionOrder = ['codex', 'claude-code', 'claude', 'chatgpt', 'cursor']
+  const connectedForDisplay = [...connectedMethods].sort((a, b) => {
+    const aIndex = preferredConnectionOrder.indexOf(a.id)
+    const bIndex = preferredConnectionOrder.indexOf(b.id)
+    return (aIndex === -1 ? 99 : aIndex) - (bIndex === -1 ? 99 : bIndex)
+  })
+  const primaryConnectedLabel = connectedForDisplay.slice(0, 2)
+    .map((method) => method.id === 'codex' ? 'Codex' : method.name)
+    .join(' / ') || 'Codex / Claude Code'
+  const indexedCount = dataItemCount || treeEntries.length
+  const indexedLabel = indexedCount.toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US')
+  const healthScore = offlineCount > 0 ? Math.max(75, 100 - offlineCount * 8) : 99.8
+  const healthScoreLabel = Number.isInteger(healthScore) ? `${healthScore}%` : `${healthScore.toFixed(1)}%`
+  const healthPercent = Math.max(0, Math.min(100, Math.round(healthScore)))
+  const contextPathItems = (treeEntries.length > 0
+    ? treeEntries.slice(0, 2).map((entry) => ({
+        label: entry.path || entry.name,
+        meta: entry.is_dir ? tx('目录', 'Folder') : (entry.kind || entry.mime_type || tx('文件', 'File')),
+        icon: entry.is_dir ? 'folder' : 'file',
+      }))
+    : [
+        { label: packagePath, meta: tx('项目文档入口', 'Project docs entry'), icon: 'folder' },
+        { label: '/skills', meta: tx('Skill 资料包', 'Skill bundles'), icon: 'folder' },
+      ]) as Array<{ label: string; meta: string; icon: 'file' | 'folder' }>
+  const activeContextTags = [
+    primaryConnectedLabel,
+    stats.skills > 0 ? tx(`${stats.skills} 个 Skill`, `${stats.skills} Skills`) : 'Skill Hub',
+    stats.memory > 0 ? tx(`${stats.memory} 条记忆`, `${stats.memory} memories`) : 'Memory',
+  ]
+  const contextPrompt = locale === 'zh-CN'
+    ? [
+        '# Vola 当前上下文',
+        `连接工具: ${primaryConnectedLabel}`,
+        `已索引资料: ${indexedLabel} 项`,
+        `最近索引: ${lastSyncLabel}`,
+        '',
+        '请优先读取 Vola Hub 中的项目文档、Skill、memory 和团队资料。',
+        '执行任务前确认当前目录和资料来源；涉及本地配置时保持变更范围清晰。',
+      ].join('\n')
+    : [
+        '# Current Vola Context',
+        `Connected tools: ${primaryConnectedLabel}`,
+        `Indexed assets: ${indexedLabel}`,
+        `Last indexed: ${lastSyncLabel}`,
+        '',
+        'Prioritize project docs, skills, memory, and team material from the Vola Hub.',
+        'Confirm the current workspace and source material before changing local configuration.',
+      ].join('\n')
+  const onlineActivity = [
+    ...recentActivity.map((item) => ({ ...item, icon: 'refresh' as const })),
     {
-      title: connectedCount > 0 ? tx('管理已连接的 AI 工具', 'Manage connected AI tools') : tx('连接第一个 AI 工具', 'Connect your first AI tool'),
-      body: connectedCount > 0
-        ? tx('查看授权状态，或继续把 Codex、Claude Code、ChatGPT 等工具接到同一份 Hub。', 'Review access and add Codex, Claude Code, ChatGPT, or another tool to the same hub.')
-        : localMode
-          ? tx('推荐先连接 Codex，其次 Claude Code。连接后，在 AI 工具里验证它能读取你授权的资料。', 'Start with Codex, then Claude Code. After connecting, verify the AI tool can read authorized data.')
-          : tx('推荐从 Claude 或 ChatGPT 开始。连接后，把测试提示词发给 AI，就能看到它读取你授权的 profile 和 memory。', 'Start with Claude or ChatGPT. After connecting, send the test prompt to confirm it can read authorized profile and memory.'),
-      to: localMode ? '/setup/cli' : '/setup/mcp',
-      cta: connectedCount > 0 ? tx('管理连接', 'Manage') : localMode ? tx('连接 Codex', 'Connect Codex') : tx('连接 Claude / ChatGPT', 'Connect Claude / ChatGPT'),
-      tone: 'primary',
+      title: tx('上下文索引已更新', 'Context index refreshed'),
+      body: tx(`${indexedLabel} 项资料可供已连接工具读取。`, `${indexedLabel} assets are available to connected tools.`),
+      time: lastSyncLabel,
+      icon: 'scan' as const,
+    },
+    {
+      title: tx(`${primaryConnectedLabel} 已连接`, `${primaryConnectedLabel} connected`),
+      body: tx('本地工作台处于在线状态。', 'The local workbench is online.'),
+      time: tx('当前状态', 'Current state'),
+      icon: 'terminal' as const,
+    },
+    ...(offlineCount > 0 ? [{
+      title: tx('部分 MCP 服务离线', 'Some MCP services are offline'),
+      body: offlineMcps.map(([name]) => name).join(', '),
+      time: tx('需要检查', 'Needs attention'),
+      icon: 'cable' as const,
+    }] : []),
+  ].slice(0, 4)
+  const quickActions = [
+    { label: tx('扫描本地 Markdown', 'Scan local Markdown'), to: packagePath, icon: 'scan' as const, primary: true },
+    { label: tx('测试 MCP 连接', 'Test MCP connection'), to: '/connections', icon: 'cable' as const },
+    { label: tx('查看团队上下文更新', 'View team context updates'), to: '/team', icon: 'refresh' as const },
+  ]
+  const copyContextPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(contextPrompt)
+      setContextCopied(true)
+      window.setTimeout(() => setContextCopied(false), 1600)
+    } catch {
+      setError(tx('复制失败，请检查浏览器剪贴板权限。', 'Copy failed. Check browser clipboard permissions.'))
     }
-  ]
-  const secondaryActions = [
-    {
-      title: hasImportedData ? tx('整理已导入资料', 'Review imported data') : tx('导入本机资料', 'Import local data'),
-      to: localMode ? '/imports/local-apps' : '/imports/claude-export',
-      cta: hasImportedData ? tx('查看资料', 'Review') : tx('导入资料', 'Import'),
-    },
-    {
-      title: tx('设置备份与同步', 'Set backup and sync'),
-      to: '/sync-backup',
-      cta: tx('打开备份', 'Open backup'),
-    },
-  ]
-  const recommendedConnectionId = localMode ? 'codex' : 'claude'
+  }
 
   return (
-    <div className="page home-page dashboard-redesign-page">
+    <div className="page home-page dashboard-redesign-page dashboard-stitch-page">
       {error && <div className="alert alert-warn">{error}</div>}
 
-      {teamNotifications.length > 0 && (
-        <div className="alert alert-success team-update-notification-banner" style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          background: 'linear-gradient(135deg, rgba(190, 46, 221, 0.08) 0%, rgba(190, 46, 221, 0.03) 100%)',
-          borderColor: 'rgba(190, 46, 221, 0.3)',
-          color: '#8c11ad',
-          padding: '16px 20px',
-          boxShadow: '0 8px 32px 0 rgba(190, 46, 221, 0.06)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{
-              display: 'inline-block',
-              width: '10px',
-              height: '10px',
-              borderRadius: '50%',
-              backgroundColor: '#be2edd',
-              boxShadow: '0 0 8px #be2edd',
-              animation: 'pulse 1.5s infinite'
-            }} />
-            <span style={{ fontWeight: 500, fontSize: '13px' }}>
-              {tx(
-                `团队共享技能有 ${teamNotifications.length} 个新版本发布，请前往团队资料库一键更新。`,
-                `There are ${teamNotifications.length} updates available for team shared skills. Please update in the Team Library.`
-              )}
-            </span>
-          </div>
-          <Link to="/team" className="btn btn-primary btn-sm" style={{
-            textDecoration: 'none',
-            background: 'linear-gradient(135deg, #be2edd 0%, #e056fd 100%)',
-            border: 'none',
-            borderRadius: '10px',
-            color: '#fff',
-            padding: '6px 16px',
-            fontWeight: 600,
-            fontSize: '12px',
-            boxShadow: '0 4px 12px rgba(190, 46, 221, 0.2)',
-            transition: 'all 0.2s ease',
-            cursor: 'pointer'
-          }}>
-            {tx('立即去更新', 'Update Now')}
-          </Link>
-        </div>
-      )}
-
-      {offlineCount > 0 && (
-        <div className="alert alert-warn team-update-notification-banner" style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          background: 'linear-gradient(135deg, rgba(235, 77, 75, 0.08) 0%, rgba(235, 77, 75, 0.03) 100%)',
-          borderColor: 'rgba(235, 77, 75, 0.3)',
-          color: '#eb4d4b',
-          padding: '16px 20px',
-          boxShadow: '0 8px 32px 0 rgba(235, 77, 75, 0.06)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{
-              display: 'inline-block',
-              width: '10px',
-              height: '10px',
-              borderRadius: '50%',
-              backgroundColor: '#eb4d4b',
-              boxShadow: '0 0 8px #eb4d4b',
-              animation: 'pulse 1.5s infinite'
-            }} />
-            <span style={{ fontWeight: 500, fontSize: '13px' }}>
-              {tx(
-                `检测到有 ${offlineCount} 个共享 HTTP MCP 处于离线状态，这可能会影响您的 AI 客户端正常使用。`,
-                `Detected ${offlineCount} shared HTTP MCP server(s) offline. This might affect your AI assistant.`
-              )}
-            </span>
-          </div>
-          <Link to="/team" className="btn btn-sm" style={{
-            textDecoration: 'none',
-            background: 'linear-gradient(135deg, #eb4d4b 0%, #ff7979 100%)',
-            border: 'none',
-            borderRadius: '10px',
-            color: '#fff',
-            padding: '6px 16px',
-            fontWeight: 600,
-            fontSize: '12px',
-            boxShadow: '0 4px 12px rgba(235, 77, 75, 0.2)',
-            transition: 'all 0.2s ease',
-            cursor: 'pointer'
-          }}>
-            {tx('查看详情', 'View Details')}
-          </Link>
-        </div>
-      )}
-
-      <section className="dashboard-focus-panel" aria-label={tx('今日重点', 'Today focus')}>
-        <div className="dashboard-focus-copy">
-          <span>{tx('首次设置', 'First setup')}</span>
-          <h2>{tx('连接第一个 AI 工具，让它共享你的长期上下文。', 'Connect one AI tool to your long-term context.')}</h2>
-          <p>{tx('Vola 把 profile、memory、projects、skills 和 vault 权限放在一处。连接完成后，Claude、ChatGPT、Codex、Cursor 都可以读取你授权的同一份资料。', 'Vola keeps profile, memory, projects, skills, and vault access in one place. After connecting, Claude, ChatGPT, Codex, and Cursor can use the same authorized data.')}</p>
-        </div>
-        <div className="dashboard-status-grid" aria-label={tx('当前状态', 'Current status')}>
-          {statusItems.map((item) => (
-            <div key={item.label} className={`dashboard-status-item is-${item.tone}`}>
-              <span>{item.label}</span>
-              <strong>{item.value}</strong>
+      <header className="dashboard-topbar">
+        <div>
+          {isConnectedWorkbench && (
+            <div className="dashboard-online-kicker">
+              <span aria-hidden="true" />
+              <strong>SYSTEM ONLINE</strong>
             </div>
-          ))}
+          )}
+          <h2>{tx('工作台', 'Workbench')}</h2>
+          <p>{isConnectedWorkbench
+            ? tx('管理您的本地上下文环境、MCP 技能集，并快速将关键资产同步至 Codex 或 Claude Code。', 'Manage your local context, MCP skill set, and key assets for Codex or Claude Code.')
+            : tx('系统已就绪，等待连接 AI 工具以启动项目索引。', 'System is ready. Connect an AI tool to start the project index.')}
+          </p>
         </div>
-      </section>
-
-      <section className="dashboard-next-actions is-focused" aria-label={tx('下一步', 'Next actions')}>
-        {nextActions.map((action) => (
-          <Link key={action.title} to={action.to} className={`dashboard-action-card is-${action.tone}`}>
-            <span>{action.title}</span>
-            <p>{action.body}</p>
-            <strong>{action.cta}</strong>
-          </Link>
-        ))}
-        <div className="dashboard-secondary-action-list" aria-label={tx('稍后设置', 'Later setup')}>
-          {secondaryActions.map((action) => (
-            <Link key={action.title} to={action.to} className="dashboard-secondary-action">
-              <span>{action.title}</span>
-              <strong>{action.cta}</strong>
+        <div className="dashboard-topbar-actions" aria-label={tx('工作台操作', 'Workbench actions')}>
+          <button className="dashboard-icon-button" type="button" aria-label={tx('通知', 'Notifications')}>
+            <DashboardIcon name="bell" />
+          </button>
+          {isConnectedWorkbench ? (
+            <Link className="dashboard-avatar-button" to="/settings/profile" aria-label={tx('个人资料', 'Profile')}>
+              <DashboardIcon name="user" />
             </Link>
-          ))}
-        </div>
-      </section>
-
-      <section className="dashboard-platform-panel dashboard-platform-panel-compact" aria-label={tx('常用连接', 'Common connections')}>
-        <div className="dashboard-section-head">
-          <div>
-            <h3>{tx('推荐连接', 'Recommended connections')}</h3>
-            <p>{localMode
-              ? tx('第一次只需要选一个。优先推荐 Codex，其次 Claude Code。', 'Choose one to start. Codex is recommended first, then Claude Code.')
-              : tx('第一次只需要选一个。Claude 和 ChatGPT 适合验证 profile / memory，Codex 与 Claude Code 适合项目资料和 Skills。', 'Choose one to start. Claude and ChatGPT are good for profile and memory checks; Codex and Claude Code are better for projects and skills.')}
-            </p>
-          </div>
-          <Link to="/connections" className="dashboard-card-link">{tx('管理连接', 'Manage connections')}</Link>
-        </div>
-        <div className="dashboard-featured-connection-grid">
-          {featuredConnectionMethods.map((method) => {
-            const connected = hasConnectedPlatform(connections, grants, method.aliases)
-            const className = [
-              'dashboard-platform-card',
-              connected ? 'is-connected' : '',
-              method.id === recommendedConnectionId ? 'is-recommended' : '',
-            ].filter(Boolean).join(' ')
-            return (
-              <Link key={method.id} to={method.to} state={method.state} className={className}>
-                <span className={`dashboard-platform-icon platform-${method.id}`} aria-hidden="true">
-                  <PlatformIcon id={method.id} />
-                </span>
-                <span className="dashboard-platform-copy">
-                  <strong>{method.name}</strong>
-                  <small>{method.description}</small>
-                  <em>{connected ? tx('已连接', 'Connected') : method.id === recommendedConnectionId ? tx('推荐首次连接', 'Recommended first') : tx('可选', 'Optional')}</em>
-                </span>
+          ) : (
+            <>
+              <Link className="dashboard-icon-button" to="/settings/profile" aria-label={tx('帮助', 'Help')}>
+                <DashboardIcon name="help" />
               </Link>
-            )
-          })}
+              <button className="btn btn-secondary btn-sm" type="button" onClick={() => { void loadOverview() }}>
+                {tx('重新索引', 'Reindex')}
+              </button>
+              <Link className="btn btn-primary btn-sm" to={packagePath}>
+                {tx('打开包', 'Open package')}
+              </Link>
+            </>
+          )}
         </div>
-      </section>
+      </header>
 
-      <section className="dashboard-main-grid">
-        <DashboardFileBrowser stats={stats} initialSnapshotEntries={treeEntries} localMode={localMode} onDataChange={() => { void loadOverview() }} />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0px' }}>
-          <aside className="dashboard-summary-panel">
-            <div className="dashboard-section-head compact">
-              <h3>{tx('摘要', 'Summary')}</h3>
-            </div>
-            <div className="dashboard-summary-list">
-              {summaryItems.map((item) => (
-                <div key={item.label} className={item.compact ? 'dashboard-summary-item is-compact' : 'dashboard-summary-item'}>
-                  <span>{item.label}</span>
-                  <strong>{item.value}</strong>
+      {isConnectedWorkbench ? (
+        <main className="dashboard-online-shell" aria-label={tx('在线工作台', 'Online workbench')}>
+          <section className="dashboard-online-status-grid" aria-label={tx('工作台状态', 'Workbench status')}>
+            <article className="dashboard-online-card is-connection">
+              <div className="dashboard-online-card-glow" aria-hidden="true" />
+              <div className="dashboard-online-card-top">
+                <span>{tx('AI 节点连接状态', 'AI node connection')}</span>
+                <em><span aria-hidden="true" />{tx('已连接', 'Connected')}</em>
+              </div>
+              <div className="dashboard-online-card-main">
+                <span className="dashboard-online-card-icon" aria-hidden="true"><DashboardIcon name="terminal" /></span>
+                <div>
+                  <strong>{primaryConnectedLabel}</strong>
+                  <small>{tx('本地宿主监听中 (端口 8080)', 'Local host listening on port 8080')}</small>
                 </div>
-              ))}
-            </div>
-          </aside>
+              </div>
+            </article>
 
-          <AgentAuditStream />
+            <article className="dashboard-online-card">
+              <div className="dashboard-online-card-top">
+                <span>{tx('已索引上下文资产', 'Indexed context assets')}</span>
+                <span className="dashboard-card-soft-icon" aria-hidden="true"><DashboardIcon name="data" /></span>
+              </div>
+              <div className="dashboard-metric-block">
+                <strong>{indexedLabel}</strong>
+                <small>{tx('项', 'items')}</small>
+              </div>
+            </article>
+
+            <article className="dashboard-online-card">
+              <div className="dashboard-online-card-top">
+                <span>{tx('知识库健康度', 'Knowledge base health')}</span>
+                <span className="dashboard-card-soft-icon" aria-hidden="true"><DashboardIcon name="shield" /></span>
+              </div>
+              <div className="dashboard-metric-block">
+                <strong>{healthScoreLabel}</strong>
+                <small>{offlineCount > 0 ? tx(`${offlineCount} 个 MCP 需要检查`, `${offlineCount} MCP servers need attention`) : tx('同步状态正常', 'Sync state is healthy')}</small>
+              </div>
+              <div className="dashboard-health-track" aria-hidden="true">
+                <span style={{ width: `${healthPercent}%` }} />
+              </div>
+            </article>
+          </section>
+
+          <section className="dashboard-context-card" aria-label={tx('当前聚合上下文', 'Current aggregated context')}>
+            <div className="dashboard-context-head">
+              <div className="dashboard-context-title">
+                <span aria-hidden="true"><DashboardIcon name="memory" /></span>
+                <h3>{tx('当前聚合上下文 (Prompt)', 'Current aggregated context (Prompt)')}</h3>
+              </div>
+              <button className="dashboard-copy-button" type="button" onClick={() => { void copyContextPrompt() }}>
+                <DashboardIcon name="copy" />
+                {contextCopied ? tx('已复制', 'Copied') : tx('复制到剪贴板', 'Copy to clipboard')}
+              </button>
+            </div>
+            <div className="dashboard-context-body">
+              <pre className="dashboard-prompt-preview">{contextPrompt}</pre>
+              <aside className="dashboard-context-meta" aria-label={tx('上下文元数据', 'Context metadata')}>
+                <div>
+                  <span>{tx('已加载路径', 'Loaded paths')}</span>
+                  <div className="dashboard-context-paths">
+                    {contextPathItems.map((item) => (
+                      <Link key={item.label} to={packagePath} className="dashboard-context-path">
+                        <span aria-hidden="true"><DashboardIcon name={item.icon} /></span>
+                        <div>
+                          <strong>{item.label}</strong>
+                          <small>{item.meta}</small>
+                        </div>
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span>{tx('活跃 MCP 技能', 'Active MCP skills')}</span>
+                  <div className="dashboard-context-tags">
+                    {activeContextTags.map((tag) => <em key={tag}>{tag}</em>)}
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </section>
+
+          <div className="dashboard-activity-actions-grid">
+            <section className="dashboard-rich-activity-panel" aria-label={tx('最近活动与扫描记录', 'Recent activity and scans')}>
+              <div className="dashboard-panel-title-row">
+                <h3>{tx('最近活动与扫描记录', 'Recent activity and scans')}</h3>
+                <button type="button" onClick={() => navigate(packagePath)}>{tx('查看全部', 'View all')}</button>
+              </div>
+              <div className="dashboard-rich-activity-list">
+                {onlineActivity.map((item, index) => (
+                  <Link to={packagePath} className="dashboard-rich-activity-item" key={`${item.title}-${index}`}>
+                    <span className="dashboard-rich-activity-icon" aria-hidden="true"><DashboardIcon name={item.icon} /></span>
+                    <div>
+                      <strong>{item.title}</strong>
+                      <p>{item.body}</p>
+                    </div>
+                    <small>{item.time}</small>
+                  </Link>
+                ))}
+              </div>
+            </section>
+
+            <aside className="dashboard-quick-actions" aria-label={tx('快捷操作', 'Quick actions')}>
+              <h3>{tx('快捷操作', 'Quick actions')}</h3>
+              <div>
+                {quickActions.map((action) => (
+                  <Link key={action.label} className={`dashboard-quick-action ${action.primary ? 'is-primary' : ''}`} to={action.to}>
+                    <span>
+                      <DashboardIcon name={action.icon} />
+                      <strong>{action.label}</strong>
+                    </span>
+                    <DashboardIcon name="arrow" />
+                  </Link>
+                ))}
+              </div>
+            </aside>
+          </div>
+        </main>
+      ) : (
+        <>
+          <section className="dashboard-ready-card" aria-label={tx('连接提示', 'Connection prompt')}>
+            <span className="dashboard-ready-icon" aria-hidden="true"><DashboardIcon name="rocket" /></span>
+            <div>
+              <h3>{tx('尚未连接 AI 工具', 'No AI tool connected')}</h3>
+              <p>{tx('连接后可读取项目文档、Skill 与上下文包。', 'Connected tools can read project docs, skills, and context packs.')}</p>
+            </div>
+          </section>
+
+          <div className="dashboard-workbench-grid">
+            <div className="dashboard-workbench-main">
+              <section className="dashboard-connection-section" aria-label={tx('AI 工具连接', 'AI tool connections')}>
+                <div className="dashboard-section-title-line">
+                  <span className="dashboard-section-glyph" aria-hidden="true"><DashboardIcon name="extension" /></span>
+                  <h3>{tx('AI 工具连接', 'AI tool connections')}</h3>
+                </div>
+                <div className="dashboard-tool-grid">
+                  {connectionCards.map((method) => {
+                    const connected = hasConnectedPlatform(connections, grants, method.aliases)
+                    const isCustom = method.id === 'api'
+                    return (
+                      <Link
+                        key={method.id}
+                        to={method.to}
+                        state={method.state}
+                        className={`dashboard-tool-card ${connected ? 'is-connected' : ''} ${isCustom ? 'is-custom' : ''}`}
+                      >
+                        {isCustom ? (
+                          <span className="dashboard-custom-plus" aria-hidden="true"><DashboardIcon name="plus" /></span>
+                        ) : (
+                          <>
+                            <div className="dashboard-tool-card-head">
+                              <div className="dashboard-tool-identity">
+                                <span className={`dashboard-platform-icon platform-${method.id}`} aria-hidden="true">
+                                  <PlatformIcon id={method.id} />
+                                </span>
+                                <div>
+                                  <strong>{method.id === 'codex' ? 'OpenAI Codex' : method.id === 'chatgpt' ? 'ChatGPT Plus' : method.name}</strong>
+                                  <span className={connected ? 'is-online' : ''}>
+                                    {connected ? tx('已连接', 'Connected') : tx('未连接', 'Not connected')}
+                                  </span>
+                                </div>
+                              </div>
+                              <em>{connected ? tx('管理', 'Manage') : tx('连接', 'Connect')}</em>
+                            </div>
+                            <p>{connectionDescriptions[method.id] || method.description}</p>
+                          </>
+                        )}
+                        {isCustom && <strong>{tx('添加自定义终点', 'Add custom endpoint')}</strong>}
+                      </Link>
+                    )
+                  })}
+                </div>
+              </section>
+
+            </div>
+
+            <aside className="dashboard-activity-panel" aria-label={tx('最近活动', 'Recent activity')}>
+              <div className="dashboard-activity-head">
+                <span aria-hidden="true"><DashboardIcon name="history" /></span>
+                <h3>{tx('最近活动', 'Recent activity')}</h3>
+              </div>
+              {recentActivity.length > 0 ? (
+                <div className="dashboard-activity-list">
+                  {recentActivity.map((item, index) => (
+                    <div className="dashboard-activity-item" key={`${item.title}-${index}`}>
+                      <strong>{item.title}</strong>
+                      <p>{item.body}</p>
+                      <small>{item.time}</small>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="dashboard-activity-empty">
+                  <span aria-hidden="true"><DashboardIcon name="pulse" /></span>
+                  <strong>{tx('暂无活动记录', 'No activity yet')}</strong>
+                  <p>{tx('索引记录会显示在这里。', 'Index history will appear here.')}</p>
+                </div>
+              )}
+            </aside>
+          </div>
+        </>
+      )}
+
+      <footer className="dashboard-workbench-footer">
+        <span>{tx('Vola Workspace v2.0.4-beta', 'Vola Workspace v2.0.4-beta')}</span>
+        <div>
+          <Link to="/cli">{tx('下载 CLI 工具', 'Download CLI tools')}</Link>
+          <Link to="/connections">{tx('查看连接指南', 'View connection guide')}</Link>
+          <button type="button" onClick={() => navigate(localMode ? '/imports/local-apps' : '/imports/claude-export')}>
+            {hasImportedData ? tx(`${dataItemCount || treeEntries.length} 项资料`, `${dataItemCount || treeEntries.length} data items`) : tx('导入资料', 'Import data')}
+          </button>
+          <span>{tx('上次索引', 'Last index')}: {lastSyncLabel}</span>
+          <span>{tx('存储', 'Storage')}: {formatBytes(storageBytes)}</span>
+          {pendingCount > 0 && <span>{tx(`${pendingCount} 项待处理`, `${pendingCount} pending`)}</span>}
         </div>
-      </section>
+      </footer>
     </div>
   )
 }

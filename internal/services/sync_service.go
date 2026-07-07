@@ -1307,6 +1307,7 @@ func filterBundle(bundle models.Bundle, filters models.BundleFilters) models.Bun
 		Profile:   map[string]string{},
 		Skills:    map[string]models.BundleSkill{},
 		Memory:    []models.BundleMemoryItem{},
+		Documents: map[string]models.BundleDocumentFile{},
 	}
 
 	if domains["profile"] {
@@ -1333,6 +1334,11 @@ func filterBundle(bundle models.Bundle, filters models.BundleFilters) models.Bun
 			filtered.Skills[skillName] = cloneBundleSkill(skill)
 		}
 	}
+	if domains["documents"] {
+		for docPath, doc := range bundle.Documents {
+			filtered.Documents[docPath] = cloneBundleDocumentFile(doc)
+		}
+	}
 
 	filtered.Stats = recalculateBundleStats(filtered)
 	return filtered
@@ -1352,11 +1358,23 @@ func cloneBundleSkill(skill models.BundleSkill) models.BundleSkill {
 	return cloned
 }
 
+func cloneBundleDocumentFile(doc models.BundleDocumentFile) models.BundleDocumentFile {
+	cloned := doc
+	if len(doc.Metadata) > 0 {
+		cloned.Metadata = make(map[string]interface{}, len(doc.Metadata))
+		for key, value := range doc.Metadata {
+			cloned.Metadata[key] = value
+		}
+	}
+	return cloned
+}
+
 func recalculateBundleStats(bundle models.Bundle) models.BundleStats {
 	stats := models.BundleStats{
-		TotalSkills:  len(bundle.Skills),
-		ProfileItems: len(bundle.Profile),
-		MemoryItems:  len(bundle.Memory),
+		TotalSkills:   len(bundle.Skills),
+		ProfileItems:  len(bundle.Profile),
+		MemoryItems:   len(bundle.Memory),
+		DocumentFiles: len(bundle.Documents),
 	}
 	for _, content := range bundle.Profile {
 		stats.TotalBytes += int64(len(content))
@@ -1375,14 +1393,19 @@ func recalculateBundleStats(bundle models.Bundle) models.BundleStats {
 			stats.TotalBytes += blob.SizeBytes
 		}
 	}
+	for _, doc := range bundle.Documents {
+		stats.TotalFiles++
+		stats.TotalBytes += int64(len(doc.Content))
+	}
 	return stats
 }
 
 func normalizeDomains(domains []string) map[string]bool {
 	normalized := map[string]bool{
-		"profile": true,
-		"memory":  true,
-		"skills":  true,
+		"profile":   true,
+		"memory":    true,
+		"skills":    true,
+		"documents": true,
 	}
 	if len(domains) == 0 {
 		return normalized
@@ -1390,8 +1413,12 @@ func normalizeDomains(domains []string) map[string]bool {
 	normalized = map[string]bool{}
 	for _, domain := range domains {
 		switch strings.ToLower(strings.TrimSpace(domain)) {
-		case "profile", "memory", "skills":
-			normalized[strings.ToLower(strings.TrimSpace(domain))] = true
+		case "profile", "memory", "skills", "documents", "docs":
+			key := strings.ToLower(strings.TrimSpace(domain))
+			if key == "docs" {
+				key = "documents"
+			}
+			normalized[key] = true
 		}
 	}
 	return normalized
