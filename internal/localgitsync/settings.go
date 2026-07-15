@@ -54,7 +54,13 @@ func (s *Service) GetMirrorSettings(ctx context.Context, userID uuid.UUID) (*Mir
 			GitHubAppUserConnected: appConnected,
 		}, nil
 	}
-	return buildMirrorSettings(*active, tokenConfigured, appConnected, s.configuredExecutionMode()), nil
+	return buildMirrorSettings(
+		*active,
+		tokenConfigured,
+		appConnected,
+		s.configuredExecutionMode(),
+		sensitiveGitHistoryPaths(ctx, active.RootPath),
+	), nil
 }
 
 func (s *Service) UpdateMirrorSettings(ctx context.Context, userID uuid.UUID, update MirrorSettingsUpdate) (*MirrorSettings, error) {
@@ -200,7 +206,13 @@ func (s *Service) UpdateMirrorSettings(ctx context.Context, userID uuid.UUID, up
 		return nil, err
 	}
 
-	return buildMirrorSettings(mirror, tokenConfigured, appConnected, s.configuredExecutionMode()), nil
+	return buildMirrorSettings(
+		mirror,
+		tokenConfigured,
+		appConnected,
+		s.configuredExecutionMode(),
+		sensitiveGitHistoryPaths(ctx, mirror.RootPath),
+	), nil
 }
 
 func (s *Service) TestGitHubToken(ctx context.Context, userID uuid.UUID, remoteURL, token string) (*GitHubTokenTestResult, error) {
@@ -303,7 +315,7 @@ func (s *Service) githubRequestJSON(ctx context.Context, token, apiPath string, 
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func buildMirrorSettings(mirror models.LocalGitMirror, tokenConfigured, appConnected bool, executionMode string) *MirrorSettings {
+func buildMirrorSettings(mirror models.LocalGitMirror, tokenConfigured, appConnected bool, executionMode string, sensitiveHistoryPaths []string) *MirrorSettings {
 	normalized := normalizeMirror(&mirror)
 	path := normalized.RootPath
 	if executionMode == ExecutionModeHosted {
@@ -340,7 +352,8 @@ func buildMirrorSettings(mirror models.LocalGitMirror, tokenConfigured, appConne
 		GitHubAppUserLogin:            strings.TrimSpace(normalized.GitHubAppUserLogin),
 		GitHubAppUserAuthorizedAt:     formatOptionalTime(normalized.GitHubAppAuthorizedAt),
 		GitHubAppUserRefreshExpiresAt: formatOptionalTime(normalized.GitHubAppRefreshExpiresAt),
-		Message:                       mirrorSummaryMessage(normalized, false, false, false),
+		Message:                       appendSensitiveHistoryWarning(mirrorSummaryMessage(normalized, false, false, false), sensitiveHistoryPaths),
+		SensitiveHistoryPaths:         append([]string{}, sensitiveHistoryPaths...),
 	}
 }
 

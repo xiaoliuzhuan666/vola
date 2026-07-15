@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, Runtime};
 
 // 保存 Go 守护进程句柄的全局 State 结构体
 struct BackendProcess {
@@ -27,6 +29,14 @@ const BACKEND_HOST: &str = "127.0.0.1";
 const BACKEND_PORT_START: u16 = 42690;
 const BACKEND_PORT_END: u16 = 42719;
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:42690";
+
+fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
 
 #[tauri::command]
 fn get_api_base(state: tauri::State<'_, BackendProcess>) -> String {
@@ -313,16 +323,52 @@ pub fn run() {
     let child_state_clone = child_state.clone();
     let api_base_state = Arc::new(Mutex::new(None));
     let api_base_state_clone = api_base_state.clone();
+    let launch_hidden = std::env::args().any(|arg| arg == "--hidden");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
         .manage(BackendProcess {
             child: child_state,
             api_base: api_base_state,
         })
         .setup(move |app| {
+            let open_item = MenuItem::with_id(app, "open", "打开 Vola", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Vola", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+            let mut tray = TrayIconBuilder::with_id("vola")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .tooltip("Vola")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show_main_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+                #[cfg(target_os = "macos")]
+                {
+                    tray = tray.icon_as_template(true);
+                }
+            }
+            tray.build(app)?;
+
             match resolve_bundled_vola_binary(app.handle()) {
                 Ok(bin_path) => {
                     println!("Launching Go backend from: {:?}", bin_path);
@@ -358,7 +404,21 @@ pub fn run() {
                 }
             }
 
+            if launch_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![get_api_base, install_cli_tools])
         .build(tauri::generate_context!())
@@ -374,6 +434,8 @@ pub fn run() {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show_main_window(handle),
             _ => {}
         });
 }

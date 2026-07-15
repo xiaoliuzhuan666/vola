@@ -162,6 +162,9 @@ export default function GitMirrorPage() {
   const [syncRetryUntil, setSyncRetryUntil] = useState(0)
   const [nowTick, setNowTick] = useState(Date.now())
   const [isDragging, setIsDragging] = useState(false)
+  const [githubSettingsOpen, setGithubSettingsOpen] = useState(false)
+  const [storageOverviewOpen, setStorageOverviewOpen] = useState(false)
+  const [externalBackupOpen, setExternalBackupOpen] = useState(false)
 
   const loadPage = async () => {
     setBusy(true)
@@ -183,6 +186,7 @@ export default function GitMirrorPage() {
       }
       setAuthMode(authModeForExecution(settings.auth_mode, nextExecutionMode, settings.github_token_configured))
       setRemoteURL(settings.remote_url || '')
+      setGithubSettingsOpen(!settings.remote_url || !!settings.remote_conflict)
       setUrlEditing(!(settings.remote_url || '').trim() && settings.auth_mode !== 'github_app_user')
       setTokenInput('')
       setTokenEditing(!settings.github_token_configured)
@@ -806,7 +810,19 @@ export default function GitMirrorPage() {
   )
 
   const renderStorageOverview = () => (
-    <div className="materials-panel data-sync-card">
+    <details
+      className="secondary-disclosure git-backup-secondary"
+      open={storageOverviewOpen}
+      onToggle={(event) => setStorageOverviewOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <span>
+          <strong>{tx('数据位置与恢复说明', 'Data locations and recovery notes')}</strong>
+          <small>{tx('查看主存储、Git 工作目录和远端位置', 'Review primary storage, Git working tree, and remote location')}</small>
+        </span>
+        <em>{storageLabel}</em>
+      </summary>
+      <div className="materials-panel data-sync-card">
       <div className="card-header">
         <h3 className="card-title">{tx('数据位置与恢复', 'Data location and recovery')}</h3>
       </div>
@@ -891,7 +907,8 @@ export default function GitMirrorPage() {
       <p className="data-record-secondary">
         {tx('GitHub 保存版本历史；WebDAV、S3-compatible、OSS、R2 会上传 Vola 导出 zip，适合做离开服务器的备份包。', 'GitHub keeps version history; WebDAV, S3-compatible, OSS, and R2 upload a Vola export zip as an off-server backup archive.')}
       </p>
-    </div>
+      </div>
+    </details>
   )
 
   const renderFeedback = () => {
@@ -907,7 +924,7 @@ export default function GitMirrorPage() {
   const renderPrimaryFocusAction = () => {
     if (mirror?.remote_conflict) {
       return (
-        <a className="btn btn-primary" href="#github-backup">
+        <a className="btn btn-primary" href="#github-backup" onClick={() => setGithubSettingsOpen(true)}>
           {tx('查看 GitHub 备份目标', 'Review GitHub destination')}
         </a>
       )
@@ -934,7 +951,7 @@ export default function GitMirrorPage() {
       )
     }
     return (
-      <a className="btn btn-primary" href="#github-backup">
+      <a className="btn btn-primary" href="#github-backup" onClick={() => setGithubSettingsOpen(true)}>
         {tx('填写备份仓库', 'Enter backup repository')}
       </a>
     )
@@ -948,10 +965,10 @@ export default function GitMirrorPage() {
         <p>{backupFocusCopy}</p>
         <div className="git-backup-focus-actions">
           {renderPrimaryFocusAction()}
-          <a className="btn" href="#external-backup">
+          <a className="btn" href="#external-backup" onClick={() => setExternalBackupOpen(true)}>
             {backupTargets.length > 0 ? tx('查看外部备份包', 'View archive backups') : tx('配置外部备份包', 'Set archive backup')}
           </a>
-          <a className="btn" href="#restore-preview">
+          <a className="btn" href="#restore-preview" onClick={() => setExternalBackupOpen(true)}>
             {tx('恢复预览', 'Restore preview')}
           </a>
         </div>
@@ -1234,7 +1251,20 @@ export default function GitMirrorPage() {
   )
 
   const renderExternalBackupTargets = () => (
-    <div id="external-backup" className="materials-panel data-sync-card">
+    <details
+      id="external-backup"
+      className="secondary-disclosure git-backup-secondary"
+      open={externalBackupOpen}
+      onToggle={(event) => setExternalBackupOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <span>
+          <strong>{tx('外部备份与恢复', 'Archive backups and recovery')}</strong>
+          <small>{tx('WebDAV、COS/S3 备份包和恢复预览', 'WebDAV, COS/S3 archives, and restore preview')}</small>
+        </span>
+        <em>{backupTargets.length > 0 ? tx(`${backupTargets.length} 个目标`, `${backupTargets.length} targets`) : tx('未配置', 'Not configured')}</em>
+      </summary>
+      <div className="materials-panel data-sync-card">
       <div className="card-header">
         <h3 className="card-title">{tx('外部备份目标', 'External backup targets')}</h3>
       </div>
@@ -1636,7 +1666,8 @@ export default function GitMirrorPage() {
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </details>
   )
 
   if (busy) {
@@ -1644,10 +1675,31 @@ export default function GitMirrorPage() {
   }
 
   return (
-    <div className="page materials-page">
+    <div className="page materials-page secondary-page git-backup-page">
+      <header className="workspace-page-header secondary-page-header">
+        <div>
+          <span className="workspace-page-kicker">Backup</span>
+          <h2>{tx('备份与恢复', 'Backup and recovery')}</h2>
+          <p>{tx('优先保持 GitHub 版本备份可用，需要时再配置外部备份包和恢复。', 'Keep GitHub version backup available first, then configure archive backups and recovery when needed.')}</p>
+        </div>
+      </header>
+
       {renderBackupFocus()}
 
-      <div id="github-backup" className="materials-panel data-sync-card">
+      <details
+        id="github-backup"
+        className="secondary-disclosure git-backup-primary"
+        open={githubSettingsOpen}
+        onToggle={(event) => setGithubSettingsOpen(event.currentTarget.open)}
+      >
+        <summary>
+          <span>
+            <strong>{tx('GitHub 备份设置', 'GitHub backup settings')}</strong>
+            <small>{remoteRepoURL ? (backupRepoLabel || remoteRepoURL) : tx('连接 GitHub 或填写备份仓库', 'Connect GitHub or enter a backup repository')}</small>
+          </span>
+          <em>{githubStepValue}</em>
+        </summary>
+        <div className="materials-panel data-sync-card">
         <div className="card-header">
           <h3 className="card-title">{tx('GitHub 备份目标', 'GitHub backup destination')}</h3>
         </div>
@@ -1667,7 +1719,8 @@ export default function GitMirrorPage() {
             </button>
           </div>
         )}
-      </div>
+        </div>
+      </details>
 
       {renderStorageOverview()}
       {renderExternalBackupTargets()}

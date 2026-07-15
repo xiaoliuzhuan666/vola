@@ -935,6 +935,20 @@ export default function DataSyncPage() {
             {gitMirrorMessage && <div className="alert alert-success" style={{ marginTop: 12 }}>{gitMirrorMessage}</div>}
             {gitMirrorError && <div className="alert alert-error">{gitMirrorError}</div>}
             {gitMirrorEnabled && gitMirror.last_error && <div className="alert alert-warn">{gitMirror.last_error}</div>}
+            {!!gitMirror.sensitive_history_paths?.length && (
+              <div className="alert alert-warn" style={{ marginTop: 12 }}>
+                <strong>{tx('Git 历史中发现设备本地配置', 'Device-local configuration was found in Git history')}</strong>
+                <div style={{ marginTop: 6 }}>
+                  {tx(
+                    '当前工作区已移除这些文件，但旧提交仍可能包含本机路径或凭证。请轮换相关凭证，并由仓库管理员决定是否清理历史：',
+                    'These files have been removed from the current working tree, but older commits may still contain local paths or credentials. Rotate related credentials and ask the repository administrator to decide whether history must be rewritten:',
+                  )}
+                </div>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                  {gitMirror.sensitive_history_paths.map((path) => <li key={path}><code>{path}</code></li>)}
+                </ul>
+              </div>
+            )}
 
             <div className="data-sync-actions">
               <button className="btn btn-primary" onClick={() => { void handleGitMirrorSave() }} disabled={gitMirrorSaving}>

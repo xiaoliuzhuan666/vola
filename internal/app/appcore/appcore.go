@@ -51,6 +51,7 @@ type App struct {
 	Storage      string
 	Config       *config.Config
 	HTTPHandler  http.Handler
+	APIServer    *api.Server
 	NewMCPServer func(token string) (mcp.JSONRPCHandler, error)
 	Close        func() error
 
@@ -186,8 +187,12 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 	authSvc := services.NewAuthServiceWithRepo(sqlitestorage.NewAuthRepo(store), tokenGen, ghExchange)
 	externalAuthSvc := services.NewExternalAuthServiceWithRepo(sqlitestorage.NewExternalAuthRepo(store), authSvc, cfg)
 	oauthSvc := services.NewOAuthServiceWithRepo(sqlitestorage.NewOAuthRepo(store), cfg.JWTSecret)
+	var localContextSvc *services.LocalContextService
+	if opts.LocalMode {
+		localContextSvc = services.NewLocalContextService()
+	}
 
-	mcpGateway := mcp.NewGateway(fileTreeSvc, owner.ID)
+	mcpGateway := mcp.NewGateway(fileTreeSvc, owner.ID, vaultSvc)
 
 	httpServer := api.NewServerWithDeps(api.ServerDeps{
 		Storage:               "sqlite",
@@ -228,6 +233,7 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 		Storage:               "sqlite",
 		Config:                cfg,
 		HTTPHandler:           httpServer.Router,
+		APIServer:             httpServer,
 		UserService:           userSvc,
 		MemoryService:         memorySvc,
 		SkillLearningService:  skillLearningSvc,
@@ -264,7 +270,9 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 				Import:       importSvc,
 				Token:        tokenSvc,
 				Team:         teamSvc,
+				LocalContext: localContextSvc,
 				LocalGitSync: localGitSyncSvc,
+				Gateway:      mcpGateway,
 			}, nil
 		},
 		Close: store.Close,
@@ -364,6 +372,7 @@ func buildPostgres(ctx context.Context, opts Options) (*App, error) {
 		Storage:               "postgres",
 		Config:                cfg,
 		HTTPHandler:           httpServer.Router,
+		APIServer:             httpServer,
 		UserService:           deps.userSvc,
 		MemoryService:         deps.memorySvc,
 		SkillLearningService:  deps.skillLearningSvc,

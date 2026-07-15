@@ -137,6 +137,12 @@ func TestSyncActiveMirrorSkipsLocalDocumentLibraryEntriesMarkedCloudOnly(t *test
 	if _, err := store.WriteEntry(ctx, userID, "/notes/demo.md", "first", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
 		t.Fatalf("write normal note: %v", err)
 	}
+	if _, err := store.WriteEntry(ctx, userID, "/settings/mcp-servers.json", `{"env":{"API_TOKEN":"legacy-secret"}}`, "application/json", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("write legacy MCP device config: %v", err)
+	}
+	if _, err := store.WriteEntry(ctx, userID, "/projects/local-knowledge-index/tracked-roots.json", `{"roots":[{"path":"/Users/example/private"}]}`, "application/json", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("write legacy local directory authorization: %v", err)
+	}
 	if _, err := store.WriteEntry(ctx, userID, "/projects/private-doc-library/sources/demo/doc.md", "# Doc\n", "text/markdown", models.FileTreeWriteOptions{
 		Metadata: map[string]interface{}{
 			"source":           "local-document-library",
@@ -164,11 +170,67 @@ func TestSyncActiveMirrorSkipsLocalDocumentLibraryEntriesMarkedCloudOnly(t *test
 	if got := readMirrorFile(t, mirrorDir, "notes/demo.md"); got != "first" {
 		t.Fatalf("mirrored normal note = %q", got)
 	}
+	if _, err := os.Stat(filepath.Join(mirrorDir, "settings", "mcp-servers.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected MCP device config to be excluded from Git mirror, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(mirrorDir, "projects", "local-knowledge-index", "tracked-roots.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected device-local directory authorization to be excluded from Git mirror, stat err=%v", err)
+	}
 	if _, err := os.Stat(filepath.Join(mirrorDir, "projects", "private-doc-library", "sources", "demo", "doc.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected cloud-only document library source to be skipped, stat err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(mirrorDir, "projects", "private-doc-library", ".vola", "index", "index.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected cloud-only wiki index to be skipped, stat err=%v", err)
+	}
+}
+
+func TestSyncActiveMirrorReportsBlockedDevicePathsInGitHistory(t *testing.T) {
+	ctx := context.Background()
+	store, svc, userID := newAutomationTestService(t)
+	if _, err := store.WriteEntry(ctx, userID, "/notes/demo.md", "safe", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("write normal note: %v", err)
+	}
+	mirrorDir := filepath.Join(t.TempDir(), "mirror")
+	if _, err := svc.RegisterMirrorAndSync(ctx, userID, mirrorDir); err != nil {
+		t.Fatalf("RegisterMirrorAndSync: %v", err)
+	}
+	gitOutput(t, "git", "-C", mirrorDir, "config", "user.email", "test@example.com")
+	gitOutput(t, "git", "-C", mirrorDir, "config", "user.name", "Vola Test")
+	legacyPath := filepath.Join(mirrorDir, "settings", "mcp-servers.json")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatalf("mkdir legacy settings: %v", err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(`{"env":{"API_TOKEN":"legacy-secret"}}`), 0o600); err != nil {
+		t.Fatalf("write legacy MCP config: %v", err)
+	}
+	gitOutput(t, "git", "-C", mirrorDir, "add", "-A")
+	gitOutput(t, "git", "-C", mirrorDir, "commit", "-m", "legacy device config")
+
+	if _, err := svc.UpdateMirrorSettings(ctx, userID, MirrorSettingsUpdate{
+		AutoCommitEnabled: true,
+		AutoPushEnabled:   false,
+		AuthMode:          AuthModeLocalCredentials,
+		RemoteName:        DefaultRemoteName,
+		RemoteBranch:      DefaultRemoteBranch,
+	}); err != nil {
+		t.Fatalf("UpdateMirrorSettings: %v", err)
+	}
+	info, err := svc.SyncActiveMirror(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("SyncActiveMirror: %v", err)
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("blocked device config remained in mirror working tree: %v", err)
+	}
+	if len(info.SensitiveHistoryPaths) != 1 || info.SensitiveHistoryPaths[0] != "settings/mcp-servers.json" || !strings.Contains(info.Message, "Git 历史") {
+		t.Fatalf("sensitive Git history warning missing: %+v", info)
+	}
+	settings, err := svc.GetMirrorSettings(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetMirrorSettings: %v", err)
+	}
+	if len(settings.SensitiveHistoryPaths) != 1 || settings.SensitiveHistoryPaths[0] != "settings/mcp-servers.json" || !strings.Contains(settings.Message, "Git 历史") {
+		t.Fatalf("settings response did not preserve sensitive Git history warning: %+v", settings)
 	}
 }
 

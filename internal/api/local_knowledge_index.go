@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agi-bar/vola/internal/runtimecfg"
+	"github.com/agi-bar/vola/internal/services"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
@@ -185,19 +186,21 @@ type localKnowledgeIndexTaskPageResponse struct {
 }
 
 type localKnowledgeIndexTask struct {
-	mu         sync.Mutex
-	id         string
-	userID     uuid.UUID
-	req        localKnowledgeIndexRequest
-	roots      []string
-	cancel     context.CancelFunc
-	status     localKnowledgeIndexTaskStatus
-	startedAt  time.Time
-	updatedAt  time.Time
-	finishedAt time.Time
-	progress   localKnowledgeIndexTaskProgress
-	result     *localKnowledgeIndexResponse
-	err        string
+	mu              sync.Mutex
+	id              string
+	userID          uuid.UUID
+	req             localKnowledgeIndexRequest
+	roots           []string
+	rootConfigs     []localLibraryScanRootConfig
+	useDefaultRoots bool
+	cancel          context.CancelFunc
+	status          localKnowledgeIndexTaskStatus
+	startedAt       time.Time
+	updatedAt       time.Time
+	finishedAt      time.Time
+	progress        localKnowledgeIndexTaskProgress
+	result          *localKnowledgeIndexResponse
+	err             string
 }
 
 type localKnowledgeIndexTaskDiskRecord struct {
@@ -223,16 +226,22 @@ func (s *Server) handleLocalKnowledgeIndex(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	userID, _ := userIDFromCtx(r.Context())
-	roots := req.Roots
+	rootConfigs, err := localLibraryScanRootConfigsFromPaths(req.Roots)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	useDefaultRoots := false
 	if userID != uuid.Nil {
-		resolvedRoots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+		resolvedRoots, useDefault, err := s.localLibraryRootConfigsForRequest(r.Context(), userID, req.Roots)
 		if err != nil {
 			respondInternalError(w, err)
 			return
 		}
-		roots = resolvedRoots
+		rootConfigs = resolvedRoots
+		useDefaultRoots = useDefault
 	}
-	resp, err := buildLocalKnowledgeIndex(r.Context(), roots, req.MaxMarkdown, req.MaxProjects)
+	resp, err := buildLocalKnowledgeIndexWithRootConfigs(r.Context(), rootConfigs, useDefaultRoots, req.MaxMarkdown, req.MaxProjects)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		return
@@ -254,27 +263,35 @@ func (s *Server) handleLocalKnowledgeIndexTaskStart(w http.ResponseWriter, r *ht
 		return
 	}
 	userID, _ := userIDFromCtx(r.Context())
-	roots := req.Roots
+	rootConfigs, err := localLibraryScanRootConfigsFromPaths(req.Roots)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	useDefaultRoots := false
 	if userID != uuid.Nil {
-		resolvedRoots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+		resolvedRoots, useDefault, err := s.localLibraryRootConfigsForRequest(r.Context(), userID, req.Roots)
 		if err != nil {
 			respondInternalError(w, err)
 			return
 		}
-		roots = resolvedRoots
+		rootConfigs = resolvedRoots
+		useDefaultRoots = useDefault
 	}
 	s.pruneLocalKnowledgeIndexTasks(time.Now().UTC())
 	taskCtx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
 	task := &localKnowledgeIndexTask{
-		id:        uuid.NewString(),
-		userID:    userID,
-		req:       req,
-		roots:     append([]string{}, roots...),
-		cancel:    cancel,
-		status:    localKnowledgeIndexTaskQueued,
-		startedAt: now,
-		updatedAt: now,
+		id:              uuid.NewString(),
+		userID:          userID,
+		req:             req,
+		roots:           localLibraryScanRootConfigPaths(rootConfigs),
+		rootConfigs:     append([]localLibraryScanRootConfig{}, rootConfigs...),
+		useDefaultRoots: useDefaultRoots,
+		cancel:          cancel,
+		status:          localKnowledgeIndexTaskQueued,
+		startedAt:       now,
+		updatedAt:       now,
 		progress: localKnowledgeIndexTaskProgress{
 			Percent: 5,
 			Title:   "queued",
@@ -403,7 +420,7 @@ func (s *Server) localKnowledgeIndexTaskFromRequest(w http.ResponseWriter, r *ht
 func (s *Server) runLocalKnowledgeIndexTask(ctx context.Context, task *localKnowledgeIndexTask) {
 	task.startRunning()
 	_ = s.saveLocalKnowledgeIndexTask(task)
-	resp, err := buildLocalKnowledgeIndex(ctx, task.roots, task.req.MaxMarkdown, task.req.MaxProjects)
+	resp, err := buildLocalKnowledgeIndexWithRootConfigs(ctx, task.rootConfigs, task.useDefaultRoots, task.req.MaxMarkdown, task.req.MaxProjects)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			task.finishCanceled()
@@ -427,6 +444,10 @@ func (s *Server) runLocalKnowledgeIndexTask(ctx context.Context, task *localKnow
 		task.finishCanceled()
 		_ = s.saveLocalKnowledgeIndexTask(task)
 		return
+	}
+	task.setProgress(94, "updating search index", "writing local context search index")
+	if err := saveLocalContextFTSIndex(ctx, task.id, resp); err != nil {
+		resp.Warnings = append(resp.Warnings, "local context search index was not updated: "+err.Error())
 	}
 	task.finishDone(resp)
 	_ = s.saveLocalKnowledgeIndexTask(task)
@@ -465,6 +486,37 @@ func (s *Server) pruneLocalKnowledgeIndexTasks(now time.Time) {
 			}
 		}
 	}
+}
+
+func (s *Server) invalidateLocalKnowledgeIndex(ctx context.Context, userID uuid.UUID) error {
+	s.localKnowledgeIndexJobs.Range(func(key, value any) bool {
+		task, ok := value.(*localKnowledgeIndexTask)
+		if !ok || !localKnowledgeIndexTaskVisibleToUser(task, userID) {
+			return true
+		}
+		task.mu.Lock()
+		cancel := task.cancel
+		task.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		s.localKnowledgeIndexJobs.Delete(key)
+		return true
+	})
+	if dir, err := localKnowledgeIndexTaskCacheDir(); err == nil {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(entry.Name(), ".json")
+			task, err := s.loadLocalKnowledgeIndexTask(id)
+			if err == nil && localKnowledgeIndexTaskVisibleToUser(task, userID) {
+				_ = os.Remove(filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	return services.NewLocalContextService().ClearIndex(ctx)
 }
 
 func (s *Server) saveLocalKnowledgeIndexTask(task *localKnowledgeIndexTask) error {
@@ -842,6 +894,18 @@ func buildLocalKnowledgeIndex(ctx context.Context, roots []string, maxMarkdown, 
 	if err != nil {
 		return nil, err
 	}
+	return buildLocalKnowledgeIndexFromScan(ctx, scan)
+}
+
+func buildLocalKnowledgeIndexWithRootConfigs(ctx context.Context, rootConfigs []localLibraryScanRootConfig, useDefaultRoots bool, maxMarkdown, maxProjects int) (*localKnowledgeIndexResponse, error) {
+	scan, err := runLocalLibraryScanWithRootConfigs(ctx, rootConfigs, useDefaultRoots, maxMarkdown, maxProjects)
+	if err != nil {
+		return nil, err
+	}
+	return buildLocalKnowledgeIndexFromScan(ctx, scan)
+}
+
+func buildLocalKnowledgeIndexFromScan(ctx context.Context, scan *localLibraryScanResponse) (*localKnowledgeIndexResponse, error) {
 	index := &localKnowledgeIndexResponse{
 		Version:     localKnowledgeIndexVersion,
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),

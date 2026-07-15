@@ -13735,6 +13735,54 @@ button.data-summary-card {
   color: var(--color-text);
 }
 
+.cloud-pull-preview {
+  margin-top: 14px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-subtle);
+  padding: 14px;
+}
+
+.cloud-pull-preview > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cloud-pull-preview > div button {
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.cloud-pull-preview dl {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0 0;
+}
+
+.cloud-pull-preview dl div {
+  min-width: 0;
+}
+
+.cloud-pull-preview dt {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.cloud-pull-preview dd {
+  margin: 3px 0 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.cloud-pull-preview p {
+  margin: 10px 0 0;
+  color: var(--color-warn);
+  font-size: 12px;
+}
+
 .sync-status-section {
   scroll-margin-top: 24px;
   margin-bottom: 18px;
@@ -20130,6 +20178,12 @@ body {
   padding: 2px 6px;
   border-radius: 4px;
   border: 1px solid #e2e8f0;
+}
+
+.badge-env.is-configured {
+  color: #176b45;
+  background: #edf8f2;
+  border-color: #b8dfca;
 }
 
 .mcp-server-controls {

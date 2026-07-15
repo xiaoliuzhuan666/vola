@@ -1,6 +1,122 @@
 # Agent 数据 Hub 相似产品调研与优化建议
 
-更新日期：2026-06-17
+更新日期：2026-07-12
+
+## 2026-07-11 产品判断更新
+
+此前研究把“连接第一个 AI 工具”放在首次流程的起点。结合用户最初的多电脑问题，这个顺序已经调整：
+
+> Vola 先把不适合进入项目 Git 的 Markdown、Skill 和 MCP 保存为来源明确的 portable asset，并通过 Hub 带到其他电脑；连接和使用 Codex / Claude Code 是资产可用后的动作。
+
+新的直接对比不只是 memory 或 MCP 产品，还包括 Obsidian Sync、Syncthing 这类多端文件工具。它们能复制文件，但不理解来源链、Skill 安装、MCP 凭证和 Agent 使用边界；这正是 Vola 适合继续开发的差异。
+
+完整评估和技术方案见 `docs/private-agent-assets-multidevice-plan-2026-07-11.zh-CN.md`。
+
+## 2026-07-12 自研还是组合现有产品
+
+### 先给判断
+
+Vola 不应该因为市场已有相似产品就整体停止，也不应该继续把每一类能力都自己实现。
+
+更准确的判断是：
+
+- 只需要“Markdown 长期记忆 + 多端同步 + MCP 读取”的用户，可以直接使用 Basic Memory，Vola 没必要再造一套通用知识图谱和 Agent memory 产品。
+- 只需要“多台电脑同步文件或配置”的技术用户，可以用 Syncthing、chezmoi、密码管理器和少量脚本完成，不一定需要 Vola。
+- 只需要“搜索、安装、同步公开 Skill”的用户，可以使用 SkillHub Desktop。
+- 只需要“管理模型 provider、代理、Coding Agent 配置”的用户，可以使用 cc-switch。
+- 只需要“安全运行和治理 MCP server”的团队，可以使用 ToolHive，Vola 不应自己扩展成企业 MCP 平台。
+- 如果需求是把项目 Git 之外的 Markdown、私有 Skill、MCP 定义统一资产化，保留原始来源、Hub 副本、设备状态、安装位置和设备凭证边界，再经过预览交给 Codex / Claude Code，目前核对的产品仍没有完整覆盖这条流程。
+
+因此 Vola 继续开发的前提是守住“私有 Agent 资产台账与交付层”，停止扩张为通用记忆、公开市场、provider manager、Coding Agent 或企业 MCP 治理平台。
+
+### 2026-07-13 已确认的采用方式
+
+这里的“采用 Basic Memory”指用户可以独立选择该产品，不表示 Vola 要迁移到 Basic Memory，也不表示两个项目现在必须对接。
+
+- Basic Memory 不作为 Vola 的必需依赖。
+- Vola 继续管理 Markdown 的来源、Hub portable copy、同步范围和设备状态。
+- 暂停开发知识图谱、自动记忆和复杂语义搜索；现有手工审查的 memory 文件和 Memory Sync 继续维护。
+- 需要高级长期记忆的用户可以单独安装 Basic Memory。
+- 后续只有出现真实用户需求时，才提供可选连接，例如识别 Basic Memory 项目目录、把上下文交给其 MCP、导入或导出 Markdown。
+- 同一批 Markdown 只能由一个系统负责同步；Vola Hub 和 Basic Memory Cloud 不能同时写同一目录。
+
+### 本次官方资料核对后的重要变化
+
+Basic Memory 的能力已经比此前文档记录的更完整。其官方仓库在 2026-07-12 明确列出：
+
+- 本地 Markdown 为数据源；
+- 人和 AI 双向读写；
+- 知识图谱与语义搜索；
+- MCP 接入 Claude、Codex、Cursor、ChatGPT 等客户端；
+- Cloud 提供跨设备同步、移动端、快照和备份；
+- Teams 提供共享 workspace；
+- 同一仓库还提供 Claude Code plugin 和共享 Skills。
+
+这意味着“个人知识库 / memory / Markdown 多端同步”已经不是 Vola 值得重点自研的差异。Vola 真正剩下的产品空间必须落在 Basic Memory 没有按同一资产台账表达的部分：任意私有 Skill 的安装状态、通用 MCP 定义与设备凭证分离、原文与 Hub portable copy 的来源链、多种资产统一的同步范围，以及交给本机 Agent 前后的人工确认。
+
+### 单产品与组合替代
+
+| 用户真正要的结果 | 可直接采用的产品 | 是否还需要 Vola |
+| --- | --- | --- |
+| AI 能跨会话记住 Markdown 知识，并在多设备和团队间共享 | [Basic Memory](https://github.com/basicmachines-co/basic-memory) | 通常不需要；除非还要统一管理私有 Skill、通用 MCP 和设备恢复 |
+| 多台电脑实时同步普通文件夹 | [Syncthing](https://syncthing.net/) | 不需要 Vola 做底层文件复制；仍缺资产类型、来源和 Agent 安装语义 |
+| 多台电脑管理不同的配置文件、模板和秘密引用 | [chezmoi](https://www.chezmoi.io/) | 技术用户可以不用 Vola；普通用户仍需要可视化资产状态和安全预览 |
+| 发现、安装并同步公开 Agent Skills | [SkillHub Desktop](https://github.com/skillhub-club/skillhub-desktop) | 不需要 Vola 建公开市场；Vola 只管理私有和团队 Skill |
+| Coding Agent provider、代理、配置切换 | [cc-switch](https://github.com/farion1231/cc-switch) | 不需要 Vola 实现 provider manager 和成本统计 |
+| MCP 容器隔离、Registry、Gateway、身份策略、审计和 Kubernetes | [ToolHive](https://github.com/stacklok/toolhive) | 不需要 Vola 自研企业基础设施；按需集成其 runtime 或连接状态 |
+| 一处查看私有 Markdown、Skill、MCP 在 Hub 和各设备上的真实可用状态，并安全交给本机 Agent | 暂无单一产品完整覆盖 | 这是 Vola 应继续验证的范围 |
+
+组合 `Basic Memory + SkillHub Desktop + chezmoi/Syncthing + ToolHive` 可以覆盖 Vola 的大部分单项能力，但用户需要分别维护四套数据模型、同步状态和权限。Vola 的价值不能只是把四个入口放在一个侧栏，而应提供跨资产一致的来源、范围、设备和交付语义。若做不到这一点，组合现有产品更合理。
+
+### 模块级决策
+
+| Vola 模块 | 决策 | 具体边界 |
+| --- | --- | --- |
+| 总览 / 任务轨道 | 继续自研 | 显示任务相关资料、来源、设备状态、缺失能力、交接和人工确认；不执行 Agent 任务 |
+| 资料 / Markdown | 聚焦自研 | 保留来源链、portable copy、同步范围、设备状态和上下文包；Basic Memory 只作为用户可选的外部长期记忆产品 |
+| Skills | 核心继续、生态集成 | 私有和团队 Skill 的来源、版本、安装位置继续由 Vola 管；公开发现和安装接 SkillHub，不建公开市场 |
+| MCP | 只做个人设备边界 | 继续管理定义、路径占位符、Vault 引用和设备可用性；容器隔离、企业 Gateway、SSO、审计和 Kubernetes 交给 ToolHive 等产品 |
+| 设备 / 恢复 | 继续自研 | 这是跨 Markdown、Skill、MCP 的共同状态层，也是现有单项产品之间最明显的空缺 |
+| 团队资料库 | 保留小团队范围 | 提供私有资产分享、版本和成员安装状态；不扩展企业审批、复杂 RBAC 和合规平台 |
+| Agent 连接 | 集成现有工具 | 检测 Codex、Claude Code 等目标和安全写入路径；不做模型 provider、代理和计费管理 |
+| 搜索 / memory | 关键词继续、复杂能力暂停 | 继续使用 SQLite FTS、来源引用和有限片段读取；暂停知识图谱、自动记忆和复杂语义搜索，不把 Basic Memory 设为依赖 |
+| 同步传输 | 复用基础设施 | Vola 自研资产 revision、来源 metadata、冲突预览和恢复规则；对象存储、加密和普通文件传输使用成熟能力 |
+| Agent 执行 / 聊天 | 停止扩张 | 直接交给 Codex、Claude Code、OpenHands 等执行工具，不在 Vola 内再建一套对话和代码执行工作台 |
+
+### 是否继续投入的验证条件
+
+先用三类真实资产在两台电脑上验证，而不是继续增加模块：
+
+1. 一份不进入 Git 的项目 Markdown，在原电脑读原文，在另一台电脑读 Hub 副本，并能看懂来源差异。
+2. 一个私有 Skill 能在 Codex 与 Claude Code 的安全目录中安装、更新、冲突停止和恢复。
+3. 一个 MCP 定义能跨设备同步，但路径和凭证必须分别配置，页面不能把“定义已同步”显示成“服务可用”。
+
+若测试用户最终只使用第一项，用户可以独立采用 Basic Memory，Vola 仍保持私有资产台账定位，不转成 Basic Memory 的配套工具。只有当用户持续需要第二、第三项以及统一设备台账时，Vola 才有独立产品价值。
+
+### 页面是否全部改成 Mission Orbit 风格
+
+需要统一视觉语言，不需要把所有页面都改成星图。
+
+| 页面 | 建议交互 |
+| --- | --- |
+| 总览 | 使用 Mission Orbit；任务、资料、设备、Agent 和沉淀之间的关系适合空间化表达 |
+| 资料 | 默认列表与来源详情；增加“来源关系”视图，不强迫用户在星图里批量管理文件 |
+| Skills | 库、版本、安装目标和冲突状态优先；只在详情中显示 Hub → 设备 → Agent 的安装路径 |
+| MCP | 服务列表、设备配置和健康状态优先；单个 MCP 详情可以使用来源与设备关系图 |
+| 设备 | 保持设备台账和待处理列表；图形化只用于恢复路径或冲突解释 |
+| 团队 | 保持资料库、成员可用状态和活动记录；不使用装饰性星图 |
+| 设置 | 继续使用标准表单、开关和说明，不采用 Mission Orbit 布局 |
+
+统一部分应是字体、颜色、状态词、来源链、Context Dock、交接预览和人工确认；页面结构按任务选择图、列表、台账或表单。
+
+### 2026-07-12 已核对来源
+
+- [Basic Memory 官方仓库](https://github.com/basicmachines-co/basic-memory)
+- [cc-switch 官方仓库](https://github.com/farion1231/cc-switch)
+- [SkillHub Desktop 官方仓库](https://github.com/skillhub-club/skillhub-desktop)
+- [Syncthing 官网](https://syncthing.net/)
+- [chezmoi 官方文档](https://www.chezmoi.io/)
+- [ToolHive 官方仓库](https://github.com/stacklok/toolhive)
 
 ## 调研范围
 
@@ -19,7 +135,7 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 更清楚的表达是：
 
-> 把 Claude、ChatGPT、Codex、Cursor 等 AI 工具接到同一份个人长期上下文。
+> 把不适合进入项目 Git 的私有 Agent 资产安全带到多台电脑，再交给 Codex、Claude Code 等本机工具。
 
 最新核心原则见 `docs/core-principles.zh-CN.md`：
 
@@ -75,11 +191,11 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 1. **首页只推荐一个主路径**
 
-   新用户默认看到“连接 Codex”，旁边给出“连接 Claude Code”。Cursor 和 Gemini CLI 作为导出型平台展示，不放在同等优先级。
+   新用户默认看到“添加一份私有 Agent 资料”，完成 portable copy 后再推荐 Codex，旁边给出 Claude Code。Cursor 和 Gemini CLI 作为导出型平台展示，不放在同等优先级。
 
-2. **连接后直接给测试指令**
+2. **资产可用后直接给测试指令**
 
-   成功连接后显示一条可复制的句子：`请读取我的 Vola profile、skills 和最近项目上下文，并告诉我已经能访问哪些资料。`
+   成功连接后显示一条可复制的句子：`请读取这份 Vola 上下文包，并告诉我每项资料来自原文还是 Hub 副本。`
 
 3. **把状态拆成用户能理解的几项**
 
@@ -103,7 +219,7 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 8. **保留高级入口，但视觉降级**
 
-   GitHub Backup、外部备份、Skill 转换、Codex Console、MCP Gateway 等能力仍保留，但首次使用优先完成连接和测试。
+   GitHub Backup、外部备份、Skill 转换、Codex Console、MCP Gateway 等能力仍保留，但首次使用优先完成一份私有资料的资产化和设备可用性确认。
 
 9. **用角色化资料包帮助起步**
 
@@ -117,15 +233,15 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 1. **默认从一个入口开始**
 
-   Basic Memory、gaal 这类产品的可理解性来自“一个目录”或“一个配置”。Vola 现在能力更完整，但首页和接入页会让用户同时看到 AI 连接、资料导入、备份、Demo、沙盒、连接状态等多条路线。首次使用应只推荐一个动作：连接第一个 AI 工具。
+   Basic Memory、gaal 这类产品的可理解性来自“一个目录”或“一个配置”。Vola 现在能力更完整，但首页会让用户同时看到 AI 连接、资料导入、备份、Demo、沙盒和设备状态等多条路线。首次使用只推荐一个动作：添加一份不适合进入 Git 的资料，并选择 `仅本机`、`我的设备` 或 `团队共享`。
 
-2. **把连接后的第一句话写出来**
+2. **把资产可用后的第一句话写出来**
 
-   Memory 和 MCP 项目经常用一个可复制的命令或 prompt 建立信心。Vola 也应该在接入页给出连接后可直接发送的一句话，例如“请读取我的 Vola profile，并总结我的工作偏好”。用户不用理解所有数据模型，也能马上知道是否接通。
+   Memory 和 MCP 项目经常用一个可复制的命令或 prompt 建立信心。Vola 应在资料形成 portable copy 并连接 Agent 后给出可直接发送的一句话，例如“请读取这份 Vola 上下文包，并告诉我每项资料来自原文还是 Hub 副本”。用户不用先理解所有数据模型，也能确认来源链是否真实可用。
 
 3. **把高级能力延后**
 
-   示例数据、网页沙盒、备份、团队共享、Codex Console 都有价值，但不应该在首次连接之前争抢注意力。首屏只回答三件事：连接哪个工具、复制什么、发哪句话测试。
+   示例数据、网页沙盒、备份、团队共享、Codex Console 都有价值，但不应该在第一份资产可用之前争抢注意力。首屏只回答三件事：添加什么、在哪些设备使用、当前读取的是原文还是 Hub 副本。
 
 4. **强调数据所有权，而不是工具数量**
 
@@ -133,7 +249,7 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 5. **把 Vola 当数据层，不当执行平台**
 
-   OpenHands、Cline、Roo Code、Hermes Studio 已经覆盖“让 agent 执行任务”。Vola 首页不宜像控制台总览那样把所有模块摊开，更应该让用户感受到：先把常用 AI 工具接进来，它们之后共享同一份长期上下文。
+   OpenHands、Cline、Roo Code、Hermes Studio 已经覆盖“让 agent 执行任务”。Vola 首页不宜像控制台总览那样把所有模块摊开，更应该让用户感受到：先把私有 Agent 资产放到可追溯、可恢复的位置，再安全交给已经在使用的本机 Agent。
 
 ## 应避免的方向
 
@@ -141,22 +257,22 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 - 不把 MCP gateway 当唯一卖点；
 - 不在首次进入时同时展示所有功能入口；
 - 不让 Demo 数据和沙盒压过真实连接路径；
-- 不用“导入资料”和“设置备份”与“连接第一个 AI 工具”并列竞争。
+- 不用“添加资料”“连接 Agent”“设置备份”三个主操作并列竞争；首次只突出添加一份资产。
 
 ## 对当前项目的优化建议
 
 ### 首页
 
-- 首屏标题从“三件事”改为“连接第一个 AI 工具，共享长期上下文”；
-- 主操作只保留一个：进入 MCP 接入页；
-- 导入资料、备份同步变成次级链接；
-- 常用连接里只强提示推荐入口，其他工具保留但视觉降级；
-- 状态区保留 AI 工具、Hub 资料、工作模式三项，作为背景信息，不再推动用户同时处理三件事。
+- 首屏标题围绕“不进入 Git 的 Agent 资料如何在多台电脑安全使用”；
+- 主操作只保留一个：添加资料或选择项目来源；
+- 连接 Agent、备份和团队共享在 portable copy 建立后出现；
+- 状态区优先显示当前设备、Hub 副本和其他设备是否可用；
+- 已有资产的用户进入 Mission Orbit，通过任务选择资料并交给 Agent。
 
 ### 接入页
 
-- 默认推荐 Claude，因为路径短、用户更容易理解 MCP Connector；
-- ChatGPT、Cursor、Windsurf 放进“其他工具”区域；
+- 默认推荐 Codex，Claude Code 为第二入口；
+- Cursor 和 Gemini CLI 明确标成预览 / 导出路径，不暗示全部自动写入；
 - 复制 URL / 配置和测试 prompt 仍保留三步，但每步文案更短；
 - Demo 数据和网页沙盒移到页面下方的可展开区域；
 - 连接状态以轻量提示呈现，不再占用大块视觉空间。
@@ -165,9 +281,9 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 
 建议持续使用这类句子：
 
-- “把多个 AI 工具接到同一份个人长期上下文。”
-- “Profile、memory、projects、skills 和 vault 权限由用户管理。”
-- “Vola 不是替你执行任务的 agent，它是 agent 共用的数据层。”
+- “把不适合进入 Git 的私有 Agent 资料安全带到多台电脑。”
+- “原文、Hub 副本、设备安装位置和凭证边界都看得见。”
+- “Vola 不替你执行任务，它把可信上下文交给 Codex、Claude Code 等本机 Agent。”
 
 不建议继续把首屏写成：
 
@@ -175,14 +291,14 @@ Vola 更适合被理解为个人 Agent 数据 Hub：
 - “完成下面三步，再进入高级配置。”
 - “连接、导入、备份同等重要。”
 
-## 本次前端调整范围
+## 后续前端调整建议
 
-本次代码调整只处理首次体验：
+优先处理首次资产流程和 Mission Orbit 验证：
 
-- 首页首屏文案和主操作；
-- 首页常用连接的推荐状态；
-- MCP 接入页的默认路径、其他工具入口、复制提示和测试提示词；
-- Demo 数据与沙盒位置。
+- 首页的单一“添加资产”入口；
+- 资料来源、同步范围和设备可用性；
+- 上下文包预览、目标 Agent 和人工确认；
+- Mission Orbit 作为总览工作台，而不是替换所有管理页面。
 
 不在本次改动中处理：
 

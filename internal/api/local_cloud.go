@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/agi-bar/vola/internal/models"
 	"github.com/agi-bar/vola/internal/runtimecfg"
+	"github.com/google/uuid"
 )
 
 const localCloudProfileName = "official"
@@ -49,9 +52,22 @@ type localCloudPushResponse struct {
 }
 
 type localCloudPullResponse struct {
-	Status       localCloudStatusResponse   `json:"status"`
-	BundleStats  models.BundleStats         `json:"bundle_stats"`
-	ImportResult *models.BundleImportResult `json:"import_result,omitempty"`
+	Status           localCloudStatusResponse      `json:"status"`
+	BundleStats      models.BundleStats            `json:"bundle_stats"`
+	ImportResult     *models.BundleImportResult    `json:"import_result,omitempty"`
+	LocalOnlySkipped localAssetPolicyFilterSummary `json:"local_only_skipped"`
+}
+
+type localCloudPullPreviewResponse struct {
+	Status           localCloudStatusResponse      `json:"status"`
+	BundleStats      models.BundleStats            `json:"bundle_stats"`
+	Preview          *models.BundlePreviewResult   `json:"preview"`
+	LocalOnlySkipped localAssetPolicyFilterSummary `json:"local_only_skipped"`
+}
+
+type localCloudPullRequest struct {
+	Confirmed           bool   `json:"confirmed"`
+	ExpectedFingerprint string `json:"expected_fingerprint"`
 }
 
 type localCloudClient struct {
@@ -68,6 +84,8 @@ func (s *Server) handleLocalCloudStatus(w http.ResponseWriter, r *http.Request) 
 	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	status, err := s.localCloudStatus(r.Context(), true)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
@@ -84,6 +102,8 @@ func (s *Server) handleLocalCloudLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	var req models.LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
@@ -115,6 +135,8 @@ func (s *Server) handleLocalCloudRegister(w http.ResponseWriter, r *http.Request
 	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	var req models.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
@@ -146,6 +168,8 @@ func (s *Server) handleLocalCloudDisconnect(w http.ResponseWriter, r *http.Reque
 	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	configPath, cfg, err := runtimecfg.LoadConfig("")
 	if err != nil {
 		respondInternalError(w, err)
@@ -157,6 +181,10 @@ func (s *Server) handleLocalCloudDisconnect(w http.ResponseWriter, r *http.Reque
 		cfg.CurrentProfile = ""
 	}
 	if err := runtimecfg.SaveConfig(configPath, cfg); err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	if err := disableLocalCloudBackgroundSync(); err != nil {
 		respondInternalError(w, err)
 		return
 	}
@@ -175,6 +203,8 @@ func (s *Server) handleLocalCloudPush(w http.ResponseWriter, r *http.Request) {
 		respondNotConfigured(w, "sync service")
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	userID, ok := userIDFromCtx(r.Context())
 	if !ok {
 		respondUnauthorized(w)
@@ -189,9 +219,34 @@ func (s *Server) handleLocalCloudPush(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "official cloud account is not connected")
 		return
 	}
+	if err := s.prepareLocalMCPDeviceConfigForSync(r.Context(), userID); err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "prepare portable MCP definitions: "+err.Error())
+		return
+	}
+	currentDevice, err := s.recordLocalDeviceEvent(r.Context(), userID, "heartbeat", "")
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "update local device record: "+err.Error())
+		return
+	}
 	bundle, err := s.SyncService.ExportBundleJSON(r.Context(), userID, models.BundleFilters{})
 	if err != nil {
 		respondInternalError(w, err)
+		return
+	}
+	policies, err := s.readLocalAssetPolicies(r.Context(), userID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "read local asset policies: "+err.Error())
+		return
+	}
+	addLocalOnlyDeletionsToBundle(bundle, policies)
+	applyLocalAssetPoliciesToBundle(bundle, policies)
+	deviceManifest, err := buildLocalDeviceAssetManifest(bundle, currentDevice)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "build device asset manifest: "+err.Error())
+		return
+	}
+	if err := addLocalDeviceAssetManifestToBundle(bundle, deviceManifest); err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "add device asset manifest: "+err.Error())
 		return
 	}
 	startUsed := storageUsedFromStatus(status)
@@ -221,11 +276,21 @@ func (s *Server) handleLocalCloudPush(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadGateway, ErrCodeBadRequest, err.Error())
 		return
 	}
+	deviceWarning := ""
+	if _, err := s.recordLocalDeviceEvent(r.Context(), userID, "push", ""); err != nil {
+		deviceWarning = "云端上传完成，但本机设备记录更新失败：" + err.Error()
+	} else if err := s.writeLocalDeviceAssetManifest(r.Context(), userID, deviceManifest); err != nil {
+		deviceWarning = "云端上传完成，但本机资产回执更新失败：" + err.Error()
+	}
+	if err := markLocalCloudBackgroundCurrent(bundle); err != nil && deviceWarning == "" {
+		deviceWarning = "云端上传完成，但后台同步状态更新失败：" + err.Error()
+	}
 	respondOK(w, localCloudPushResponse{
 		Status:       status,
 		BundleStats:  bundle.Stats,
 		ImportResult: imported,
 		Confirmed:    true,
+		Warning:      deviceWarning,
 	})
 }
 
@@ -241,23 +306,29 @@ func (s *Server) handleLocalCloudPull(w http.ResponseWriter, r *http.Request) {
 		respondNotConfigured(w, "sync service")
 		return
 	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
 	userID, ok := userIDFromCtx(r.Context())
 	if !ok {
 		respondUnauthorized(w)
 		return
 	}
-	status, profile, err := s.localCloudStatusWithProfile(r.Context(), true)
+	var req localCloudPullRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
+		return
+	}
+	if !req.Confirmed || strings.TrimSpace(req.ExpectedFingerprint) == "" {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "preview and confirmation are required before cloud data can be imported")
+		return
+	}
+	status, bundle, localOnlySkipped, fingerprint, _, err := s.prepareLocalCloudPull(r.Context(), userID)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		return
 	}
-	if !status.Connected {
-		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "official cloud account is not connected")
-		return
-	}
-	bundle, err := newLocalCloudClient(status.APIBase, profile.Token).exportBundle(r.Context())
-	if err != nil {
-		respondError(w, http.StatusBadGateway, ErrCodeBadRequest, err.Error())
+	if fingerprint != strings.TrimSpace(req.ExpectedFingerprint) {
+		respondError(w, http.StatusConflict, ErrCodeConflict, "cloud data changed after preview; refresh the preview before importing")
 		return
 	}
 	imported, err := s.SyncService.ImportBundleJSON(r.Context(), userID, *bundle)
@@ -270,11 +341,114 @@ func (s *Server) handleLocalCloudPull(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadGateway, ErrCodeBadRequest, err.Error())
 		return
 	}
+	currentDevice, err := s.recordLocalDeviceEvent(r.Context(), userID, "pull", "")
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "cloud data was imported but the local device record could not be updated: "+err.Error())
+		return
+	}
+	deviceManifest, err := buildLocalDeviceAssetManifest(bundle, currentDevice)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "cloud data was imported but the device asset manifest could not be built: "+err.Error())
+		return
+	}
+	if err := s.writeLocalDeviceAssetManifest(r.Context(), userID, deviceManifest); err != nil {
+		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "cloud data was imported but the device asset manifest could not be updated: "+err.Error())
+		return
+	}
+	if err := markLocalCloudBackgroundCurrent(bundle); err != nil {
+		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "cloud data was imported but the background sync status could not be updated: "+err.Error())
+		return
+	}
 	respondOKWithLocalGitSync(w, localCloudPullResponse{
-		Status:       status,
-		BundleStats:  bundle.Stats,
-		ImportResult: imported,
+		Status:           status,
+		BundleStats:      bundle.Stats,
+		ImportResult:     imported,
+		LocalOnlySkipped: localOnlySkipped,
 	}, s.syncLocalGitMirror(r.Context(), userID))
+}
+
+func (s *Server) handleLocalCloudPullPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.isLocalMode() {
+		respondError(w, http.StatusNotImplemented, ErrCodeUnsupported, "local cloud account is only available in desktop local mode")
+		return
+	}
+	if !s.agentCheckAuth(w, r, models.TrustLevelFull, models.ScopeAdmin) {
+		return
+	}
+	if s.SyncService == nil {
+		respondNotConfigured(w, "sync service")
+		return
+	}
+	s.localCloudSyncMu.Lock()
+	defer s.localCloudSyncMu.Unlock()
+	userID, ok := userIDFromCtx(r.Context())
+	if !ok {
+		respondUnauthorized(w)
+		return
+	}
+	status, bundle, localOnlySkipped, fingerprint, _, err := s.prepareLocalCloudPull(r.Context(), userID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	preview, err := s.SyncService.PreviewBundle(r.Context(), userID, *bundle)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	preview.Fingerprint = fingerprint
+	respondOK(w, localCloudPullPreviewResponse{
+		Status:           status,
+		BundleStats:      bundle.Stats,
+		Preview:          preview,
+		LocalOnlySkipped: localOnlySkipped,
+	})
+}
+
+func (s *Server) prepareLocalCloudPull(ctx context.Context, userID uuid.UUID) (localCloudStatusResponse, *models.Bundle, localAssetPolicyFilterSummary, string, string, error) {
+	status, profile, err := s.localCloudStatusWithProfile(ctx, true)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", err
+	}
+	if !status.Connected {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", fmt.Errorf("official cloud account is not connected")
+	}
+	bundle, cloudRevision, err := newLocalCloudClient(status.APIBase, profile.Token).exportBundle(ctx)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", err
+	}
+	localPolicies, err := s.readLocalAssetPolicies(ctx, userID)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", fmt.Errorf("read local asset policies: %w", err)
+	}
+	incomingPolicies, hasIncomingPolicies, err := localAssetPoliciesFromBundle(bundle)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", fmt.Errorf("read cloud asset policies: %w", err)
+	}
+	effectivePolicies := mergeLocalAssetPolicies(localPolicies, incomingPolicies)
+	localOnlySkipped, err := applyLocalAssetPoliciesToIncomingBundle(bundle, effectivePolicies, hasIncomingPolicies)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", fmt.Errorf("apply cloud asset policies: %w", err)
+	}
+	fingerprint, err := localCloudBundleFingerprint(bundle)
+	if err != nil {
+		return status, nil, localAssetPolicyFilterSummary{}, "", "", fmt.Errorf("fingerprint cloud data: %w", err)
+	}
+	return status, bundle, localOnlySkipped, fingerprint, cloudRevision, nil
+}
+
+func localCloudBundleFingerprint(bundle *models.Bundle) (string, error) {
+	if bundle == nil {
+		return "", fmt.Errorf("bundle is required")
+	}
+	content := *bundle
+	content.CreatedAt = ""
+	data, err := json.Marshal(content)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func storageUsedFromStatus(status localCloudStatusResponse) int64 {
@@ -558,12 +732,29 @@ func (c *localCloudClient) importBundle(ctx context.Context, bundle models.Bundl
 	return &out, nil
 }
 
-func (c *localCloudClient) exportBundle(ctx context.Context) (*models.Bundle, error) {
-	var out models.Bundle
-	if err := c.doJSON(ctx, http.MethodGet, "/agent/export/bundle", nil, &out); err != nil {
+func (c *localCloudClient) importBundleConditional(ctx context.Context, expectedRevision string, bundle models.Bundle) (*models.BundleImportResult, error) {
+	var out models.BundleImportResult
+	payload := conditionalBundleImportRequest{ExpectedRevision: strings.TrimSpace(expectedRevision), Bundle: bundle}
+	if err := c.withTimeout(localCloudImportHTTPTimeout).doJSON(ctx, http.MethodPost, "/agent/import/bundle/conditional", payload, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func (c *localCloudClient) exportBundle(ctx context.Context) (*models.Bundle, string, error) {
+	var out models.Bundle
+	headers, err := c.doJSONWithHeaders(ctx, http.MethodGet, "/agent/export/bundle", nil, &out)
+	if err != nil {
+		return nil, "", err
+	}
+	revision := strings.TrimSpace(headers.Get("X-Vola-Bundle-Revision"))
+	if revision == "" {
+		revision, err = localCloudSyncContentFingerprint(&out)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return &out, revision, nil
 }
 
 func (c *localCloudClient) withTimeout(timeout time.Duration) *localCloudClient {
@@ -573,17 +764,22 @@ func (c *localCloudClient) withTimeout(timeout time.Duration) *localCloudClient 
 }
 
 func (c *localCloudClient) doJSON(ctx context.Context, method string, path string, payload interface{}, out interface{}) error {
+	_, err := c.doJSONWithHeaders(ctx, method, path, payload, out)
+	return err
+}
+
+func (c *localCloudClient) doJSONWithHeaders(ctx context.Context, method string, path string, payload interface{}, out interface{}) (http.Header, error) {
 	var body io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -593,17 +789,17 @@ func (c *localCloudClient) doJSON(ctx context.Context, method string, path strin
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return decodeLocalCloudError(resp.StatusCode, respBody)
+		return resp.Header.Clone(), decodeLocalCloudError(resp.StatusCode, respBody)
 	}
-	return decodeLocalCloudSuccess(respBody, out)
+	return resp.Header.Clone(), decodeLocalCloudSuccess(respBody, out)
 }
 
 func decodeLocalCloudSuccess(body []byte, out interface{}) error {
@@ -627,24 +823,38 @@ func decodeLocalCloudError(status int, body []byte) error {
 	}
 	if err := json.Unmarshal(body, &payload); err == nil {
 		if strings.TrimSpace(payload.Message) != "" {
-			return fmt.Errorf("official cloud returned %d: %s", status, payload.Message)
+			return fmt.Errorf("official cloud returned %d: %s", status, localCloudErrorDetail(status, payload.Message))
 		}
 		if payload.Error != nil {
 			var nested struct {
 				Message string `json:"message"`
 			}
 			if err := json.Unmarshal(payload.Error, &nested); err == nil && strings.TrimSpace(nested.Message) != "" {
-				return fmt.Errorf("official cloud returned %d: %s", status, nested.Message)
+				return fmt.Errorf("official cloud returned %d: %s", status, localCloudErrorDetail(status, nested.Message))
 			}
 			var text string
 			if err := json.Unmarshal(payload.Error, &text); err == nil && strings.TrimSpace(text) != "" {
-				return fmt.Errorf("official cloud returned %d: %s", status, text)
+				return fmt.Errorf("official cloud returned %d: %s", status, localCloudErrorDetail(status, text))
 			}
 		}
 	}
-	text := strings.TrimSpace(string(body))
-	if text == "" {
-		text = http.StatusText(status)
-	}
+	text := localCloudErrorDetail(status, string(body))
 	return fmt.Errorf("official cloud returned %d: %s", status, text)
+}
+
+func localCloudErrorDetail(status int, value string) string {
+	text := strings.TrimSpace(value)
+	lower := strings.ToLower(text)
+	if text == "" || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<html") || strings.Contains(lower, "<body") {
+		if statusText := http.StatusText(status); statusText != "" {
+			return statusText
+		}
+		return "request failed"
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	runes := []rune(text)
+	if len(runes) > 320 {
+		text = string(runes[:320]) + "..."
+	}
+	return text
 }

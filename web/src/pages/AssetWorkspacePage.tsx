@@ -208,24 +208,25 @@ export default function AssetWorkspacePage() {
   }
 
   return (
-    <div className="page asset-workspace-page">
-      <div className="page-header compact-header">
+    <div className="page asset-workspace-page secondary-page">
+      <header className="workspace-page-header secondary-page-header">
         <div>
-          <h2>{tx('资产工作台', 'Assets')}</h2>
-          <p className="page-subtitle">
+          <span className="workspace-page-kicker">Hub</span>
+          <h2>{tx('资产管理', 'Asset management')}</h2>
+          <p>
             {tx(
-              'Vola 的核心不是另一个 AI 客户端，而是把 Skill、MCP、短格式知识包和团队沉淀放进同一个 Hub。',
-              'Vola is not another AI client. It keeps skills, MCP, short knowledge packs, and team material in one hub.',
+              '查看资产归属、本机可用状态和需要继续处理的事项。',
+              'Review asset ownership, local availability, and work that still needs attention.',
             )}
           </p>
         </div>
-        <div className="page-actions">
+        <div className="workspace-page-actions">
           <Link className="btn" to="/team">{tx('打开团队资产', 'Open team assets')}</Link>
           <Link className="btn btn-primary" to={tab === 'mcp' ? '/mcp-hub' : '/skills'}>
             {tab === 'mcp' ? tx('进入 MCP 详情', 'Open MCP details') : tx('进入 Skill 详情', 'Open skill details')}
           </Link>
         </div>
-      </div>
+      </header>
 
       <section className="asset-focus-strip" aria-label={tx('资产状态', 'Asset status')}>
         <div className="asset-focus-item">
@@ -246,16 +247,16 @@ export default function AssetWorkspacePage() {
         <div className="asset-focus-item">
           <span>{tx('项目文档', 'Project docs')}</span>
           <strong>{stats.projects}</strong>
-          <small>{tx('可继续沉淀', 'ready to compile')}</small>
+          <small>{tx('已纳入 Hub', 'stored in hub')}</small>
         </div>
       </section>
 
       <section className="agent-asset-action-board" aria-label={tx('资产行动队列', 'Asset action queue')}>
         <div className="agent-asset-action-board-head">
           <div>
-            <span>{tx('待处理', 'Pending')}</span>
-            <h3>{tx('资产操作', 'Asset actions')}</h3>
-            <p>{tx('常用入口和需要处理的项目。', 'Common actions and items that need attention.')}</p>
+            <span>{tx('工作队列', 'Work queue')}</span>
+            <h3>{tx('接下来做什么', 'What to do next')}</h3>
+            <p>{tx('按保存、同步和使用顺序处理资产。', 'Work through assets in save, sync, and use order.')}</p>
           </div>
           <Link className="btn btn-sm" to="/skills?tab=learning">{tx('查看学习页', 'Open learning')}</Link>
         </div>
@@ -310,19 +311,19 @@ export default function AssetWorkspacePage() {
               </div>
             </section>
 
-            <section className="materials-panel asset-panel">
-              <div className="materials-panel-head">
-                <div>
-                  <h3>{tx('为什么这是 Vola 的核心', 'Why this is a Vola core')}</h3>
-                  <p>{tx('市面上很多产品负责“让 AI 动起来”，Vola 更重要的是把你反复验证过的方法收好、共享好、同步好。', 'Many tools focus on making AI act. Vola focuses on storing, sharing, and syncing the methods you have already verified.')}</p>
-                </div>
-              </div>
+            <details className="secondary-inline-disclosure asset-guidance">
+              <summary>
+                <span>
+                  <strong>{tx('Skill 使用规则', 'Skill usage rules')}</strong>
+                  <small>{tx('查看归属、维护和同步边界', 'Review ownership, maintenance, and sync boundaries')}</small>
+                </span>
+              </summary>
               <div className="asset-compact-note-list">
                 <span>{tx('Skill 不是素材卡片，而是可执行的方法。', 'A skill is not content, it is executable operating knowledge.')}</span>
                 <span>{tx('团队共享的价值，不在于数量，而在于谁维护、谁在用、是否已同步。', 'Team value comes from ownership, adoption, and sync state, not quantity.')}</span>
                 <span>{tx('每个 Skill 都要能回答：什么时候用、为什么用、交给哪个 AI 工具。', 'Every skill should say when to use it, why, and which AI tool should receive it.')}</span>
               </div>
-            </section>
+            </details>
           </div>
         ) : null}
 
@@ -357,19 +358,19 @@ export default function AssetWorkspacePage() {
               </div>
             </section>
 
-            <section className="materials-panel asset-panel">
-              <div className="materials-panel-head">
-                <div>
-                  <h3>{tx('同步边界', 'Sync boundary')}</h3>
-                  <p>{tx('MCP 最容易让人糊涂的不是配置语法，而是边界。Vola 应该把边界讲短、讲清楚。', 'The confusing part of MCP is not syntax, it is boundary. Vola should keep that boundary short and explicit.')}</p>
-                </div>
-              </div>
+            <details className="secondary-inline-disclosure asset-guidance">
+              <summary>
+                <span>
+                  <strong>{tx('MCP 同步边界', 'MCP sync boundaries')}</strong>
+                  <small>{tx('查看归属、本机写入和共享范围', 'Review ownership, local writes, and sharing scope')}</small>
+                </span>
+              </summary>
               <div className="asset-compact-note-list">
                 <span>{tx('这个 MCP 存在个人空间、团队空间，还是第三方服务。', 'Show whether an MCP lives in personal space, team space, or a third-party service.')}</span>
                 <span>{tx('这个连接会不会写入本机配置，还是只生成导出说明。', 'Show whether a connection writes local config or only exports guidance.')}</span>
                 <span>{tx('这个 MCP 是否能公开分享，还是只能团队内部使用。', 'Show whether it can be publicly shared or stays team-only.')}</span>
               </div>
-            </section>
+            </details>
           </div>
         ) : null}
 
@@ -397,13 +398,13 @@ export default function AssetWorkspacePage() {
               </div>
             </section>
 
-            <section className="materials-panel asset-panel">
-              <div className="materials-panel-head">
-                <div>
-                  <h3>{tx('更适合 Vola 的沉淀形式', 'A better Vola format')}</h3>
-                  <p>{tx('Vola 更适合保存“可继续工作的最短上下文”，而不是把每次思考都变成长篇文档。', 'Vola works better when it stores the shortest context that still lets work continue.')}</p>
-                </div>
-              </div>
+            <details className="secondary-inline-disclosure asset-guidance">
+              <summary>
+                <span>
+                  <strong>{tx('模板适用场景', 'When to use these templates')}</strong>
+                  <small>{tx('问题、决策和交接的短格式', 'Short formats for questions, decisions, and handoffs')}</small>
+                </span>
+              </summary>
               <div className="asset-compact-note-list">
                 <span>{tx('问题卡：当前问题、约束、先读哪些资料。', 'Question card: the problem, constraints, and what to read first.')}</span>
                 <span>{tx('决策卡：结论、依据、影响、待验证。', 'Decision card: decision, evidence, impact, and what remains unverified.')}</span>
@@ -413,7 +414,7 @@ export default function AssetWorkspacePage() {
                 <Link className="btn btn-primary" to="/project-docs">{tx('打开项目文档', 'Open project docs')}</Link>
                 <Link className="btn" to="/team">{tx('打开团队资料', 'Open team library')}</Link>
               </div>
-            </section>
+            </details>
           </div>
         ) : null}
       </section>

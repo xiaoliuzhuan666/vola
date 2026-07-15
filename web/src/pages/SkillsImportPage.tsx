@@ -16,6 +16,7 @@ interface SkillsImportRequest {
   token: string
   platform: string
   teamID: string
+  assetScope: SkillAssetScope | ''
   error: 'missing_token' | ''
 }
 
@@ -32,21 +33,28 @@ interface ExternalUploadStatus {
 }
 
 type SkillScope = 'personal' | 'team'
+type SkillAssetScope = 'local_only' | 'personal_devices' | 'team'
 
 const TEAM_SELECTION_KEY = 'vola:selected-team-id'
 const SKILL_SCOPE_KEY = 'vola:skills-scope'
+const SKILL_ASSET_POLICY_PATH = '/projects/private-doc-library/.vola/asset-policies.json'
 
 function parseSkillsImportRequest(search: string): SkillsImportRequest {
   const params = new URLSearchParams(search)
   const token = (params.get('token') || '').trim()
   const platform = (params.get('platform') || 'claude-web').trim() || 'claude-web'
   const teamID = (params.get('team_id') || params.get('team') || '').trim()
+  const rawAssetScope = (params.get('scope') || '').trim()
+  const assetScope: SkillAssetScope | '' = rawAssetScope === 'local_only' || rawAssetScope === 'personal_devices' || rawAssetScope === 'team'
+    ? rawAssetScope
+    : ''
 
   if (!token) {
     return {
       token: '',
       platform,
       teamID,
+      assetScope,
       error: 'missing_token',
     }
   }
@@ -55,6 +63,7 @@ function parseSkillsImportRequest(search: string): SkillsImportRequest {
     token,
     platform,
     teamID,
+    assetScope,
     error: '',
   }
 }
@@ -260,9 +269,10 @@ export default function SkillsImportPage() {
   const [request] = useState<SkillsImportRequest>(() => parseSkillsImportRequest(window.location.search))
   const [hasSessionToken, setHasSessionToken] = useState(() => Boolean(window.localStorage.getItem('token')))
   const [teams, setTeams] = useState<Team[]>([])
-  const [teamsLoading, setTeamsLoading] = useState(false)
+  const [teamsLoading, setTeamsLoading] = useState(() => Boolean(window.localStorage.getItem('token')))
   const [skillScope, setSkillScope] = useState<SkillScope>(() => {
-    if (request.teamID) return 'team'
+    if (request.assetScope === 'team' || request.teamID) return 'team'
+    if (request.assetScope === 'local_only' || request.assetScope === 'personal_devices') return 'personal'
     return window.localStorage.getItem(SKILL_SCOPE_KEY) === 'team' ? 'team' : 'personal'
   })
   const [selectedTeamID, setSelectedTeamID] = useState(() => request.teamID || window.localStorage.getItem(TEAM_SELECTION_KEY) || '')
@@ -286,7 +296,8 @@ export default function SkillsImportPage() {
     : tx('个人空间', 'Personal space')
   const canUploadWithToken = Boolean(request.token && tokenReady)
   const canUploadWithSession = Boolean(!request.token && hasSessionToken)
-  const canUpload = canUploadWithToken || canUploadWithSession
+  const teamTargetReady = skillScope !== 'team' || Boolean(activeTeamID)
+  const canUpload = (canUploadWithToken || canUploadWithSession) && teamTargetReady && !(request.assetScope === 'team' && teamsLoading)
   const canUploadExternalAssets = Boolean(request.token && tokenReady)
   const showUploadActions = Boolean(selectedFile) && (!result || busy)
   const dashboardSkillsHref = activeTeamID ? `/skills?team=${encodeURIComponent(activeTeamID)}` : '/skills'
@@ -316,16 +327,24 @@ export default function SkillsImportPage() {
   useEffect(() => {
     const sessionToken = Boolean(window.localStorage.getItem('token'))
     setHasSessionToken(sessionToken)
-    if (!sessionToken) return
+    if (!sessionToken) {
+      setTeamsLoading(false)
+      return
+    }
+    if (request.assetScope && request.assetScope !== 'team') {
+      setTeamsLoading(false)
+      return
+    }
 
     let cancelled = false
     setTeamsLoading(true)
     void api.getTeams()
       .then((items) => {
         if (cancelled) return
-        setTeams(items)
+        const writableItems = items.filter((team) => team.can_write)
+        setTeams(writableItems)
         const requestedTeamID = request.teamID || selectedTeamID
-        const nextTeam = items.find((team) => teamMatches(team, requestedTeamID)) || (skillScope === 'team' ? items[0] || null : null)
+        const nextTeam = writableItems.find((team) => teamMatches(team, requestedTeamID)) || (skillScope === 'team' ? writableItems[0] || null : null)
         if (nextTeam) {
           setSelectedTeamID(nextTeam.id)
           if (request.teamID || skillScope === 'team') {
@@ -333,7 +352,7 @@ export default function SkillsImportPage() {
             window.localStorage.setItem(SKILL_SCOPE_KEY, 'team')
           }
           window.localStorage.setItem(TEAM_SELECTION_KEY, nextTeam.id)
-        } else if (!request.teamID && skillScope === 'team') {
+        } else if (!request.teamID && request.assetScope !== 'team' && skillScope === 'team') {
           setSkillScope('personal')
           window.localStorage.setItem(SKILL_SCOPE_KEY, 'personal')
         }
@@ -352,7 +371,7 @@ export default function SkillsImportPage() {
     return () => {
       cancelled = true
     }
-  }, [request.teamID, selectedTeamID, skillScope])
+  }, [request.assetScope, request.teamID, selectedTeamID, skillScope])
 
   useEffect(() => {
     if (!request.token) {
@@ -413,6 +432,9 @@ export default function SkillsImportPage() {
   }, [request.token, tx])
 
   const requestError = useMemo(() => {
+    if (request.assetScope === 'team' && !request.teamID && !teamsLoading && teams.length === 0) {
+      return tx('当前没有可写入的团队空间，请返回后改选“我的设备”。', 'No writable team workspace is available. Go back and choose My devices.')
+    }
     if (request.error === 'missing_token' && !hasSessionToken) {
       return tx(
         '请先登录 Vola，或使用 Vola 生成的带 token 上传链接。',
@@ -420,7 +442,7 @@ export default function SkillsImportPage() {
       )
     }
     return ''
-  }, [hasSessionToken, request.error, tx])
+  }, [hasSessionToken, request.assetScope, request.error, request.teamID, teams.length, teamsLoading, tx])
 
   const selectPersonalScope = () => {
     setSkillScope('personal')
@@ -459,6 +481,40 @@ export default function SkillsImportPage() {
     setExternalUploads({})
   }
 
+  const persistImportedSkillScope = async (uploaded: ImportResult, scope: SkillAssetScope) => {
+    const names = Array.from(new Set([
+      ...(uploaded.skills || []),
+      ...(uploaded.skill_manifests || []).map((manifest) => manifest.skill_name),
+    ].map((value) => String(value || '').replace(/^\/?skills\//, '').split('/')[0]).filter(Boolean)))
+    if (!names.length) return
+    let policyNode: { content?: string; checksum?: string } | null = null
+    try {
+      policyNode = await api.getTree(SKILL_ASSET_POLICY_PATH)
+    } catch (err: any) {
+      const detail = String(err?.message || err || '')
+      if (err?.status !== 404 && !/not found|不存在/i.test(detail)) throw err
+    }
+    const parsed = JSON.parse(policyNode?.content || '{}')
+    const policies = parsed?.policies && typeof parsed.policies === 'object' && !Array.isArray(parsed.policies)
+      ? parsed.policies as Record<string, SkillAssetScope>
+      : {}
+    names.forEach((name) => {
+      policies[`skill:/skills/${name}`] = scope
+    })
+    await api.writeTree(SKILL_ASSET_POLICY_PATH, {
+      content: `${JSON.stringify({ version: 'vola.asset-policies/v1', policies }, null, 2)}\n`,
+      mimeType: 'application/json',
+      expectedChecksum: policyNode?.checksum,
+      metadata: {
+        source: 'vola-skill-import',
+        asset_type: 'sync_policy',
+        sync_channel: 'vola-cloud',
+        exclude_from_git: true,
+        portable_copy: true,
+      },
+    })
+  }
+
   const handleUpload = async () => {
     if (!selectedFile || !canUpload || busy) return
 
@@ -476,6 +532,20 @@ export default function SkillsImportPage() {
         setProgress(100)
       }
       setResult(uploaded)
+      if (request.assetScope && request.assetScope !== 'team' && skillScope === 'personal') {
+        try {
+          await persistImportedSkillScope(uploaded, request.assetScope)
+          window.sessionStorage.removeItem('vola.pending-sync-scope')
+        } catch (scopeError: any) {
+          console.error('Failed to persist imported Skill scope', scopeError)
+          setError(tx(
+            'Skill 已导入，但同步范围记录失败；请回到 Skills 页面重新选择范围。',
+            'The Skills were imported, but their sync scope could not be recorded. Choose it again from Skills.',
+          ))
+        }
+      } else if (request.assetScope === 'team' && skillScope === 'team') {
+        window.sessionStorage.removeItem('vola.pending-sync-scope')
+      }
       if (inputRef.current) {
         inputRef.current.value = ''
       }
@@ -567,10 +637,17 @@ export default function SkillsImportPage() {
             <span>{tx('来源平台', 'Platform')}</span>
             <strong>{request.platform}</strong>
           </div>
+          {request.assetScope ? (
+            <div className="sync-login-summary-row">
+              <span>{tx('同步范围', 'Sync scope')}</span>
+              <strong>{request.assetScope === 'local_only' ? tx('仅本机', 'This device') : request.assetScope === 'team' ? tx('团队共享', 'Team') : tx('我的设备', 'My devices')}</strong>
+            </div>
+          ) : null}
         </div>
 
+        {!request.assetScope || skillScope === 'team' ? (
         <div className="skill-scope-control skills-upload-scope-control">
-          <div className="materials-toggle-group" role="tablist" aria-label={tx('上传目标', 'Upload target')}>
+          {!request.assetScope ? <div className="materials-toggle-group" role="tablist" aria-label={tx('上传目标', 'Upload target')}>
             <button
               type="button"
               className={`materials-toggle-item ${skillScope === 'personal' ? 'is-active' : ''}`}
@@ -586,7 +663,7 @@ export default function SkillsImportPage() {
             >
               {tx('团队', 'Team')}
             </button>
-          </div>
+          </div> : null}
           {skillScope === 'team' && teams.length > 0 ? (
             <CustomSelect
               value={selectedTeam?.id || ''}
@@ -600,6 +677,7 @@ export default function SkillsImportPage() {
           ) : null}
           {teamsLoading ? <span className="materials-tile-pill skill-scope-pill">{tx('读取团队...', 'Loading teams...')}</span> : null}
         </div>
+        ) : null}
 
         {(requestError || tokenError || error) && (
           <div className="alert alert-error">

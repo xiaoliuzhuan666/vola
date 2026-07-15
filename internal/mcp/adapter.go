@@ -132,6 +132,7 @@ type MCPServer struct {
 	Import       *services.ImportService
 	Token        *services.TokenService
 	Team         *services.TeamService
+	LocalContext *services.LocalContextService
 	LocalGitSync *localgitsync.Service
 	Gateway      *MCPGateway
 }
@@ -232,6 +233,10 @@ func (s *MCPServer) HandleJSONRPC(req JSONRPCRequest) JSONRPCResponse {
 
 	switch req.Method {
 	case "initialize":
+		instructions := fmt.Sprintf("Start by reading vola://skills/vola/SKILL.md or calling read_skill with name=vola. For import, export, restore, migration, connector work, or any skills migration, read vola://skills/portability/<platform>/SKILL.md first or call read_skill with name=portability/<platform> before choosing import_skill, import_skills_archive, or prepare_skills_upload. If no platform-specific manual exists, read vola://skills/portability/general/SKILL.md or call read_skill with name=portability/general. Use import_skill only for one complete text/code skill directory; do not use it for all-skills requests, workspace zips, multi-skill batches, or SKILL.md-only shortcuts. For Claude Web skills zips, stat the zip first: if it is over %s (%d bytes) or size is unknown, do not read or base64 it into MCP args, do not cat base64(zip), and do not emit long archive strings into the conversation; call prepare_skills_upload instead. After prepare_skills_upload, POST the returned connectivity_probe_url first. If it returns 200, use curl_example to upload directly from the sandbox. If the POST fails in Claude Web, ask the user to add the Vola domain to Settings -> Capabilities -> Code execution and file creation -> Additional allowed domains, then retry. If the user has already added it and the probe still fails in the current Claude Web conversation, explain that Claude Web may require a new conversation before the setting takes effect; ask the user to start a new conversation and retry, or fall back to browser_upload_url or manual curl. Use import_skills_archive only for archives already known to be small enough for one tool call. Reserve write_file for single-file patching. Use list_skills to discover available manuals, and use read_file on /skills/... if your client prefers virtual file paths. Current public agent surface focuses on profile, memory, projects, skills, tree, and sync.", claudeWebInlineArchiveMaxZipLabel, claudeWebInlineArchiveMaxZipBytes)
+		if s.LocalContext != nil {
+			instructions += " On Vola Desktop, use search_local_context first and read_local_context_snippets second to read only user-authorized indexed Markdown with source paths and line ranges."
+		}
 		resp.Result = map[string]interface{}{
 			"protocolVersion": "2024-11-05",
 			"capabilities": map[string]interface{}{
@@ -241,7 +246,7 @@ func (s *MCPServer) HandleJSONRPC(req JSONRPCRequest) JSONRPCResponse {
 			"serverInfo": map[string]interface{}{
 				"name":         "vola",
 				"version":      "1.0.0",
-				"instructions": fmt.Sprintf("Start by reading vola://skills/vola/SKILL.md or calling read_skill with name=vola. For import, export, restore, migration, connector work, or any skills migration, read vola://skills/portability/<platform>/SKILL.md first or call read_skill with name=portability/<platform> before choosing import_skill, import_skills_archive, or prepare_skills_upload. If no platform-specific manual exists, read vola://skills/portability/general/SKILL.md or call read_skill with name=portability/general. Use import_skill only for one complete text/code skill directory; do not use it for all-skills requests, workspace zips, multi-skill batches, or SKILL.md-only shortcuts. For Claude Web skills zips, stat the zip first: if it is over %s (%d bytes) or size is unknown, do not read or base64 it into MCP args, do not cat base64(zip), and do not emit long archive strings into the conversation; call prepare_skills_upload instead. After prepare_skills_upload, POST the returned connectivity_probe_url first. If it returns 200, use curl_example to upload directly from the sandbox. If the POST fails in Claude Web, ask the user to add the Vola domain to Settings -> Capabilities -> Code execution and file creation -> Additional allowed domains, then retry. If the user has already added it and the probe still fails in the current Claude Web conversation, explain that Claude Web may require a new conversation before the setting takes effect; ask the user to start a new conversation and retry, or fall back to browser_upload_url or manual curl. Use import_skills_archive only for archives already known to be small enough for one tool call. Reserve write_file for single-file patching. Use list_skills to discover available manuals, and use read_file on /skills/... if your client prefers virtual file paths. Current public agent surface focuses on profile, memory, projects, skills, tree, and sync.", claudeWebInlineArchiveMaxZipLabel, claudeWebInlineArchiveMaxZipBytes),
+				"instructions": instructions,
 			},
 		}
 	case "notifications/initialized":
@@ -330,6 +335,25 @@ func (s *MCPServer) getTools() []MCPTool {
 				"team":       prop("string", "团队 slug（data_scope=team 时可替代 team_id）"),
 				"team_scope": prop("string", "团队内搜索范围: all, skills, team (默认 all)"),
 			}, "query"),
+		},
+		{
+			Name:        "search_local_context",
+			Description: "搜索当前电脑上由用户授权并完成索引的 Markdown。返回原始路径、项目、摘要片段和来源信息；不会扫描未登记目录",
+			InputSchema: jsonSchema(map[string]interface{}{
+				"query":    prop("string", "关键词或问题描述"),
+				"limit":    prop("integer", "返回数量，默认 10，最大 50"),
+				"project":  prop("string", "按项目名称或项目路径过滤（可选）"),
+				"category": prop("string", "按资料分类过滤（可选）"),
+			}, "query"),
+		},
+		{
+			Name:        "read_local_context_snippets",
+			Description: "读取本机索引中指定 Markdown 的有限片段。只允许已索引路径，返回原始路径、起止行号、截断状态和来源模式",
+			InputSchema: jsonSchema(map[string]interface{}{
+				"paths":     propArray("string", "search_local_context 返回的原始路径，最多 24 条"),
+				"query":     prop("string", "用于定位片段的关键词或问题（可选）"),
+				"max_chars": prop("integer", "每条片段字符上限，默认 1200，最大 4000"),
+			}, "paths"),
 		},
 		{
 			Name:        "list_teams",
@@ -514,6 +538,7 @@ func (s *MCPServer) supportsTool(name string) bool {
 	case "read_profile", "update_profile", "search_memory", "list_projects", "create_project",
 		"get_project", "log_action", "list_directory", "read_file", "write_file",
 		"list_secrets", "read_secret", "list_skills", "read_skill", "list_teams", "get_stats", "save_memory",
+		"search_local_context", "read_local_context_snippets",
 		"import_skill", "import_skills_archive", "create_sync_token", "prepare_skills_upload", "import_claude_memory":
 	default:
 		return false
@@ -523,6 +548,8 @@ func (s *MCPServer) supportsTool(name string) bool {
 		return s.Memory != nil
 	case "search_memory", "list_directory", "read_file", "write_file", "list_skills", "read_skill":
 		return s.FileTree != nil
+	case "search_local_context", "read_local_context_snippets":
+		return s.LocalContext != nil
 	case "list_projects", "create_project", "get_project", "log_action":
 		return s.Project != nil
 	case "list_teams":
@@ -542,25 +569,27 @@ func (s *MCPServer) supportsTool(name string) bool {
 
 func (s *MCPServer) toolAllowed(name string) bool {
 	scopeMap := map[string]string{
-		"read_profile":          models.ScopeReadProfile,
-		"update_profile":        models.ScopeWriteProfile,
-		"search_memory":         models.ScopeReadMemory,
-		"list_projects":         models.ScopeReadProjects,
-		"create_project":        models.ScopeWriteProjects,
-		"get_project":           models.ScopeReadProjects,
-		"log_action":            models.ScopeWriteProjects,
-		"list_directory":        models.ScopeReadTree,
-		"read_file":             models.ScopeReadTree,
-		"write_file":            models.ScopeWriteTree,
-		"list_secrets":          models.ScopeReadVault,
-		"read_secret":           models.ScopeReadVault,
-		"list_skills":           models.ScopeReadSkills,
-		"read_skill":            models.ScopeReadSkills,
-		"list_teams":            models.ScopeReadTree,
-		"get_stats":             models.ScopeReadProfile,
-		"save_memory":           models.ScopeWriteMemory,
-		"import_skill":          models.ScopeWriteSkills,
-		"import_skills_archive": models.ScopeWriteSkills,
+		"read_profile":                models.ScopeReadProfile,
+		"update_profile":              models.ScopeWriteProfile,
+		"search_memory":               models.ScopeReadMemory,
+		"search_local_context":        models.ScopeReadTree,
+		"read_local_context_snippets": models.ScopeReadTree,
+		"list_projects":               models.ScopeReadProjects,
+		"create_project":              models.ScopeWriteProjects,
+		"get_project":                 models.ScopeReadProjects,
+		"log_action":                  models.ScopeWriteProjects,
+		"list_directory":              models.ScopeReadTree,
+		"read_file":                   models.ScopeReadTree,
+		"write_file":                  models.ScopeWriteTree,
+		"list_secrets":                models.ScopeReadVault,
+		"read_secret":                 models.ScopeReadVault,
+		"list_skills":                 models.ScopeReadSkills,
+		"read_skill":                  models.ScopeReadSkills,
+		"list_teams":                  models.ScopeReadTree,
+		"get_stats":                   models.ScopeReadProfile,
+		"save_memory":                 models.ScopeWriteMemory,
+		"import_skill":                models.ScopeWriteSkills,
+		"import_skills_archive":       models.ScopeWriteSkills,
 	}
 	required, ok := scopeMap[name]
 	if !ok {
@@ -683,6 +712,50 @@ func (s *MCPServer) callTool(params ToolCallParams) (string, bool) {
 		}
 		result, _ := json.MarshalIndent(results, "", "  ")
 		return string(result), false
+
+	case "search_local_context":
+		query, _ := args["query"].(string)
+		query = strings.TrimSpace(query)
+		if query == "" {
+			return "error: query is required", true
+		}
+		results, taskID, err := s.LocalContext.Search(ctx, services.LocalContextSearchRequest{
+			Query:    query,
+			Limit:    mcpIntegerArg(args, "limit", services.DefaultLocalContextSearchLimit),
+			Project:  firstMCPStringArg(args, "project"),
+			Category: firstMCPStringArg(args, "category"),
+		})
+		if err != nil {
+			return fmt.Sprintf("error searching local context: %v", err), true
+		}
+		payload, _ := json.MarshalIndent(map[string]interface{}{
+			"version":     services.LocalContextFTSVersion,
+			"task_id":     taskID,
+			"query":       query,
+			"source_mode": "device_local_fts",
+			"results":     results,
+		}, "", "  ")
+		return string(payload), false
+
+	case "read_local_context_snippets":
+		paths := toStringSlice(args["paths"])
+		if len(paths) == 0 {
+			return "error: paths must contain at least one indexed Markdown path", true
+		}
+		query, _ := args["query"].(string)
+		snippets, warnings := s.LocalContext.ReadSnippets(
+			ctx,
+			paths,
+			query,
+			mcpIntegerArg(args, "max_chars", services.DefaultLocalContextSnippetChars),
+		)
+		payload, _ := json.MarshalIndent(map[string]interface{}{
+			"version":  "vola.local_context_read_snippets/v1",
+			"query":    strings.TrimSpace(query),
+			"snippets": snippets,
+			"warnings": warnings,
+		}, "", "  ")
+		return string(payload), false
 
 	case "list_teams":
 		teams, err := s.Team.ListForUser(ctx, s.UserID)
@@ -1096,6 +1169,7 @@ func (s *MCPServer) isKnownTool(name string) bool {
 	case "read_profile", "update_profile", "search_memory", "list_projects", "create_project",
 		"get_project", "log_action", "list_directory", "read_file", "write_file",
 		"list_secrets", "read_secret", "list_skills", "read_skill", "list_teams", "get_stats", "save_memory",
+		"search_local_context", "read_local_context_snippets",
 		"import_skill", "import_skills_archive", "create_sync_token", "prepare_skills_upload", "import_claude_memory":
 		return true
 	default:
@@ -1246,6 +1320,9 @@ func toStringSlice(v interface{}) []string {
 	if v == nil {
 		return nil
 	}
+	if values, ok := v.([]string); ok {
+		return append([]string{}, values...)
+	}
 	arr, ok := v.([]interface{})
 	if !ok {
 		return nil
@@ -1257,4 +1334,23 @@ func toStringSlice(v interface{}) []string {
 		}
 	}
 	return out
+}
+
+func mcpIntegerArg(args map[string]interface{}, key string, fallback int) int {
+	value, ok := args[key]
+	if !ok {
+		return fallback
+	}
+	switch typed := value.(type) {
+	case float64:
+		return int(typed)
+	case float32:
+		return int(typed)
+	case int:
+		return typed
+	case int64:
+		return int(typed)
+	default:
+		return fallback
+	}
 }

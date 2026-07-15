@@ -531,35 +531,34 @@ export default function TeamLibraryPage() {
     + teamLocalSyncTotal.conflict
     + teamLocalSyncTotal.blocked
     + teamLocalSyncTotal.manual
-  const syncHealthPercent = Math.max(72, Math.min(99, 99 - (syncIssueCount * 7)))
   const teamWorkspaceStats = useMemo(() => [
     {
-      label: tx('Active Skills', 'Active Skills'),
+      label: tx('团队 Skill', 'Team skills'),
       value: childCount(skillsRoot),
-      detail: tx('deployed', 'deployed'),
+      detail: tx('已纳入团队空间', 'in the team workspace'),
       badge: skillPublications.length > 0
-        ? tx(`${skillPublications.length} shared`, `${skillPublications.length} shared`)
-        : tx('ready', 'ready'),
+        ? tx(`${skillPublications.length} 个已共享`, `${skillPublications.length} shared`)
+        : tx('待共享', 'Not shared yet'),
       icon: 'icon-stack',
       tone: 'blue',
     },
     {
-      label: tx('Shared Docs', 'Shared Docs'),
+      label: tx('共享文档', 'Shared docs'),
       value: teamCounts.documents || 0,
-      detail: tx('active files', 'active files'),
-      badge: tx(`${teamCounts.prompts || 0} prompts`, `${teamCounts.prompts || 0} prompts`),
+      detail: tx('团队可读 Markdown', 'team-readable Markdown'),
+      badge: tx(`${teamCounts.prompts || 0} 个提示词`, `${teamCounts.prompts || 0} prompts`),
       icon: 'icon-file',
       tone: 'violet',
     },
     {
-      label: tx('Sync Health', 'Sync Health'),
-      value: `${syncHealthPercent}%`,
-      detail: tx('uptime', 'uptime'),
-      badge: syncIssueCount > 0 ? tx(`${syncIssueCount} notices`, `${syncIssueCount} notices`) : tx('Last 30 days', 'Last 30 days'),
+      label: tx('同步状态', 'Sync status'),
+      value: syncIssueCount > 0 ? syncIssueCount : tx('正常', 'Ready'),
+      detail: syncIssueCount > 0 ? tx('项需要处理', 'items need attention') : tx('当前没有异常', 'no current issues'),
+      badge: syncIssueCount > 0 ? tx(`${syncIssueCount} 条提醒`, `${syncIssueCount} notices`) : tx('已检查', 'Checked'),
       icon: 'icon-sync',
       tone: 'green',
     },
-  ], [skillPublications.length, skillsRoot, syncHealthPercent, syncIssueCount, teamCounts.documents, teamCounts.prompts, tx])
+  ], [skillPublications.length, skillsRoot, syncIssueCount, teamCounts.documents, teamCounts.prompts, tx])
   const editingPublication = useMemo(
     () => skillPublications.find((pub) => pub.skill_path === editingPublicationPath) || null,
     [editingPublicationPath, skillPublications],
@@ -789,9 +788,9 @@ export default function TeamLibraryPage() {
   }, [locale, selectedTeam, skillsRoot, teamAgents.length, teamCounts, teamMcps.length, tx])
 
   const recentFilters = useMemo(() => [
-    { id: 'all' as const, label: tx('All', 'All') },
-    { id: 'skills' as const, label: tx('Skills', 'Skills') },
-    { id: 'docs' as const, label: tx('Docs', 'Docs') },
+    { id: 'all' as const, label: tx('全部', 'All') },
+    { id: 'skills' as const, label: 'Skills' },
+    { id: 'docs' as const, label: tx('文档', 'Docs') },
   ], [tx])
 
   const recentTeamAssets = useMemo(() => {
@@ -1250,27 +1249,28 @@ export default function TeamLibraryPage() {
   const isLocalTeamSimulation = !currentUser || !currentUser.slug || currentUser.slug === 'local'
 
   return (
-    <div className="materials-page team-library-page team-workspace-page">
-      <header className="team-workspace-topbar">
+    <div className="materials-page team-library-page team-workspace-page secondary-page">
+      <header className="team-workspace-topbar workspace-page-header secondary-page-header">
         <div>
-          <h2>{tx('Team Workspace', 'Team Workspace')}</h2>
+          <span className="workspace-page-kicker">Team</span>
+          <h2>{tx('团队', 'Team workspace')}</h2>
           <p>
             {selectedTeam
               ? tx('共享团队 Skill、MCP、文档与本机同步状态。', 'Shared team skills, MCP, documents, and local sync status.')
               : tx('创建团队后开始共享 AI 资料。', 'Create a team to start sharing AI material.')}
           </p>
         </div>
-        <div className="team-workspace-topbar-actions">
+        <div className="team-workspace-topbar-actions workspace-page-actions">
           <button className="btn btn-sm" type="button" disabled={loading} onClick={() => { void load() }}>
             {loading ? tx('读取中...', 'Loading...') : tx('刷新', 'Refresh')}
           </button>
           {selectedTeam?.can_manage_members ? (
             <button className="btn btn-sm btn-primary" type="button" onClick={() => setTeamDialog('add-member')}>
-              + {tx('New Member', 'New Member')}
+              {tx('添加成员', 'Add member')}
             </button>
           ) : (
             <button className="btn btn-sm btn-primary" type="button" onClick={() => setTeamDialog('create-team')}>
-              + {tx('新团队', 'New team')}
+              {tx('新建团队', 'New team')}
             </button>
           )}
         </div>
@@ -1324,7 +1324,7 @@ export default function TeamLibraryPage() {
                   </div>
                   <p>
                     <span>/{selectedTeam.slug}</span>
-                    {selectedTeam.description ? ` · ${selectedTeam.description}` : ` · ${tx('Remote Hub', 'Remote Hub')}`}
+                    {selectedTeam.description ? ` · ${selectedTeam.description}` : ` · ${tx('云端 Hub', 'Cloud Hub')}`}
                   </p>
                 </div>
               </div>
@@ -1341,7 +1341,7 @@ export default function TeamLibraryPage() {
                 </div>
                 {selectedTeam.can_manage_members ? (
                   <button className="btn btn-sm" type="button" onClick={() => setTeamDialog('add-member')}>
-                    {tx('Invite', 'Invite')}
+                    {tx('邀请成员', 'Invite')}
                   </button>
                 ) : null}
               </div>
@@ -1365,7 +1365,7 @@ export default function TeamLibraryPage() {
 
             <section className="team-recent-card" aria-label={tx('最近共享资产', 'Recently shared assets')}>
               <div className="team-recent-head">
-                <h3>{tx('Recently Shared Assets', 'Recently Shared Assets')}</h3>
+                <h3>{tx('最近共享', 'Recently shared')}</h3>
                 <div className="team-recent-tabs" role="tablist" aria-label={tx('最近资产筛选', 'Recent asset filter')}>
                   {recentFilters.map((filter) => (
                     <button
@@ -1403,7 +1403,7 @@ export default function TeamLibraryPage() {
                 ) : null}
               </div>
               <button className="team-recent-footer" type="button" onClick={() => setTeamView('assets')}>
-                {tx('View All Activity', 'View All Activity')}
+                {tx('查看全部', 'View all')}
               </button>
             </section>
           </div>
@@ -1411,8 +1411,8 @@ export default function TeamLibraryPage() {
           <aside className="team-workspace-side" aria-label={tx('团队状态', 'Team status')}>
             <section className="team-side-card">
               <div className="team-side-head">
-                <h3>{tx('Team Control', 'Team Control')}</h3>
-                <span>{tx('Workspace', 'Workspace')}</span>
+                <h3>{tx('当前团队', 'Current team')}</h3>
+                <span>{tx('团队空间', 'Workspace')}</span>
               </div>
               {teams.length > 0 ? (
                 <CustomSelect
@@ -1437,7 +1437,7 @@ export default function TeamLibraryPage() {
 
             <section className="team-side-card">
               <div className="team-side-head">
-                <h3>{tx('Members', 'Members')}</h3>
+                <h3>{tx('成员', 'Members')}</h3>
                 <span>{members.length}</span>
               </div>
               <div className="team-side-member-list">
@@ -1462,8 +1462,8 @@ export default function TeamLibraryPage() {
 
             <section className="team-side-card">
               <div className="team-side-head">
-                <h3>{tx('Review & Sync', 'Review & Sync')}</h3>
-                <span>{syncHealthPercent}%</span>
+                <h3>{tx('审查与同步', 'Review and sync')}</h3>
+                <span>{syncIssueCount > 0 ? tx(`${syncIssueCount} 项提醒`, `${syncIssueCount} notices`) : tx('无异常', 'Ready')}</span>
               </div>
               <div className="team-side-status-list">
                 <button type="button" onClick={() => setTeamView('assets')}>
@@ -1478,9 +1478,6 @@ export default function TeamLibraryPage() {
                   <span>{tx('本机连接', 'Local tools')}</span>
                   <strong>{localConnectedPlatformCount}</strong>
                 </button>
-              </div>
-              <div className="team-health-track" aria-hidden="true">
-                <span style={{ width: `${syncHealthPercent}%` }} />
               </div>
             </section>
           </aside>

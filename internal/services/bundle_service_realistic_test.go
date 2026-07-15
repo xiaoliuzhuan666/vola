@@ -400,3 +400,34 @@ func TestBundlePreview_RealisticFixture(t *testing.T) {
 		t.Fatal("preview should not include untouched keep-me skill")
 	}
 }
+
+func TestBundlePreviewIncludesDocumentsAndExplicitDeletes(t *testing.T) {
+	ctx, userID, fileTree, _, importSvc, _ := setupBundleIntegration(t)
+	for entryPath, content := range map[string]string{
+		"/projects/private-doc-library/update.md": "old content",
+		"/projects/private-doc-library/remove.md": "remove me",
+	} {
+		if _, err := fileTree.WriteEntry(ctx, userID, entryPath, content, "text/markdown", models.FileTreeWriteOptions{MinTrustLevel: models.TrustLevelGuest}); err != nil {
+			t.Fatalf("write %s: %v", entryPath, err)
+		}
+	}
+
+	preview, err := importSvc.PreviewBundle(ctx, userID, models.Bundle{
+		Version: models.BundleVersionV1,
+		Mode:    bundleModeMerge,
+		Documents: map[string]models.BundleDocumentFile{
+			"/projects/private-doc-library/create.md": {Content: "new document", ContentType: "text/markdown"},
+			"/projects/private-doc-library/update.md": {Content: "new content", ContentType: "text/markdown"},
+		},
+		DeletedDocuments: []string{"/projects/private-doc-library/remove.md"},
+	})
+	if err != nil {
+		t.Fatalf("preview documents: %v", err)
+	}
+	if preview.Summary.Create != 1 || preview.Summary.Update != 1 || preview.Summary.Delete != 1 {
+		t.Fatalf("unexpected document preview summary: %+v", preview.Summary)
+	}
+	if len(preview.Documents) != 3 {
+		t.Fatalf("document preview entries = %d, want 3: %+v", len(preview.Documents), preview.Documents)
+	}
+}

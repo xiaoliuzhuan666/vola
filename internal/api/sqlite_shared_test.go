@@ -1604,6 +1604,32 @@ func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 				FilesWritten:   importedBundle.Stats.TotalFiles,
 				MemoryImported: importedBundle.Stats.MemoryItems,
 			})
+		case "/agent/import/bundle/conditional":
+			if got := r.Header.Get("Authorization"); got != "Bearer cloud-access" {
+				t.Fatalf("unexpected auth header for conditional import: %q", got)
+			}
+			var request conditionalBundleImportRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatalf("decode conditional imported bundle: %v", err)
+			}
+			expectedRevision, err := localCloudSyncContentFingerprint(&exportedBundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if request.ExpectedRevision != expectedRevision {
+				respondError(w, http.StatusConflict, ErrCodeConflict, "cloud bundle changed after background check")
+				return
+			}
+			importCalls++
+			importedBundle = request.Bundle
+			cloudUsedBytes = importedBundle.Stats.TotalBytes
+			respondOK(w, &models.BundleImportResult{
+				Version:        importedBundle.Version,
+				Mode:           importedBundle.Mode,
+				SkillsWritten:  len(importedBundle.Skills),
+				FilesWritten:   importedBundle.Stats.TotalFiles,
+				MemoryImported: importedBundle.Stats.MemoryItems,
+			})
 		case "/agent/export/bundle":
 			if got := r.Header.Get("Authorization"); got != "Bearer cloud-access" {
 				t.Fatalf("unexpected auth header for export: %q", got)
@@ -1649,6 +1675,25 @@ func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("WriteEntry local document library file: %v", err)
 	}
+	if _, err := store.WriteEntry(ctx, user.ID, "/skills/device-private/SKILL.md", "# Device Private\n", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("WriteEntry local-only Skill: %v", err)
+	}
+	if _, err := store.WriteEntry(ctx, user.ID, "/projects/private-doc-library/device-private.md", "# Device Private\n", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("WriteEntry local-only document: %v", err)
+	}
+	policyContent, err := json.Marshal(localAssetPolicyDocument{
+		Version: "vola.asset-policies/v1",
+		Policies: map[string]string{
+			"skill:/skills/device-private":                             "local_only",
+			"document:/projects/private-doc-library/device-private.md": "local_only",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteEntry(ctx, user.ID, localAssetPolicyPath, string(policyContent), "application/json", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatalf("WriteEntry asset policy: %v", err)
+	}
 
 	status, registered := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/register", adminToken, []byte(`{
 		"email":"cloud@example.com",
@@ -1674,6 +1719,23 @@ func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 		t.Fatalf("official profile not saved correctly: %+v", profile)
 	}
 
+	status, background := doJSON(t, http.MethodGet, ts.URL+"/api/local/cloud/background", adminToken, nil)
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"enabled":false`)) || !bytes.Contains(background.Data, []byte(`"interval_minutes":15`)) {
+		t.Fatalf("unexpected default background sync status: status=%d body=%s", status, string(background.Data))
+	}
+	status, background = doJSON(t, http.MethodPut, ts.URL+"/api/local/cloud/background", adminToken, []byte(`{"enabled":true,"auto_push":true,"interval_minutes":5}`))
+	if status != http.StatusConflict || background.OK {
+		t.Fatalf("automatic upload without a baseline should be rejected: status=%d body=%s", status, string(background.Data))
+	}
+	status, background = doJSON(t, http.MethodPut, ts.URL+"/api/local/cloud/background", adminToken, []byte(`{"enabled":true,"interval_minutes":5}`))
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"enabled":true`)) {
+		t.Fatalf("enable background sync failed: status=%d body=%s", status, string(background.Data))
+	}
+	status, background = doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/background/check", adminToken, []byte(`{}`))
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"state":"changes_available"`)) || !bytes.Contains(background.Data, []byte(`"create":`)) {
+		t.Fatalf("background cloud check failed: status=%d body=%s", status, string(background.Data))
+	}
+
 	status, pushed := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/push", adminToken, []byte(`{}`))
 	if status != http.StatusOK || !pushed.OK {
 		t.Fatalf("local cloud push failed: status=%d body=%+v", status, pushed)
@@ -1687,14 +1749,79 @@ func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 	if importedBundle.Documents["/projects/private-doc-library/local-source.md"].Content != "# Local Source\n" {
 		t.Fatalf("local document library file was not included in cloud push: %+v", importedBundle.Documents)
 	}
+	if _, exists := importedBundle.Documents["/projects/private-doc-library/device-private.md"]; exists {
+		t.Fatalf("local-only document was included in cloud push: %+v", importedBundle.Documents)
+	}
+	if _, exists := importedBundle.Skills["device-private"]; exists {
+		t.Fatalf("local-only Skill was included in cloud push: %+v", importedBundle.Skills)
+	}
+	if len(importedBundle.DeletedDocuments) != 1 || importedBundle.DeletedDocuments[0] != "/projects/private-doc-library/device-private.md" || len(importedBundle.DeletedSkills) != 1 || importedBundle.DeletedSkills[0] != "device-private" {
+		t.Fatalf("local-only cloud deletion list is incomplete: documents=%+v skills=%+v", importedBundle.DeletedDocuments, importedBundle.DeletedSkills)
+	}
+	deviceRecordFound := false
+	deviceAssetManifestFound := false
+	for path, document := range importedBundle.Documents {
+		if strings.HasPrefix(path, localDeviceLedgerRoot+"/") {
+			deviceRecordFound = true
+			if strings.Contains(strings.ToLower(document.Content), "token") || strings.Contains(strings.ToLower(document.Content), "password") {
+				t.Fatalf("portable device record contains credential-like fields: %s", document.Content)
+			}
+		}
+		if strings.HasPrefix(path, localDeviceAssetManifestRoot+"/") {
+			deviceAssetManifestFound = true
+			lower := strings.ToLower(document.Content)
+			if strings.Contains(lower, "token") || strings.Contains(lower, "password") || strings.Contains(document.Content, "/Users/") || strings.Contains(document.Content, "device-private") {
+				t.Fatalf("device asset manifest contains private device data: %s", document.Content)
+			}
+		}
+	}
+	if !deviceRecordFound {
+		t.Fatalf("cloud push did not include a portable device record: %+v", importedBundle.Documents)
+	}
+	if !deviceAssetManifestFound {
+		t.Fatalf("cloud push did not include a device asset manifest: %+v", importedBundle.Documents)
+	}
 	if !bytes.Contains(pushed.Data, []byte(`"storage_used_bytes":`)) ||
-		!bytes.Contains(pushed.Data, []byte(`"files_written":2`)) ||
+		!bytes.Contains(pushed.Data, []byte(`"files_written":5`)) ||
 		!bytes.Contains(pushed.Data, []byte(`"memory_imported":1`)) ||
-		!bytes.Contains(pushed.Data, []byte(`"document_files":1`)) {
+		!bytes.Contains(pushed.Data, []byte(`"document_files":4`)) {
 		t.Fatalf("unexpected push payload: %s", string(pushed.Data))
 	}
+	status, background = doJSON(t, http.MethodGet, ts.URL+"/api/local/cloud/background", adminToken, nil)
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"state":"current"`)) || !bytes.Contains(background.Data, []byte(`"enabled":true`)) || !bytes.Contains(background.Data, []byte(`"baseline_ready":true`)) {
+		t.Fatalf("successful push did not clear background sync state: status=%d body=%s", status, string(background.Data))
+	}
+	status, background = doJSON(t, http.MethodPut, ts.URL+"/api/local/cloud/background", adminToken, []byte(`{"enabled":true,"auto_push":true,"interval_minutes":5}`))
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"auto_push":true`)) {
+		t.Fatalf("enable safe automatic upload failed: status=%d body=%s", status, string(background.Data))
+	}
 
-	status, pulled := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/pull", adminToken, []byte(`{}`))
+	status, unconfirmed := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/pull", adminToken, []byte(`{}`))
+	if status != http.StatusBadRequest || unconfirmed.OK {
+		t.Fatalf("unconfirmed cloud pull should be rejected: status=%d body=%+v", status, unconfirmed)
+	}
+
+	status, pullPreviewEnvelope := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/pull/preview", adminToken, []byte(`{}`))
+	if status != http.StatusOK || !pullPreviewEnvelope.OK {
+		t.Fatalf("local cloud pull preview failed: status=%d body=%+v", status, pullPreviewEnvelope)
+	}
+	var pullPreview struct {
+		Preview models.BundlePreviewResult `json:"preview"`
+	}
+	if err := json.Unmarshal(pullPreviewEnvelope.Data, &pullPreview); err != nil {
+		t.Fatalf("decode cloud pull preview: %v", err)
+	}
+	if pullPreview.Preview.Fingerprint == "" || pullPreview.Preview.Summary.Create == 0 || len(pullPreview.Preview.Documents) == 0 {
+		t.Fatalf("unexpected cloud pull preview: %+v", pullPreview.Preview)
+	}
+	pullRequest, err := json.Marshal(localCloudPullRequest{
+		Confirmed:           true,
+		ExpectedFingerprint: pullPreview.Preview.Fingerprint,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, pulled := doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/pull", adminToken, pullRequest)
 	if status != http.StatusOK || !pulled.OK {
 		t.Fatalf("local cloud pull failed: status=%d body=%+v", status, pulled)
 	}
@@ -1730,6 +1857,14 @@ func TestLocalCloudRegisterStatusPushAndPullUsesOfficialCloud(t *testing.T) {
 	}
 	if !foundMemory {
 		t.Fatalf("pulled memory was not imported: %+v", scratch)
+	}
+
+	status, background = doJSON(t, http.MethodPost, ts.URL+"/api/local/cloud/background/check", adminToken, []byte(`{}`))
+	if status != http.StatusOK || !background.OK || !bytes.Contains(background.Data, []byte(`"state":"current"`)) || !bytes.Contains(background.Data, []byte(`"direction":"current"`)) || !bytes.Contains(background.Data, []byte(`"last_auto_push_at":`)) {
+		t.Fatalf("safe automatic upload did not complete: status=%d body=%s", status, string(background.Data))
+	}
+	if importCalls != 2 {
+		t.Fatalf("import calls after safe automatic upload = %d, want 2", importCalls)
 	}
 }
 
@@ -1910,6 +2045,50 @@ func TestLocalCloudPushReturnsCurrentQuotaWhenRepeatedImportConfirmationTimesOut
 	}
 }
 
+func TestBundleMergeExplicitDeletionRemovesPrivateAssets(t *testing.T) {
+	ts, store, _, _, writeBundleToken := newTestHTTPServer(t)
+	ctx := context.Background()
+	user, err := store.EnsureOwner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteEntry(ctx, user.ID, "/skills/private-old/SKILL.md", "# Old\n", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteEntry(ctx, user.ID, "/projects/private-doc-library/old.md", "# Old\n", "text/markdown", models.FileTreeWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bundle := models.Bundle{
+		Version:          models.BundleVersionV1,
+		Mode:             "merge",
+		DeletedSkills:    []string{"private-old"},
+		DeletedDocuments: []string{"/projects/private-doc-library/old.md"},
+	}
+	body, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, imported := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle", writeBundleToken, body)
+	if status != http.StatusOK || !imported.OK || !bytes.Contains(imported.Data, []byte(`"files_deleted":2`)) {
+		t.Fatalf("explicit deletion import failed: status=%d body=%+v", status, imported)
+	}
+	for _, deletedPath := range []string{"/skills/private-old/SKILL.md", "/projects/private-doc-library/old.md"} {
+		if _, err := store.Read(ctx, user.ID, deletedPath, models.TrustLevelFull); !errors.Is(err, services.ErrEntryNotFound) {
+			t.Fatalf("explicit deletion did not remove %s: %v", deletedPath, err)
+		}
+	}
+
+	bundle.DeletedDocuments = []string{localAssetPolicyPath}
+	body, err = json.Marshal(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, rejected := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle", writeBundleToken, body)
+	if status != http.StatusBadRequest || rejected.OK {
+		t.Fatalf("control document deletion should be rejected: status=%d body=%+v", status, rejected)
+	}
+}
+
 func TestSQLiteSharedServerSkillsListDashboardRoute(t *testing.T) {
 	ts, store, _, _, _ := newTestHTTPServer(t)
 	ctx := context.Background()
@@ -1978,6 +2157,13 @@ func TestSQLiteSharedServerScopeGatingAndSyncFlow(t *testing.T) {
 	if status, body := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle", readBundleToken, bundleBody); status != http.StatusForbidden || body.OK {
 		t.Fatalf("read bundle token should not import: status=%d body=%+v", status, body)
 	}
+	conditionalBody, err := json.Marshal(conditionalBundleImportRequest{ExpectedRevision: "stale", Bundle: bundle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, body := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle/conditional", readBundleToken, conditionalBody); status != http.StatusForbidden || body.OK {
+		t.Fatalf("read bundle token should not conditionally import: status=%d body=%+v", status, body)
+	}
 	if status, body := doJSON(t, http.MethodGet, ts.URL+"/agent/export/bundle", writeBundleToken, nil); status != http.StatusForbidden || body.OK {
 		t.Fatalf("write bundle token should not export: status=%d body=%+v", status, body)
 	}
@@ -2003,6 +2189,28 @@ func TestSQLiteSharedServerScopeGatingAndSyncFlow(t *testing.T) {
 	}
 	if !bytes.Contains(exported.Data, []byte(`"demo"`)) {
 		t.Fatalf("unexpected export payload: %s", string(exported.Data))
+	}
+	exportReq, err := http.NewRequest(http.MethodGet, ts.URL+"/agent/export/bundle", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportReq.Header.Set("Authorization", "Bearer "+adminToken)
+	exportResp, err := http.DefaultClient.Do(exportReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := exportResp.Header.Get("X-Vola-Bundle-Revision")
+	_ = exportResp.Body.Close()
+	if revision == "" {
+		t.Fatal("bundle export did not return a revision")
+	}
+	staleBody, _ := json.Marshal(conditionalBundleImportRequest{ExpectedRevision: "stale", Bundle: bundle})
+	if status, body := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle/conditional", adminToken, staleBody); status != http.StatusConflict || body.OK {
+		t.Fatalf("stale conditional import should be rejected: status=%d body=%+v", status, body)
+	}
+	conditionalBody, _ = json.Marshal(conditionalBundleImportRequest{ExpectedRevision: revision, Bundle: bundle})
+	if status, body := doJSON(t, http.MethodPost, ts.URL+"/agent/import/bundle/conditional", adminToken, conditionalBody); status != http.StatusOK || !body.OK {
+		t.Fatalf("current conditional import failed: status=%d body=%+v", status, body)
 	}
 
 	status, syncToken := doJSON(t, http.MethodPost, ts.URL+"/api/tokens/sync", adminToken, []byte(`{"access":"both","ttl_minutes":30}`))
@@ -4527,7 +4735,15 @@ func TestSQLiteSharedServerLocalLibraryScanAndImport(t *testing.T) {
 }
 
 func TestSQLiteSharedServerLocalLibraryTrackedRoots(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ts, _, adminToken, _, _ := newTestHTTPServer(t)
+	if err := services.NewLocalContextService().SaveIndex(context.Background(), "stale-before-root-change", []services.LocalContextDocument{{
+		Path:    "/tmp/stale-before-root-change.md",
+		Title:   "Stale",
+		Excerpt: "stale authorization marker",
+	}}); err != nil {
+		t.Fatalf("seed stale local context index: %v", err)
+	}
 	projectDir := filepath.Join(t.TempDir(), "tracked-app")
 	docsDir := filepath.Join(projectDir, "docs")
 	if err := os.MkdirAll(docsDir, 0o755); err != nil {
@@ -4561,6 +4777,10 @@ func TestSQLiteSharedServerLocalLibraryTrackedRoots(t *testing.T) {
 	}
 	if len(savedResp.Roots) != 1 || savedResp.Roots[0].Path != projectDir || !savedResp.Roots[0].Exists {
 		t.Fatalf("unexpected tracked roots save response: %+v", savedResp)
+	}
+	staleResults, staleTaskID, err := services.NewLocalContextService().Search(context.Background(), services.LocalContextSearchRequest{Query: "stale authorization marker"})
+	if err != nil || len(staleResults) != 0 || staleTaskID != "" {
+		t.Fatalf("root update did not revoke stale local context index: taskID=%q results=%+v err=%v", staleTaskID, staleResults, err)
 	}
 
 	status, scanned := doJSON(t, http.MethodPost, ts.URL+"/api/local/library/scan", adminToken, []byte(`{}`))
@@ -4599,6 +4819,9 @@ func TestSQLiteSharedServerLocalLibraryTrackedRoots(t *testing.T) {
 	}
 	if !bytes.Contains(trackedFile.Data, []byte(projectDir)) {
 		t.Fatalf("tracked roots file missing saved path: %s", string(trackedFile.Data))
+	}
+	if !bytes.Contains(trackedFile.Data, []byte(`"sync_scope":"local_only"`)) {
+		t.Fatalf("tracked roots authorization must be device-local: %s", string(trackedFile.Data))
 	}
 }
 
@@ -4642,6 +4865,7 @@ func TestSQLiteSharedServerLocalLibraryScanLimitsWarnings(t *testing.T) {
 }
 
 func TestSQLiteSharedServerLocalDocumentLibraryUploadSharing(t *testing.T) {
+	t.Setenv(runtimecfg.ConfigEnv, filepath.Join(t.TempDir(), "config.json"))
 	ts, store, adminToken, _, _ := newTestHTTPServer(t)
 	root := t.TempDir()
 	projectDir := filepath.Join(root, "notes-app")
@@ -4699,6 +4923,9 @@ func TestSQLiteSharedServerLocalDocumentLibraryUploadSharing(t *testing.T) {
 	if len(uploadResp.Files) != 1 || uploadResp.IndexPath == "" || uploadResp.EvolutionPath == "" {
 		t.Fatalf("unexpected upload response: %+v", uploadResp)
 	}
+	if len(uploadResp.Files[0].SHA256) != 64 {
+		t.Fatalf("uploaded document is missing SHA-256 provenance: %+v", uploadResp.Files[0])
+	}
 	if hasGit {
 		if !sameGitTestPath(uploadResp.Files[0].GitRoot, projectDir) || uploadResp.Files[0].GitRelativePath != "agent-notes.md" {
 			t.Fatalf("expected uploaded file git metadata: %+v", uploadResp.Files[0])
@@ -4742,6 +4969,9 @@ func TestSQLiteSharedServerLocalDocumentLibraryUploadSharing(t *testing.T) {
 	}
 	if sourceEntry.Metadata["exclude_from_git"] != true || sourceEntry.Metadata["sync_channel"] != "vola-cloud" {
 		t.Fatalf("uploaded source metadata missing sync boundary: %+v", sourceEntry.Metadata)
+	}
+	if strings.TrimSpace(fmt.Sprint(sourceEntry.Metadata["source_device_id"])) == "" || sourceEntry.Metadata["checksum"] != "sha256:"+uploadResp.Files[0].SHA256 {
+		t.Fatalf("uploaded source metadata missing device or checksum provenance: %+v", sourceEntry.Metadata)
 	}
 	if hasGit {
 		if sourceEntry.Metadata["git_relative_path"] != "agent-notes.md" || sourceEntry.Metadata["git_tracked"] != false {

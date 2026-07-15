@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Cube, DotsThree, X } from '@phosphor-icons/react'
 import '@uiw/react-markdown-preview/markdown.css'
 import { api, type FileNode, type LocalSkillSyncResponse, type SkillAgentAssignment, type SkillAssignmentsState, type SkillConversionRequest, type SkillConversionResponse, type SkillLearningNote, type SkillLearningSummary, type SkillSummary, type Team, type TeamSkillPublication, type TeamSkillSubscriptionStatus, type SkillDiffFileItem } from '../../api'
 import GitHubTreeList from '../../components/GitHubTreeList'
@@ -589,7 +590,13 @@ export default function DataSkillsPage() {
   const [conversionError, setConversionError] = useState('')
   const { activeMenuId, closeMenu, isMenuOpen, toggleMenu } = useResourceCardMenu()
   const [activeTab, setActiveTab] = useState<'library' | 'learning' | 'assignments'>('library')
+  const [showLibraryTools, setShowLibraryTools] = useState(false)
   const [isCompactSkillLayout, setIsCompactSkillLayout] = useState(() => (typeof window === 'undefined' ? false : window.innerWidth < 1040))
+
+  const changeActiveTab = (next: 'library' | 'learning' | 'assignments') => {
+    setActiveTab(next)
+    window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
+  }
 
   const selectedTeam = useMemo(
     () => teams.find((team) => teamMatches(team, selectedTeamID)) || null,
@@ -1971,16 +1978,16 @@ export default function DataSkillsPage() {
       <section className="materials-hero skills-hero">
         <div className="skills-hero-main">
           <div className="materials-hero-copy">
-            <div className="materials-kicker">{tx('AI 工具箱', 'AI toolbox')}</div>
-            <h2 className="materials-title">{tx('技能', 'Skills')}</h2>
-            <p className="materials-subtitle">{tx('Skills 是你的 AI 工具箱，可以被 Claude、ChatGPT、Cursor 等工具复用。', 'Skills are your AI toolbox that can be reused across Claude, ChatGPT, Cursor, and more.')}</p>
+            <div className="materials-kicker">Vola Hub</div>
+            <h2 className="materials-title">Skills</h2>
+            <p className="materials-subtitle">{tx('来源、当前设备安装状态和 Agent 分配。', 'Source, current-device install status, and Agent assignment.')}</p>
           </div>
         </div>
         <div className="materials-actions skills-hero-actions">
           {skillScopeControl}
           <div className="skills-hero-button-stack">
-            <button className="btn btn-primary" disabled={!canWriteCurrentScope} onClick={() => setShowNewForm(true)}>{tx('创建 Skill', 'Create skill')}</button>
-            <button className="btn" onClick={() => navigate(activeTeamID ? `/import/skills?team=${encodeURIComponent(activeTeamID)}` : '/import/skills')}>{tx('导入 Skill', 'Import skill')}</button>
+            <button className="btn btn-primary" disabled={!canWriteCurrentScope} onClick={() => setShowNewForm(true)}>{tx('新建 Skill', 'New Skill')}</button>
+            <button className="btn" onClick={() => navigate(activeTeamID ? `/import/skills?team=${encodeURIComponent(activeTeamID)}` : '/import/skills')}>{tx('导入', 'Import')}</button>
           </div>
         </div>
       </section>
@@ -1993,26 +2000,37 @@ export default function DataSkillsPage() {
           <button
             type="button"
             className={activeTab === 'library' ? 'active' : ''}
-            onClick={() => setActiveTab('library')}
+            onClick={() => changeActiveTab('library')}
           >
-            {tx('技能库', 'Skills Library')}
-          </button>
-          <button
-            type="button"
-            className={activeTab === 'learning' ? 'active' : ''}
-            onClick={() => setActiveTab('learning')}
-          >
-            {tx('学习与自进化', 'Insights & Learning')}
-            {pendingGrowthProposalCount > 0 && (
-              <span style={{ marginLeft: 6, display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#dc2626' }} />
-            )}
+            Skills
           </button>
           <button
             type="button"
             className={activeTab === 'assignments' ? 'active' : ''}
-            onClick={() => setActiveTab('assignments')}
+            onClick={() => changeActiveTab('assignments')}
           >
-            {tx('Agent 分配与同步', 'Agent Assignments')}
+            {tx('安装到工具', 'Install to tools')}
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'learning' ? 'active' : ''}
+            onClick={() => changeActiveTab('learning')}
+          >
+            {tx('检查', 'Review')}
+            {pendingGrowthProposalCount > 0 && (
+              <span className="skills-tab-alert-dot" aria-label={tx('有待审提案', 'Pending proposals')} />
+            )}
+          </button>
+        </div>
+      )}
+
+      {isLibraryTab && (
+        <div className="skills-library-summary">
+          <div>
+            <strong>{tx(`${filteredSkills.length} 个 Skill`, `${filteredSkills.length} Skills`)}</strong>
+          </div>
+          <button type="button" className={showLibraryTools ? 'is-active' : ''} onClick={() => setShowLibraryTools((value) => !value)}>
+            {showLibraryTools ? tx('收起高级工具', 'Hide advanced tools') : tx('高级工具', 'Advanced tools')}
           </button>
         </div>
       )}
@@ -2262,7 +2280,7 @@ export default function DataSkillsPage() {
         </section>
       )}
 
-      {(isBundleView || activeTab === 'library') && (
+      {(isBundleView || (activeTab === 'library' && showLibraryTools)) && (
         <GitHubTreeList
           className="skills-file-tree-section"
           key={activeTeamID || 'personal'}
@@ -2488,7 +2506,7 @@ export default function DataSkillsPage() {
         </section>
       )}
 
-      {!isBundleView && activeTab === 'library' && skills.length > 0 && (
+      {!isBundleView && activeTab === 'library' && showLibraryTools && skills.length > 0 && (
         <section className="materials-section skills-conversion-section">
           <div className="materials-section-head">
             <div>
@@ -2693,7 +2711,7 @@ export default function DataSkillsPage() {
         </div>
       )}
 
-      {isLibraryTab && (
+      {isLibraryTab && showLibraryTools && (
         <section className="materials-section skill-pack-section">
           <div className="materials-section-head">
             <div>
@@ -2918,7 +2936,7 @@ export default function DataSkillsPage() {
                       onDoubleClick={() => openBundleDetail(skill.bundleId)}
                       onFocus={() => setSelectedBundlePath(normalizedSkillPath)}
                     >
-                      <span className="materials-tile-icon icon-stack" aria-hidden="true" />
+                      <span className="materials-tile-icon icon-stack" aria-hidden="true"><Cube weight="duotone" /></span>
                       <span className="skill-library-row-copy">
                         <strong>{skill.name}</strong>
                         <small>{secondaryMeta}</small>
@@ -2982,7 +3000,7 @@ export default function DataSkillsPage() {
                           aria-expanded={isMenuOpen(skill.bundlePath)}
                           onClick={() => toggleMenu(skill.bundlePath)}
                         >
-                          <span className="materials-tile-menu" aria-hidden="true">⋯</span>
+                          <DotsThree aria-hidden="true" />
                         </button>
                         {isMenuOpen(skill.bundlePath) ? (
                           <div className="materials-tile-menu-panel" role="menu">
@@ -3125,7 +3143,7 @@ export default function DataSkillsPage() {
               <aside className="skill-detail-panel skill-detail-preview-panel" aria-labelledby="skill-detail-preview-title">
                 <div className="skill-detail-preview-head">
                   <div className="skill-detail-head">
-                    <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true" />
+                    <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true"><Cube weight="duotone" /></span>
                     <div className="skill-detail-head-copy">
                       <div className="skill-detail-title-row">
                         <strong id="skill-detail-preview-title">{selectedSkillDetailInfo.skill.name}</strong>
@@ -3272,7 +3290,7 @@ export default function DataSkillsPage() {
                   <div className="skill-detail-preview-block">
                     <div className="skill-detail-preview-block-head">
                       <strong>{tx('支持平台', 'Supported platforms')}</strong>
-                      <button type="button" className="btn btn-sm" onClick={() => setActiveTab('assignments')}>
+                      <button type="button" className="btn btn-sm" onClick={() => changeActiveTab('assignments')}>
                         {tx('管理分配', 'Manage')}
                       </button>
                     </div>
@@ -3331,7 +3349,7 @@ export default function DataSkillsPage() {
                     <>
                       <div className="skill-detail-modal-head">
                         <div className="skill-detail-head">
-                          <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true" />
+                          <span className="materials-tile-icon icon-stack skill-detail-head-icon" aria-hidden="true"><Cube weight="duotone" /></span>
                           <div className="skill-detail-head-copy">
                             <div className="skill-detail-title-row">
                               <strong id="skill-detail-modal-title">{selectedSkillDetailInfo.skill.name}</strong>
@@ -3396,7 +3414,7 @@ export default function DataSkillsPage() {
                             aria-label={tx('关闭详情', 'Close detail')}
                             onClick={() => setSkillDetailOpen(false)}
                           >
-                            ×
+                            <X aria-hidden="true" />
                           </button>
                         </div>
                       </div>
@@ -3485,7 +3503,7 @@ export default function DataSkillsPage() {
                           <section className="skill-detail-sidebar-section">
                             <div className="skill-detail-sidebar-head">
                               <strong>{tx('支持平台', 'Supported platforms')}</strong>
-                              <button type="button" className="btn btn-sm" onClick={() => setActiveTab('assignments')}>
+                              <button type="button" className="btn btn-sm" onClick={() => changeActiveTab('assignments')}>
                                 {tx('管理分配', 'Manage')}
                               </button>
                             </div>
@@ -3657,7 +3675,7 @@ export default function DataSkillsPage() {
               alignItems: 'center',
             }}>
               <h4 style={{ margin: 0, fontWeight: 'bold' }}>{tx('版本更新差异对比', 'Version Update Diff')}</h4>
-              <button className="btn btn-sm btn-icon" onClick={() => setShowDiffModal(false)}>✕</button>
+              <button className="btn btn-sm btn-icon" title={tx('关闭', 'Close')} aria-label={tx('关闭', 'Close')} onClick={() => setShowDiffModal(false)}><X aria-hidden="true" /></button>
             </div>
             
             <div className="card-body" style={{
@@ -3783,7 +3801,7 @@ export default function DataSkillsPage() {
               alignItems: 'center',
             }}>
               <h4 style={{ margin: 0, fontWeight: 'bold' }}>{tx('选择历史备份回滚', 'Rollback to backup')}</h4>
-              <button className="btn btn-sm btn-icon" onClick={() => setShowRollbackModal(false)}>✕</button>
+              <button className="btn btn-sm btn-icon" title={tx('关闭', 'Close')} aria-label={tx('关闭', 'Close')} onClick={() => setShowRollbackModal(false)}><X aria-hidden="true" /></button>
             </div>
             
             <div className="card-body" style={{

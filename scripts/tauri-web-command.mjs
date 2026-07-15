@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -48,6 +48,12 @@ if (result.status !== 0) {
 if (command !== 'build') {
   process.exit(0)
 }
+
+const webDist = resolve(webDir, 'dist')
+const embeddedWebDist = resolve(repoRoot, 'internal', 'web', 'dist')
+rmSync(embeddedWebDist, { recursive: true, force: true })
+cpSync(webDist, embeddedWebDist, { recursive: true })
+console.log('Synchronized web/dist to the embedded Go web assets')
 
 const rustTripleByPlatformArch = {
   'darwin:x64': 'x86_64-apple-darwin',

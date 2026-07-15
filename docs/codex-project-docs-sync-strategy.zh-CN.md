@@ -1,6 +1,15 @@
 # Codex 项目文档多端同步策略
 
-更新日期：2026-06-30
+更新日期：2026-07-11
+
+## 适用范围
+
+本文最初只描述项目 Markdown。2026-07-11 起，这套规则扩展为 Vola 私有 Agent 资产的通用多端模型：
+
+- 项目 Markdown：同步 portable copy，不要求进入项目 Git。
+- Skill：Hub 保存完整 bundle，再按设备安装到 Codex、Claude Code 等目标目录。
+- MCP：同步脱敏后的定义，不同步凭证值；绝对路径和用户目录路径替换为设备绑定占位符，运行时依赖按设备重新配置。
+- Memory、Prompt、Playbook：以 Vola Hub 为来源，可按个人设备或团队范围使用。
 
 ## 你现在这个诉求，Vola 应该怎么理解
 
@@ -55,6 +64,37 @@
 - 默认不进 Git mirror
 
 不然它又会被写回另一个 Git 仓库，和“我不想让这些资料跟 Git 走”这个目标冲突。
+
+## 两类来源关系
+
+Vola 不能把所有资产都当成同一种文件。
+
+| 资产关系 | 权威来源 | 其他电脑的行为 |
+| --- | --- | --- |
+| 项目附属资料 | 原项目文件 | 原路径存在时读原文；不存在时读 Hub 副本；修改进入待确认状态 |
+| Vola 管理资产 | Vola Hub | 可多端编辑、安装和恢复；设备安装目录不是权威来源 |
+
+项目 Markdown 通常属于第一类。个人 Skill、Memory、Prompt 和脱敏 MCP 定义通常属于第二类。
+
+## MCP 多端规则
+
+MCP 需要把“可以同步的定义”和“只能留在设备上的配置”分开：
+
+可同步：
+
+- 名称、用途说明、transport；
+- command 和 args 模板；
+- URL、header 名称、环境变量名称；
+- 目标 Agent、启用状态、版本和维护说明。
+
+仅本机：
+
+- Token、密码、cookie、私钥和 header 值；
+- 设备绝对路径；
+- 只在当前机器存在的 executable、runtime 和 socket；
+- 本机 Agent 配置中非 Vola 管理的内容。
+
+另一台电脑恢复 MCP 时，Vola 应显示 `等待路径绑定` 或 `等待凭证`，不能把“定义已经同步”显示成“连接已经可用”。
 
 ## 现在这版规则
 
@@ -155,9 +195,9 @@
 
 ### 第一优先级
 
-- 在文档库结果区直接显示：`原文不进 Git，当前走 Vola Hub / 云端同步`
-- 在资料详情里显示 `portable_read_policy`
-- 在多端读取时明确提示：当前读的是原文还是 Hub 副本
+- 用统一设备台账显示：当前设备原文、Hub 副本、其他设备可用状态。
+- 在资料详情里显示 `source_of_truth`、`original_path`、`hub_path` 和 `portable_read_policy`。
+- 为 MCP 生成不含凭证值和设备路径的 portable definition，并标出每台设备缺少的路径或凭证。
 
 ### 第二优先级
 
@@ -171,6 +211,10 @@
 - 做“缺原始项目目录时的重新绑定向导”
 - 根据项目名、README 标题、仓库名、目录 marker 给出候选匹配，但不自动替换
 
+## 产品主流程
+
+> 添加本机 Agent 资产 -> 选择同步范围 -> 保存来源明确的 portable copy -> 通过 Vola Hub 带到其他电脑 -> 按设备恢复路径、Skill 安装和 MCP 凭证 -> 搜索并交给 Agent -> 人工确认后继续沉淀。
+
 ## 一句话定规则
 
-项目里的原始 Markdown 继续归项目自己管理；Vola 只保存 portable copy 和整理产物，这批资料默认走 Hub 和云端同步，不默认进 Git mirror。
+项目里的原始 Markdown 继续归项目自己管理；Vola 保存来源明确的 portable copy。Skill 以 Hub bundle 跨设备安装，MCP 只同步脱敏定义。私有 Agent 资产默认走 Vola Hub，不默认进入 Git mirror。

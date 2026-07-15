@@ -22,6 +22,7 @@ import {
   type CodexConsoleSkillCandidateSaveResponse,
   type CodexConsoleThread,
   type LocalCodexProjectDocsImportResponse,
+  type LocalContextSearchResult,
   type LocalDocumentReadStatusResponse,
   type LocalDocumentPreviewResponse,
   type LocalKnowledgeConcept,
@@ -42,6 +43,7 @@ import { useI18n } from "../i18n";
 const MarkdownPreview = lazy(() => import("@uiw/react-markdown-preview/nohighlight"));
 
 type ConsoleView = "brief" | "context_index" | "threads" | "runs" | "automations" | "artifacts" | "hooks" | "memory" | "handovers" | "skill_candidates";
+type LocalDocumentSyncScope = "local_only" | "personal_devices" | "team";
 type SkillCandidateAgentID = "claude-code" | "codex" | "cursor" | "gemini-cli";
 type CodexConsoleMemorySyncTarget = "profile" | "project" | "people";
 type CodexConsoleArtifactReviewStatus = "final" | "handoff" | "intermediate" | "evidence" | "log" | "ignored";
@@ -101,7 +103,6 @@ const SKILL_CANDIDATE_AGENT_OPTIONS: SkillCandidateAgentOption[] = [
   },
 ];
 
-const PROJECT_DOCS_UI_VERSION = "project-docs-ui-20260701-doc-pack-flow";
 const LOCAL_CONTEXT_MAX_MARKDOWN = 900;
 const LOCAL_CONTEXT_MAX_PROJECTS = 160;
 const LOCAL_CONTEXT_INDEX_PAGE_SIZE = 120;
@@ -109,6 +110,7 @@ const LOCAL_CONTEXT_DOC_ROW_HEIGHT = 108;
 const LOCAL_CONTEXT_DOC_ROW_OVERSCAN = 6;
 const LOCAL_CONTEXT_REVIEW_DECISIONS_KEY = "vola.local_context_review.decisions.v1";
 const LOCAL_CONTEXT_REVIEW_NOTES_KEY = "vola.local_context_review.notes.v1";
+const LOCAL_ASSET_POLICY_PATH = "/projects/private-doc-library/.vola/asset-policies.json";
 const LOCAL_CONTEXT_REVIEW_OPTIONS: Array<{ decision: LocalContextReviewDecision; zh: string; en: string }> = [
   { decision: "final", zh: "标记最终资料", en: "Mark final" },
   { decision: "skill", zh: "加入 Skill 候选", en: "Skill candidate" },
@@ -127,6 +129,12 @@ function readLocalContextReviewRecord(key: string): Record<string, string> {
   } catch {
     return {};
   }
+}
+
+function localDocumentScopeFromSearch(search: string): LocalDocumentSyncScope {
+  const value = new URLSearchParams(search).get("scope");
+  if (value === "local_only" || value === "personal_devices" || value === "team") return value;
+  return "personal_devices";
 }
 
 function writeLocalContextReviewRecord(key: string, value: Record<string, string>) {
@@ -667,21 +675,6 @@ function mergeLocalKnowledgeGitStatuses(
   };
 }
 
-function localKnowledgeGitSummary(docs: LocalKnowledgeDocument[]) {
-  return docs.reduce(
-    (acc, doc) => {
-      if (doc.git_root) acc.inGit += 1;
-      if (doc.git_tracked) acc.tracked += 1;
-      if (doc.git_staged) acc.staged += 1;
-      if (doc.git_root && !doc.git_tracked && !doc.git_ignored) acc.untracked += 1;
-      if (doc.git_ignored) acc.ignored += 1;
-      if (doc.git_worktree_status && !doc.git_staged) acc.changed += 1;
-      return acc;
-    },
-    { inGit: 0, tracked: 0, staged: 0, untracked: 0, ignored: 0, changed: 0 },
-  );
-}
-
 function localKnowledgeGitLabel(doc: LocalKnowledgeDocument, tx: (zh: string, en: string) => string) {
   if (doc.git_error) return tx("Git 状态未知", "Git status unknown");
   if (!doc.git_root) return tx("非 Git 项目", "Not in Git");
@@ -1096,6 +1089,7 @@ export default function CodexConsolePage() {
   const standaloneProjectDocs = location.pathname.startsWith("/project-docs");
   const [data, setData] = useState<CodexConsoleResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [consoleLoadAttempted, setConsoleLoadAttempted] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [view, setView] = useState<ConsoleView>(() => standaloneProjectDocs ? "context_index" : consoleViewFromSearch(location.search));
@@ -1140,13 +1134,16 @@ export default function CodexConsolePage() {
   const [localGitStageUpdating, setLocalGitStageUpdating] = useState<"" | LocalGitStageAction>("");
   const [localContextError, setLocalContextError] = useState("");
   const [localContextQuery, setLocalContextQuery] = useState("");
+  const [localContextSearchQuery, setLocalContextSearchQuery] = useState("");
+  const [localContextSearchResults, setLocalContextSearchResults] = useState<LocalContextSearchResult[]>([]);
+  const [localContextSearching, setLocalContextSearching] = useState(false);
   const [localContextCategory, setLocalContextCategory] = useState<LocalContextCategory | "all">("all");
   const [selectedLocalContextPaths, setSelectedLocalContextPaths] = useState<string[]>([]);
   const [activeLocalContextPath, setActiveLocalContextPath] = useState("");
   const [teams, setTeams] = useState<Team[]>([]);
   const [localDocumentUpload, setLocalDocumentUpload] = useState<LocalDocumentLibraryUploadResponse | null>(null);
   const [localDocumentUploading, setLocalDocumentUploading] = useState(false);
-  const [localDocumentShareToTeam, setLocalDocumentShareToTeam] = useState(false);
+  const [localDocumentScope, setLocalDocumentScope] = useState<LocalDocumentSyncScope>(() => localDocumentScopeFromSearch(location.search));
   const [localDocumentPublicShare, setLocalDocumentPublicShare] = useState(false);
   const [localDocumentTeamID, setLocalDocumentTeamID] = useState("");
   const [activeDocumentReadStatus, setActiveDocumentReadStatus] = useState<LocalDocumentReadStatusResponse | null>(null);
@@ -1166,6 +1163,12 @@ export default function CodexConsolePage() {
     { id: "cursor", name: "Cursor", platform: "cursor", install_path_hint: ".cursor/rules", supports_apply: false, export_supported: true },
     { id: "gemini-cli", name: "Gemini CLI", platform: "gemini-cli", install_path_hint: "Export package; manual GEMINI.md integration", supports_apply: false, export_supported: true },
   ]);
+  const localDocumentShareToTeam = localDocumentScope === "team";
+
+  useEffect(() => {
+    if (!standaloneProjectDocs) return;
+    setLocalDocumentScope(localDocumentScopeFromSearch(location.search));
+  }, [location.search, standaloneProjectDocs]);
   const localContextProgressTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -1274,10 +1277,12 @@ export default function CodexConsolePage() {
     setLocalContextError("");
     try {
       const nextTeams = await api.getTeams();
-      setTeams(nextTeams || []);
-      setLocalDocumentTeamID((current) => current || nextTeams.find((team) => team.can_write)?.id || nextTeams[0]?.id || "");
+      const writableTeams = (nextTeams || []).filter((team) => team.can_write);
+      setTeams(writableTeams);
+      setLocalDocumentTeamID((current) => writableTeams.some((team) => team.id === current) ? current : writableTeams[0]?.id || "");
     } catch {
       setTeams([]);
+      setLocalDocumentTeamID("");
     }
     try {
       const trackedRootsResponse = await api.getLocalLibraryRoots();
@@ -1303,9 +1308,13 @@ export default function CodexConsolePage() {
     }
     if (quiet) setRefreshing(true);
     else setLoading(true);
+    setConsoleLoadAttempted(true);
     setError("");
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
     try {
-      const next = await api.getCodexConsole();
+      const next = await api.getCodexConsole(controller.signal);
+      window.clearTimeout(timeout);
       setData(next);
       try {
         const assignmentsData = await api.getSkillAssignments();
@@ -1317,10 +1326,12 @@ export default function CodexConsolePage() {
       }
       try {
         const nextTeams = await api.getTeams();
-        setTeams(nextTeams || []);
-        setLocalDocumentTeamID((current) => current || nextTeams.find((team) => team.can_write)?.id || nextTeams[0]?.id || "");
+        const writableTeams = (nextTeams || []).filter((team) => team.can_write);
+        setTeams(writableTeams);
+        setLocalDocumentTeamID((current) => writableTeams.some((team) => team.id === current) ? current : writableTeams[0]?.id || "");
       } catch (e) {
         setTeams([]);
+        setLocalDocumentTeamID("");
       }
       setSelectedThreadID((current) => current || next.threads[0]?.id || "");
       setSelectedRunID((current) => current || next.runs[0]?.id || "");
@@ -1331,8 +1342,11 @@ export default function CodexConsolePage() {
       setSelectedHandoverID((current) => current || next.handovers[0]?.id || "");
       setSelectedSkillCandidateID((current) => current || next.skill_candidates.find((item) => !isArchivedSkillCandidate(item))?.id || next.skill_candidates[0]?.id || "");
     } catch (err: any) {
-      setError(err?.message || tx("加载 Codex Console 失败", "Failed to load Codex Console"));
+      setError(err?.name === "AbortError"
+        ? tx("整理本机 Codex 资料超时。可以重试，或先进入“项目文档”处理 Markdown。", "Organizing local Codex data timed out. Retry, or use Project Docs to work with Markdown first.")
+        : err?.message || tx("加载 Codex Console 失败", "Failed to load Codex Console"));
     } finally {
+      window.clearTimeout(timeout);
       setLoading(false);
       setRefreshing(false);
     }
@@ -1343,9 +1357,9 @@ export default function CodexConsolePage() {
   }, []);
 
   useEffect(() => {
-    if (view === "context_index" || data || loading) return;
+    if (view === "context_index" || data || loading || consoleLoadAttempted) return;
     void load();
-  }, [view, data, loading]);
+  }, [view, data, loading, consoleLoadAttempted]);
 
   const selectedThread = useMemo(
     () => data?.threads.find((item) => item.id === selectedThreadID) || data?.threads[0] || null,
@@ -1505,12 +1519,11 @@ export default function CodexConsolePage() {
 
   const buildLocalContextIndexFromRoots = async (rootsList: LocalLibraryTrackedRoot[]) => {
     const trackedRoots = rootsList
+      .filter((root) => !root.disabled)
       .map((root) => `${root.path || ""}`.trim())
       .filter(Boolean);
     const scanRoots = trackedRoots.slice(0, LOCAL_CONTEXT_MAX_PROJECTS);
-    const request = scanRoots.length
-      ? { roots: scanRoots, max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS }
-      : { max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS };
+    const request = { max_markdown: LOCAL_CONTEXT_MAX_MARKDOWN, max_projects: LOCAL_CONTEXT_MAX_PROJECTS };
     setLocalKnowledgeIndex(null);
     const started = await api.startLocalLibraryIndexTask(request);
     setLocalContextTaskID(started.id);
@@ -1766,6 +1779,37 @@ export default function CodexConsolePage() {
     setSelectedLocalContextPaths(Array.from(new Set(localContextDocs.slice(0, 80).map((doc) => doc.path))));
   };
 
+  const persistLocalDocumentScope = async (result: LocalDocumentLibraryUploadResponse, scope: LocalDocumentSyncScope) => {
+    let policyNode: { content?: string; checksum?: string } | null = null;
+    try {
+      policyNode = await api.getTree(LOCAL_ASSET_POLICY_PATH);
+    } catch (err: any) {
+      const message = String(err?.message || err || "");
+      if (err?.status === 404 || /not found|不存在/i.test(message)) policyNode = null;
+      else throw err;
+    }
+    let policies: Record<string, LocalDocumentSyncScope> = {};
+    const parsed = JSON.parse(policyNode?.content || "{}");
+    if (parsed?.policies && typeof parsed.policies === "object" && !Array.isArray(parsed.policies)) {
+      policies = parsed.policies;
+    }
+    result.files.forEach((file) => {
+      policies[`document:${file.hub_path}`] = scope;
+    });
+    await api.writeTree(LOCAL_ASSET_POLICY_PATH, {
+      content: `${JSON.stringify({ version: "vola.asset-policies/v1", policies }, null, 2)}\n`,
+      mimeType: "application/json",
+      expectedChecksum: policyNode?.checksum,
+      metadata: {
+        source: "vola-project-docs",
+        asset_type: "sync_policy",
+        sync_channel: "vola-cloud",
+        exclude_from_git: true,
+        portable_copy: true,
+      },
+    });
+  };
+
   const saveSelectedLocalDocuments = async (explicitDocs?: LocalKnowledgeDocument[]) => {
     const docsToSave = explicitDocs?.length ? explicitDocs : selectedLocalContextDocs;
     if (!docsToSave.length) {
@@ -1791,11 +1835,22 @@ export default function CodexConsolePage() {
           ? docsToSave[0].title
           : tx("Vola Markdown 文档分享", "Vola Markdown document share"),
       });
+      let scopeWarning = "";
+      try {
+        await persistLocalDocumentScope(result, localDocumentScope);
+        window.sessionStorage.removeItem("vola.pending-sync-scope");
+      } catch (err: any) {
+        scopeWarning = tx(
+          " 文档副本已保存，但同步范围记录失败；请到资料页重新选择范围。",
+          " The document copies were saved, but the sync scope could not be recorded. Choose it again in Library.",
+        );
+        console.error("Failed to persist local document scope", err);
+      }
       setLocalDocumentUpload(result);
       setMemorySyncMessage(tx(
-        `已保存 ${result.files.length} 个 Markdown 到 Vola 文档库${result.team_root ? "，并同步到团队文档" : ""}${result.public_share ? "，公开只读分享已生成" : ""}。`,
-        `Saved ${result.files.length} Markdown files to the Vola document library${result.team_root ? ", copied to team documents" : ""}${result.public_share ? ", and created a public read-only share" : ""}.`,
-      ));
+        `已保存 ${result.files.length} 个 Markdown 到 Vola 文档库${localDocumentScope === "local_only" ? "，范围为仅本机" : result.team_root ? "，范围为团队共享" : "，范围为我的设备"}${result.public_share ? "，公开只读分享已生成" : ""}。`,
+        `Saved ${result.files.length} Markdown files to the Vola document library for ${localDocumentScope === "local_only" ? "this device only" : result.team_root ? "the team" : "your devices"}${result.public_share ? ", and created a public read-only share" : ""}.`,
+      ) + scopeWarning);
       setNoticeTarget(result.team_root ? "team" : "projects");
     } catch (err: any) {
       setLocalContextError(friendlyLocalContextError(err, tx("保存到文档库失败", "Failed to save to the document library"), tx));
@@ -1901,8 +1956,13 @@ export default function CodexConsolePage() {
     try {
       const response = await api.updateLocalLibraryRoots({
         roots: [
-          ...current.map((item) => ({ path: item.path, label: item.label || "" })),
-          { path, label: label || "" },
+          ...current.map((item) => ({
+            path: item.path,
+            label: item.label || "",
+            disabled: !!item.disabled,
+            exclude_patterns: item.exclude_patterns || [],
+          })),
+          { path, label: label || "", disabled: false, exclude_patterns: [] },
         ],
       });
       setLocalContextTrackedRoots(response.roots || []);
@@ -1928,6 +1988,24 @@ export default function CodexConsolePage() {
       await addTrackedRootSuggestion(selected, fileNameFromPath(selected));
     } catch (err: any) {
       setLocalContextError(err?.message || tx("选择目录失败。请在桌面端使用这个功能。", "Failed to choose a directory. Use this feature in the desktop app."));
+    }
+  };
+
+  const searchLatestLocalContext = async () => {
+    const query = localContextSearchQuery.trim();
+    if (!query) {
+      setLocalContextError(tx("请输入要搜索的本地资料问题或关键词。", "Enter a local material question or keyword to search."));
+      return;
+    }
+    setLocalContextSearching(true);
+    setLocalContextError("");
+    try {
+      const response = await api.searchLocalContext({ query, limit: 8 });
+      setLocalContextSearchResults(response.results || []);
+    } catch (err: any) {
+      setLocalContextError(friendlyLocalContextError(err, tx("搜索本地上下文失败", "Failed to search local context"), tx));
+    } finally {
+      setLocalContextSearching(false);
     }
   };
 
@@ -2204,28 +2282,27 @@ export default function CodexConsolePage() {
   ];
   const recordTabCount = recordConsoleTabs.reduce((total, [, , count]) => total + count, 0);
   const recordTabActive = recordConsoleTabs.some(([key]) => key === view);
-  const pageTitle = standaloneProjectDocs ? tx("项目文档", "Project Docs") : "Codex Console";
+  const pageTitle = standaloneProjectDocs ? tx("项目资料", "Project Sources") : "Codex Console";
   const pageSubtitle = standaloneProjectDocs
-    ? tx("扫描项目 Markdown，选择资料，保存 Vola 副本。", "Scan project Markdown, choose documents, and save Vola copies.")
+    ? tx("选择项目目录，保存来源明确且不进入项目 Git 的 Markdown 副本。", "Choose project folders and save provenanced Markdown copies outside project Git.")
     : tx("把最近 Codex 工作整理成待确认项、交接材料和可复用提示词。", "Turn recent Codex work into review items, handoff context, and reusable prompts.");
   const showLocalContextDetail = view !== "context_index" || !!localKnowledgeIndex || !!activeLocalContextDoc || selectedLocalContextDocs.length > 0 || !!localDocumentUpload;
 
   return (
     <div className="page codex-console-page">
-      <div className="page-header compact-header">
+      <header className="workspace-page-header codex-page-header">
         <div>
           <h2>{pageTitle}</h2>
-          <p className="page-subtitle">{pageSubtitle}</p>
+          <p>{pageSubtitle}</p>
         </div>
-        <div className="page-actions">
+        <div className="workspace-page-actions">
           {standaloneProjectDocs ? (
             <>
-              <button className="btn" type="button" disabled={localContextScanning} onClick={() => void importCodexProjectDocs()}>
-                {localContextScanning ? tx("扫描中...", "Scanning...") : tx("扫描 Codex 项目 Markdown", "Scan Codex project Markdown")}
-              </button>
               <button className="btn" type="button" disabled={localContextScanning} onClick={() => void scanLocalContextIndex()}>
-                {localContextScanning ? tx("索引中...", "Indexing...") : tx("扫描已登记目录", "Scan registered folders")}
+                {localContextScanning ? tx("扫描中...", "Scanning...") : tx("重新扫描", "Rescan")}
               </button>
+              <button className="btn" type="button" disabled={localContextScanning} onClick={() => void importCodexProjectDocs()}>{tx("从 Codex 发现", "Discover from Codex")}</button>
+              <button className="workspace-primary-button" type="button" disabled={localContextScanning} onClick={() => void pickTrackedRootDirectory()}>{tx("添加项目目录", "Add project folder")}</button>
             </>
           ) : (
             <>
@@ -2241,7 +2318,7 @@ export default function CodexConsolePage() {
             </>
           )}
         </div>
-      </div>
+      </header>
 
       {error && !standaloneProjectDocs ? <div className="alert alert-warn">{error}</div> : null}
       {memorySyncMessage ? (
@@ -2333,6 +2410,9 @@ export default function CodexConsolePage() {
                     selectedPaths={selectedLocalContextPaths}
                     activePath={activeLocalContextDoc?.path || ""}
                     query={localContextQuery}
+                    searchQuery={localContextSearchQuery}
+                    searchResults={localContextSearchResults}
+                    searching={localContextSearching}
                     category={localContextCategory}
                     scanning={localContextScanning}
                     taskStatus={localContextTaskStatus}
@@ -2340,7 +2420,6 @@ export default function CodexConsolePage() {
                     uploading={localDocumentUploading}
                     gitUpdating={localGitStageUpdating}
                     progress={localContextProgress}
-                    uiVersion={PROJECT_DOCS_UI_VERSION}
                     error={localContextError}
                     tx={tx}
                     locale={locale}
@@ -2350,6 +2429,8 @@ export default function CodexConsolePage() {
                     onImportCodex={() => void importCodexProjectDocs()}
                     onCancelScan={() => void cancelLocalContextIndexTask()}
                     onQueryChange={setLocalContextQuery}
+                    onSearchQueryChange={setLocalContextSearchQuery}
+                    onSearchLatest={() => void searchLatestLocalContext()}
                     onCategoryChange={setLocalContextCategory}
                     onTogglePath={toggleLocalContextPath}
                     onOpenPath={openLocalKnowledgePath}
@@ -2408,7 +2489,7 @@ export default function CodexConsolePage() {
                     prompt={selectedLocalContextPrompt}
                     teams={teams}
                     selectedTeamID={localDocumentTeamID}
-                    shareToTeam={localDocumentShareToTeam}
+                    syncScope={localDocumentScope}
                     createPublicShare={localDocumentPublicShare}
                     uploadResult={localDocumentUpload}
                     uploading={localDocumentUploading}
@@ -2424,7 +2505,7 @@ export default function CodexConsolePage() {
                     copied={copied}
                     standalone={standaloneProjectDocs}
                     onTeamChange={setLocalDocumentTeamID}
-                    onShareToTeamChange={setLocalDocumentShareToTeam}
+                    onSyncScopeChange={setLocalDocumentScope}
                     onCreatePublicShareChange={setLocalDocumentPublicShare}
                     onSaveLibrary={() => void saveSelectedLocalDocuments()}
                     onSaveActiveDoc={() => activeLocalContextDoc && void saveSelectedLocalDocuments([activeLocalContextDoc])}
@@ -2587,6 +2668,9 @@ function LocalContextIndex({
   selectedPaths,
   activePath,
   query,
+  searchQuery,
+  searchResults,
+  searching,
   category,
   scanning,
   taskStatus,
@@ -2594,7 +2678,6 @@ function LocalContextIndex({
   uploading,
   gitUpdating,
   progress,
-  uiVersion,
   error,
   tx,
   locale,
@@ -2603,6 +2686,8 @@ function LocalContextIndex({
   onScan,
   onCancelScan,
   onQueryChange,
+  onSearchQueryChange,
+  onSearchLatest,
   onCategoryChange,
   onTogglePath,
   onOpenPath,
@@ -2621,6 +2706,9 @@ function LocalContextIndex({
   selectedPaths: string[];
   activePath: string;
   query: string;
+  searchQuery: string;
+  searchResults: LocalContextSearchResult[];
+  searching: boolean;
   category: LocalContextCategory | "all";
   scanning: boolean;
   taskStatus: LocalKnowledgeIndexTaskResponse | null;
@@ -2628,7 +2716,6 @@ function LocalContextIndex({
   uploading: boolean;
   gitUpdating: "" | LocalGitStageAction;
   progress: LocalContextProgress | null;
-  uiVersion: string;
   error: string;
   tx: (zh: string, en: string) => string;
   locale: "zh-CN" | "en";
@@ -2637,6 +2724,8 @@ function LocalContextIndex({
   onScan: () => void;
   onCancelScan: () => void;
   onQueryChange: (value: string) => void;
+  onSearchQueryChange: (value: string) => void;
+  onSearchLatest: () => void;
   onCategoryChange: (value: LocalContextCategory | "all") => void;
   onTogglePath: (path: string) => void;
   onOpenPath: (path: string) => void;
@@ -2651,7 +2740,6 @@ function LocalContextIndex({
 }) {
   const groups = buildLocalContextGroups(docs);
   const categories: Array<LocalContextCategory | "all"> = ["all", "important", "project", "skills", "mcp", "handoff", "research", "docs", "other"];
-  const gitSummary = localKnowledgeGitSummary(index?.documents || []);
   const selectedDocsForGit = (index?.documents || []).filter((doc) => selectedPaths.includes(doc.path));
   const selectedCanStage = selectedDocsForGit.some(canStageLocalKnowledgeDoc);
   const selectedCanUnstage = selectedDocsForGit.some(canUnstageLocalKnowledgeDoc);
@@ -2660,11 +2748,10 @@ function LocalContextIndex({
     <div className="local-context-index">
       <div className="local-context-toolbar">
         <div>
-          <strong>{tx("项目 Markdown 资料", "Project Markdown library")}</strong>
-          <p>{tx("扫描 Codex 项目或已登记目录。Vola 不自动展开桌面、文稿、下载、音乐、图片或系统应用。", "Scan Codex projects or registered folders. Vola does not expand Desktop, Documents, Downloads, Music, Pictures, or system apps automatically.")}</p>
-          <small className="local-context-ui-version">{uiVersion}</small>
+          <strong>{tx("选择 Markdown", "Choose Markdown")}</strong>
+          <p>{tx("只显示已添加项目目录中的 Markdown；原始文件不会被改写。", "Only Markdown from added project folders is shown; source files are not modified.")}</p>
         </div>
-        {!standalone || scanning || selectedPaths.length ? (
+        {!standalone || scanning ? (
           <div className="local-context-toolbar-actions">
             {!standalone ? (
               <>
@@ -2681,7 +2768,7 @@ function LocalContextIndex({
                 {taskCanceling || taskStatus?.status === "canceling" ? tx("停止中...", "Stopping...") : tx("停止扫描", "Stop scan")}
               </button>
             ) : null}
-            {selectedPaths.length ? (
+            {!standalone && selectedPaths.length ? (
               <button className="btn btn-sm btn-primary" type="button" disabled={uploading || scanning} onClick={onSaveLibrary}>
                 {uploading ? tx("保存中...", "Saving...") : tx("保存所选到 Vola", "Save selected to Vola")}
               </button>
@@ -2690,12 +2777,12 @@ function LocalContextIndex({
         ) : null}
       </div>
 
-      <LocalContextProgressBar progress={progress || {
+      {(scanning || progress || taskStatus) ? <LocalContextProgressBar progress={progress || {
         percent: 0,
         title: tx("准备扫描", "Ready to scan"),
         detail: tx("点击“扫描 Codex 项目 Markdown”后，只读取非保护区里的项目目录；桌面、文稿、下载、音乐、图片和系统应用会跳过。", "Click Scan Codex project Markdown to read project folders outside protected areas only; Desktop, Documents, Downloads, Music, Pictures, and system apps are skipped."),
         tone: "idle",
-      }} tx={tx} />
+      }} tx={tx} /> : null}
       {taskStatus ? (
         <div className="local-context-task-note">
           <span>{tx("后台任务", "Background task")}: {localKnowledgeTaskStatusLabel(taskStatus.status, tx)}</span>
@@ -2710,30 +2797,8 @@ function LocalContextIndex({
         <div className="local-context-stats">
           <span>{tx(`${index.stats.projects_shown} 个项目`, `${index.stats.projects_shown} projects`)}</span>
           <span>{tx(`${index.documents.length} 个 Markdown`, `${index.documents.length} Markdown files`)}</span>
-          <span>{tx(`${gitSummary.tracked} 个 Git 管理中`, `${gitSummary.tracked} tracked by Git`)}</span>
-          <span>{tx(`${gitSummary.untracked} 个未跟踪`, `${gitSummary.untracked} untracked`)}</span>
-          <span>{tx(`${gitSummary.staged} 个已暂存`, `${gitSummary.staged} staged`)}</span>
-          <span>{tx(`${index.concepts.length} 个概念`, `${index.concepts.length} concepts`)}</span>
-          <span>{tx(`${index.links.filter((link) => link.resolved).length} 条已解析链接`, `${index.links.filter((link) => link.resolved).length} resolved links`)}</span>
           <span>{tx(`${selectedPaths.length} 个已选择`, `${selectedPaths.length} selected`)}</span>
           {index.stats.sensitive_files ? <span>{tx(`${index.stats.sensitive_files} 个敏感候选已隐藏`, `${index.stats.sensitive_files} sensitive candidates hidden`)}</span> : null}
-        </div>
-      ) : null}
-
-      {index ? (
-        <div className="local-context-git-note">
-          <div>
-            <strong>{tx("本次扫描状态", "Current scan status")}</strong>
-            <span>{tx(
-              `找到 ${index.stats.markdown_found} 个 Markdown，当前展示 ${index.stats.markdown_shown} 个；保存后生成 Vola Hub 副本，可云端同步，默认不加入项目 Git。`,
-              `Found ${index.stats.markdown_found} Markdown files and currently showing ${index.stats.markdown_shown}; saving creates Vola Hub copies that can sync through cloud and are not added to project Git by default.`,
-            )}</span>
-          </div>
-          <div className="local-document-read-status-pills">
-            <span>{tx("原文路径保留", "Original path kept")}</span>
-            <span>{tx("Hub 副本可同步", "Hub copy can sync")}</span>
-            <span>{tx("默认不进 Git", "Skips Git by default")}</span>
-          </div>
         </div>
       ) : null}
 
@@ -2747,10 +2812,12 @@ function LocalContextIndex({
       ) : null}
 
       {index ? (
-        <div className="local-context-git-note">
+        <details className="local-context-advanced-panel">
+          <summary><span><strong>{tx("项目 Git", "Project Git")}</strong><small>{tx("暂存与移出暂存区", "Stage or unstage source files")}</small></span></summary>
+        <div className="local-context-git-note is-inside">
           <div>
             <strong>{tx("项目 Git 状态", "Project Git status")}</strong>
-            <span>{tx("这里管理的是原项目的 Git 暂存区；保存到 Vola 是另一份云端可同步资料，不会自动提交到项目仓库。", "This controls the original project's Git staging area; saving to Vola creates separate cloud-syncable material and does not commit to the project repository.")}</span>
+            <span>{tx("这里管理原项目的 Git 暂存区；保存到 Vola 会生成独立副本，不会自动提交到项目仓库。", "This controls the source project's Git staging area. Saving to Vola creates separate copies and does not commit them to the project repository.")}</span>
           </div>
           <div>
             <button className="btn btn-sm" type="button" disabled={!selectedPaths.length || !selectedCanStage || scanning || !!gitUpdating} onClick={() => onGitStage(selectedPaths, "stage")}>
@@ -2761,9 +2828,10 @@ function LocalContextIndex({
             </button>
           </div>
         </div>
+        </details>
       ) : null}
 
-      {index ? (
+      {index && !standalone ? (
         <div className="local-context-package-action">
           <div>
             <strong>{tx("所选资料包", "Selected doc pack")}</strong>
@@ -2780,6 +2848,55 @@ function LocalContextIndex({
             {uploading ? tx("保存中...", "Saving...") : tx("保存所选到 Vola", "Save selected to Vola")}
           </button>
         </div>
+      ) : null}
+
+      {index ? (
+        <details className="local-context-advanced-panel">
+          <summary><span><strong>{tx("索引搜索", "Index search")}</strong><small>{tx("在最近一次扫描结果中查找", "Search the latest scan")}</small></span></summary>
+        <div className="local-context-git-note is-inside">
+          <div>
+            <strong>{tx("搜索最近索引", "Search latest index")}</strong>
+            <span>{tx("按问题或关键词搜索最近一次完成的本地 Markdown 索引。", "Search the latest completed local Markdown index by question or keyword.")}</span>
+            {searchResults.length ? (
+              <div className="project-bundle-paths" style={{ marginTop: 8 }}>
+                {searchResults.map((result) => (
+                  <div key={result.path} className="project-bundle-path-row">
+                    <span className="project-bundle-path-label">{result.title || fileNameFromPath(result.path)}</span>
+                    <div className="project-bundle-path-value">
+                      <div>{result.snippet || result.path}</div>
+                      <small>{sourceShortPath(result.path)} · {tx(`分数 ${result.score}`, `score ${result.score}`)}</small>
+                    </div>
+                    <div className="project-bundle-path-actions">
+                      <button className="btn btn-sm" type="button" onClick={() => onOpenPath(result.path)}>
+                        {tx("打开", "Open")}
+                      </button>
+                      <button className="btn btn-sm" type="button" onClick={() => onTogglePath(result.path)}>
+                        {selectedPaths.includes(result.path) ? tx("取消选择", "Unselect") : tx("选择", "Select")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          <div className="project-bundle-path-actions">
+            <input
+              className="form-control"
+              type="text"
+              value={searchQuery}
+              onChange={(event) => onSearchQueryChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") onSearchLatest();
+              }}
+              placeholder={tx("例如：桌面端发布验证", "Example: desktop release verification")}
+              disabled={searching}
+            />
+            <button className="btn btn-sm" type="button" disabled={searching || !searchQuery.trim()} onClick={onSearchLatest}>
+              {searching ? tx("搜索中...", "Searching...") : tx("搜索", "Search")}
+            </button>
+          </div>
+        </div>
+        </details>
       ) : null}
 
       {index ? (
@@ -2816,10 +2933,10 @@ function LocalContextIndex({
           </div>
           <div className="local-context-tracked-roots-list">
             {visibleTrackedRoots.map((root) => (
-              <span key={root.path} className={root.exists ? "local-context-tracked-root-chip" : "local-context-tracked-root-chip is-missing"}>
+              <span key={root.path} className={!root.exists || root.disabled ? "local-context-tracked-root-chip is-missing" : "local-context-tracked-root-chip"}>
                 <span>
                   {root.label?.trim() || fileNameFromPath(root.path)}
-                  <em>{root.exists ? tx("可读取原文", "Original available") : tx("本机缺项目", "Missing here")}</em>
+                  <em>{root.disabled ? tx("已暂停", "Paused") : root.exists ? tx("可读取原文", "Original available") : tx("本机缺项目", "Missing here")}</em>
                 </span>
                 <small>{sourceShortPath(root.path)}</small>
               </span>
@@ -3185,7 +3302,7 @@ function LocalContextDetail({
   prompt,
   teams,
   selectedTeamID,
-  shareToTeam,
+  syncScope,
   createPublicShare,
   uploadResult,
   uploading,
@@ -3201,7 +3318,7 @@ function LocalContextDetail({
   copied,
   standalone,
   onTeamChange,
-  onShareToTeamChange,
+  onSyncScopeChange,
   onCreatePublicShareChange,
   onSaveLibrary,
   onSaveActiveDoc,
@@ -3223,7 +3340,7 @@ function LocalContextDetail({
   prompt: string;
   teams: Team[];
   selectedTeamID: string;
-  shareToTeam: boolean;
+  syncScope: LocalDocumentSyncScope;
   createPublicShare: boolean;
   uploadResult: LocalDocumentLibraryUploadResponse | null;
   uploading: boolean;
@@ -3239,7 +3356,7 @@ function LocalContextDetail({
   copied: string;
   standalone?: boolean;
   onTeamChange: (value: string) => void;
-  onShareToTeamChange: (value: boolean) => void;
+  onSyncScopeChange: (value: LocalDocumentSyncScope) => void;
   onCreatePublicShareChange: (value: boolean) => void;
   onSaveLibrary: () => void;
   onSaveActiveDoc: () => void;
@@ -3546,47 +3663,53 @@ function LocalContextDetail({
             {uploading ? tx("保存中...", "Saving...") : tx("保存所选文档", "Save selected")}
           </button>
         </div>
-        <div className="local-document-share-options">
-          <label>
-            <input
-              type="checkbox"
-              checked={shareToTeam}
-              disabled={!teams.length}
-              onChange={(event) => onShareToTeamChange(event.target.checked)}
-            />
-            <span>{tx("同步到团队文档", "Copy to team documents")}</span>
-          </label>
-          <select
-            value={selectedTeamID}
-            disabled={!shareToTeam || !teams.length}
-            onChange={(event) => onTeamChange(event.target.value)}
-            aria-label={tx("选择团队", "Select team")}
-          >
-            {teams.length ? teams.map((team) => (
-              <option key={team.id} value={team.id}>{team.name} / {team.slug}</option>
-            )) : <option value="">{tx("暂无团队", "No teams")}</option>}
-          </select>
-          <label>
-            <input
-              type="checkbox"
-              checked={createPublicShare}
-              onChange={(event) => onCreatePublicShareChange(event.target.checked)}
-            />
-            <span>{tx("生成公开只读分享", "Create public read-only share")}</span>
-          </label>
+        <div className="local-document-scope-block">
+          <div className="local-document-scope-head">
+            <strong>{tx("同步范围", "Sync scope")}</strong>
+            <span>{tx("保存前确认", "Confirm before saving")}</span>
+          </div>
+          <div className="local-document-scope-options" role="group" aria-label={tx("同步范围", "Sync scope")}>
+            <button type="button" className={syncScope === "local_only" ? "is-active" : ""} onClick={() => onSyncScopeChange("local_only")}>
+              <strong>{tx("仅本机", "This device")}</strong><span>{tx("云同步会跳过", "Skipped by cloud sync")}</span>
+            </button>
+            <button type="button" className={syncScope === "personal_devices" ? "is-active" : ""} onClick={() => onSyncScopeChange("personal_devices")}>
+              <strong>{tx("我的设备", "My devices")}</strong><span>{tx("通过 Hub 使用", "Available through Hub")}</span>
+            </button>
+            <button type="button" disabled={!teams.length} className={syncScope === "team" ? "is-active" : ""} onClick={() => onSyncScopeChange("team")}>
+              <strong>{tx("团队共享", "Team")}</strong><span>{teams.length ? tx("发布到团队空间", "Publish to team workspace") : tx("暂无团队", "No team available")}</span>
+            </button>
+          </div>
+          {syncScope === "team" ? (
+            <select value={selectedTeamID} disabled={!teams.length} onChange={(event) => onTeamChange(event.target.value)} aria-label={tx("选择团队", "Select team")}>
+              {teams.length ? teams.map((team) => (
+                <option key={team.id} value={team.id}>{team.name} / {team.slug}</option>
+              )) : <option value="">{tx("暂无团队", "No teams")}</option>}
+            </select>
+          ) : null}
+          <details className="local-document-share-advanced">
+            <summary>{tx("公开分享", "Public sharing")}</summary>
+            <label>
+              <input type="checkbox" checked={createPublicShare} onChange={(event) => onCreatePublicShareChange(event.target.checked)} />
+              <span>{tx("生成公开只读链接", "Create a public read-only link")}</span>
+            </label>
+          </details>
         </div>
-        <div className="local-document-thinking-rule">
+        {!standalone ? <div className="local-document-thinking-rule">
           <strong>{tx("防止只收藏不思考", "Avoid passive collecting")}</strong>
           <span>{tx("保存后先写当前问题，只读 3-5 篇，最后必须产出 Skill、MCP 说明、项目决策或待验证问题。", "After saving, state the current question, read only 3-5 docs, then produce a Skill, MCP note, project decision, or verification question.")}</span>
-        </div>
+        </div> : null}
         {uploadResult ? (
           <div className="local-document-result">
             <div className="local-document-result-policy">
               <strong>{tx("保存策略", "Save policy")}</strong>
-              <span>{tx("当前保存的是 Vola Hub 副本；可以云端同步和团队共享，默认不会写入原项目 Git。", "These are Vola Hub copies; they can sync through cloud and team sharing, and are not written into the original project Git by default.")}</span>
+              <span>{syncScope === "local_only"
+                ? tx("副本只保存在当前电脑，云同步会跳过，原项目 Git 保持不变。", "The copies stay on this computer, cloud sync skips them, and the source project Git remains unchanged.")
+                : syncScope === "team"
+                  ? tx("副本已发布到所选团队空间，原项目 Git 保持不变。", "The copies were published to the selected team workspace, and the source project Git remains unchanged.")
+                  : tx("副本可通过 Vola Hub 在我的设备间使用，原项目 Git 保持不变。", "The copies can be used across my devices through Vola Hub, and the source project Git remains unchanged.")}</span>
               <div className="local-document-read-status-pills">
-                <span>{tx("Hub 副本", "Hub copy")}</span>
-                <span>{tx("云端可同步", "Cloud syncable")}</span>
+                <span>{tx("Vola 副本", "Vola copy")}</span>
+                <span>{syncScope === "local_only" ? tx("仅本机", "This device") : syncScope === "team" ? tx("团队共享", "Team") : tx("我的设备", "My devices")}</span>
                 <span>{tx("跳过 Git", "Skips Git")}</span>
               </div>
             </div>

@@ -4,7 +4,7 @@
 
 客户反馈集中在一个问题：如果 Vola 只被理解成 Skill 备份工具，GitHub、WebDAV、坚果云或 skillstash 这类方案会显得更直接。Vola 更适合承担 Agent 个人数据 Hub 的角色，统一管理 AI 工具可使用的 profile、memory、projects、conversations、skills、vault 和连接权限。
 
-这个计划用于记录后续迭代方向。页面调整保持现有视觉风格，不引入新的设计系统，不改已有布局基调。
+这个计划用于记录后续迭代方向。2026-07-11 起，桌面端采用“设备台账”信息架构，统一来源链、同步范围和设备可用状态；此前“保持现有布局基调”的限制不再适用。
 
 ## 当前进度
 
@@ -17,7 +17,19 @@
 - 阶段 6 主体完成：已补生产部署可靠性，包括 K8s Git mirror 持久卷、管理员运维状态接口、备份恢复手册和页面状态摘要。
 - 阶段 7 主体完成：外部备份已有自动计划、运行历史、最近失败展示、保留策略、恢复预览和恢复应用入口；真实恢复演练和告警通道仍需继续。
 - 阶段 8 进行中：Codex Console 已能展示 Codex Threads、Goals、Automations、Runs、Artifacts、Hooks、Memory 候选、Handover Summary 和候选 Skill 草稿，支持把选中的 Codex / Chronicle 记忆同步到 Vola profile memory 或 project context，并保存 Memory Review 状态；Hooks 已加入基础风险分析，profile memory conflict 已支持处理动作；Handover 已能保存为项目文件，候选 Skill 已能保存为 Hub 草稿并写入 manifest，也能分配给 Codex、Claude Code、Cursor、Gemini CLI 生成同步或导出预览。
-- 阶段 9 待开始：围绕“连接第一个本机工具、确认 Vola 可用、同步团队资产”降低使用成本。原则和竞品调研已经整理到 `docs/core-principles.zh-CN.md` 与 `docs/agent-data-hub-competitor-research.zh-CN.md`。
+- 阶段 9 方向已调整：首次使用从“连接第一个本机工具”改为“添加一份不进入 Git 的私有资料并选择同步范围”。连接 Codex / Claude Code 属于资产可用后的下一步。
+- 阶段 10 已缩小范围：本地 Agent Context Client 继续服务授权目录、Markdown、SQLite FTS、来源引用和片段读取；知识图谱、自动记忆、复杂语义搜索及 embedding 路线暂停。详细计划见 `docs/local-agent-context-client-plan.zh-CN.md`。
+- 阶段 11 进行中：私有 Agent 资产多端使用与设备台账。详细方案见 `docs/private-agent-assets-multidevice-plan-2026-07-11.zh-CN.md`。
+- 2026-07-13 产品决定：Basic Memory 是用户可选采用的外部产品，不是 Vola 依赖。Vola 继续管理 Markdown 来源、Hub portable copy、同步范围和设备状态；后续只在真实需求出现时考虑目录识别、MCP 上下文交付和 Markdown 导入 / 导出。
+
+## 已暂停的扩展方向（2026-07-13）
+
+- 通用知识图谱。
+- 自动记忆、自动扫描后直接沉淀长期记忆。
+- 复杂语义搜索、embedding 模型和向量索引产品化。
+- 把 Basic Memory 嵌入 Vola 或设为必需服务。
+
+现有 profile / memory 文件、Memory Candidate 人工审查、Memory Sync、SQLite FTS、来源引用和片段读取继续维护。暂停表示不增加上述复杂能力，不表示删除已有受控功能。
 
 ## 整体完成度快照（2026-05-10）
 
@@ -329,11 +341,11 @@
 - Artifact Registry 已能把 Console 识别到的交付物保存为 `/platforms/codex/console/artifacts.json`，记录项目、线程、来源路径和保存时间；目前仍是索引资产，不提供预览或打开文件。
 - Skill Candidates 已加入前端 tab 和详情页，可查看名称、项目、置信度、工具调用、交付物、信号、来源路径和 `SKILL.md` 候选草稿，支持编辑、复制和保存到 `/skills/_candidates/<slug>/`，写入 `SKILL.md`、`candidate.vola.json` 和 `manifest.vola.json`。
 - 当前定位确认：Vola 是个人 Agent 数据层，Codex Console 是本地工作记录模块，不替代 Codex Desktop。
-- 桌面端已从旧的 `src-tauri` 路径确认迁移到 `desktop/` 工程；Tauri 壳加载 `web/dist`，并启动 Go sidecar。
-- 桌面端 sidecar 构建已改为生成 `desktop/sidecars/vola-<target-triple>`，避免写入仓库根目录 `bin/vola`。
+- 2026-06-08 曾使用 `desktop/` 工程验证一条实验桌面链路；该记录不再代表当前正式发布入口。
+- 当前正式发布入口是 `src-tauri/`：版本、updater、GitHub Release workflow 和 `v0.1.16` 发版记录都以该工程为准。后续桌面修改与验收不得再引用 `desktop/target/.../Vola.app` 作为当前产物。
 - 桌面前端已通过 Tauri command 获取本机 sidecar API 根地址；返回值带 `/api`，桌面首页和 Codex Console 能正常请求本地 API。
 - 桌面构建流程已补资源同步检查：release 构建先生成 `web/dist`，再复制到 `internal/web/dist` 并构建 Go sidecar，避免 sidecar 内嵌旧前端。
-- 新增 `npm --prefix desktop run check:runtime -- --require-new`，用于检查是否仍有旧 `src-tauri` Vola 进程。旧进程存在时必须先退出再验证桌面端。
+- `desktop/scripts/check-desktop-runtime.mjs` 属于历史实验链路；正式桌面验收应使用 `src-tauri/target/<target>/release/bundle/` 产物和当前 release workflow。
 - Codex Console 默认页已从双栏看板改为单列阅读流：主内容展示可复制给下次 AI 的提示词、Vola 已整理好的内容、提示词建议和长期记忆价值；专业资料入口默认收起，避免普通用户先看到原始数量。
 - Memory Sync 支持写入前编辑候选内容，前端通过记忆详情页编辑，后端通过 `content_overrides` 写入编辑后的文本。
 - Profile memory conflict 支持手工编辑合并结果，前端通过“合并后写入内容”编辑框提交，后端通过 `merged_content` 写入最终 profile memory。
@@ -350,6 +362,8 @@
 - 候选 Skill 的真实本地同步验证和状态流转。
 
 ## 阶段 9：降低首次使用成本
+
+> 本节保留历史实现记录。2026-07-11 后的首次路径以阶段 11 为准。
 
 目标：
 
@@ -431,6 +445,52 @@
 - 真实恢复演练：从 Postgres dump + 外部 ZIP/GitHub 仓库恢复到临时环境并记录结果。
 - WebDAV / S3-compatible 保留策略的远端删除已按历史对象名实现，但仍需要对坚果云、R2、OSS、MinIO 等真实服务做兼容性验证。
 
+## 阶段 10：本地 Agent Context Client
+
+目标：
+
+- 把本地项目 Markdown 索引升级为 Agent 可直接使用的上下文来源。
+- 在不改变 Vola 核心定位的前提下，支持用户明确选择的本机资料进入搜索、索引和审查流程。
+- 让 Codex、Claude Code 和其他 MCP 客户端能先搜索资料，再按需读取摘要、片段、章节和来源状态。
+
+交付：
+
+- 安全目录授权：目录选择、标签、排除规则、最近扫描状态和资源上限。
+- 后台索引任务：暂停、继续、取消、错误记录、最近成功时间和重启后查看结果。
+- 统一索引模型：source、document、section、chunk、concept、link、backlink、metadata。
+- 全文检索：先基于 SQLite FTS，支持标题、路径、正文片段、标签、项目和文件类型过滤。
+- Agent 阅读 MCP/API：搜索、目录、摘要、片段、章节和来源状态。
+- 文档类型扩展：Markdown 稳定后再加入 html、PDF、docx、epub 和邮件归档。
+- 暂停项：语义检索、embedding、知识图谱和自动记忆不进入当前交付。
+
+验收：
+
+- Vola 不静默扫描整台电脑，不默认上传本机原文。
+- 用户能清楚看到哪些目录已经授权、最近何时索引、哪些资料可被 Agent 读取。
+- Agent 每次读取都返回来源路径、Hub path 或原文状态，以及可追踪的片段范围。
+- 不安装 Basic Memory 或任何 embedding 服务时，关键词检索仍可正常使用。
+- 非 Markdown 文件解析失败不会影响 Markdown 索引。
+
+优先级：
+
+- 先做安全目录授权、后台任务和全文检索。
+- 再做 Agent 阅读工具，让现有 Markdown 能力通过 MCP/API 被 Codex 和 Claude Code 使用。
+- PDF、电子书和邮件仍属于后续候选；语义检索、知识图谱和自动记忆暂停，恢复需要新的产品决定。
+
+当前进展（2026-07-12）：
+
+- tracked root 已增加启用状态、排除规则和最近错误。
+- 本地扫描和后台索引任务已使用 tracked root 配置。
+- 项目文档页已支持暂停 / 启用目录。
+- 项目文档页已支持编辑目录排除规则。
+- 已新增本地上下文搜索 API：`POST /api/local/library/context/search`。
+- 后台索引任务完成后会写入本机 SQLite FTS，搜索 API 优先查询 FTS。
+- 已新增片段读取 API：`POST /api/local/library/context/read-snippets`。
+- Vola Desktop MCP 已增加 `search_local_context` 和 `read_local_context_snippets`，只在本地模式暴露，并使用 `read:tree` 权限。
+- tracked roots 授权配置改为设备本地；保存目录、暂停状态或排除规则后会撤销旧 FTS 与旧任务缓存，重新索引前 Agent 不可继续读取。
+- Codex Console 的项目 Markdown 区已增加最近索引搜索入口。
+- 后端已有暂停目录、排除规则、搜索、片段读取、MCP 工具和授权撤销测试；本次新增部分按用户要求未执行测试或前端构建。
+
 2026-06-08 Codex Console 默认页调整：
 
 - 默认页改成单列阅读流，移除右侧专业详情栏，避免提示词建议和长期记忆摘要被挤压。
@@ -454,3 +514,55 @@
 - 后端测试扩展为四个 Agent 同时分配，断言写入 `/settings/agent-skill-assignments.json`，并确认预览不会写入 Codex / Claude Code 临时本地目录。
 - 已验证：TypeScript 检查、Vite build、`GOCACHE=/private/tmp/vola-go-cache go test ./internal/api -run 'TestSQLiteSharedServerLocalCodexConsoleSkillCandidateSave$'`、桌面 `.app` 中多 Agent 选择器显示和 Claude Code 勾选。
 - 未执行：真实候选的分配按钮点击，避免向当前本机 Hub 写入测试分配。
+
+## 阶段 11：私有 Agent 资产多端使用与设备台账
+
+目标：
+
+- 让不适合进入项目 Git 的 Markdown、Skill 和 MCP 在多台电脑上可用。
+- 每项资产显示原始来源、Hub 副本、同步范围和当前设备状态。
+- MCP 只同步脱敏定义，路径与凭证按设备配置。
+- 桌面端从功能入口集合改为设备台账工作台。
+
+本次交付：
+
+- 核心定位和主流程调整为“添加 -> 分级 -> portable copy -> Hub 同步 -> 设备恢复 -> Agent 使用 -> 人工确认”。
+- 本机生成稳定设备身份，并把不含敏感信息的设备记录保存到 portable document 区。
+- 云同步前生成 MCP portable definition，去除环境变量值。
+- MCP 页面改用设备专用 API：凭证写入本机加密 Vault，运行配置只保存 scope 引用，页面只显示已配置状态；旧明文配置首次读取时自动迁移。
+- 新桌面导航：总览、资料、Skills、MCP、设备、团队、设置。
+- 总览和资料页使用资产表格与来源详情分栏，显示同步范围和设备状态。
+- 设备页显示当前设备、其他设备、Hub 连接和恢复入口。
+- 页面视觉改为中性色、低圆角、列表优先，不使用渐变和卡片墙。
+- 产品主入口明确为 Tauri 桌面应用，默认窗口 `1280×820`，最小窗口 `900×600`。
+- Tauri 增加系统托盘、关闭窗口后隐藏、托盘恢复和明确退出行为。
+- 云端获取前合并本机与 bundle 同步策略，阻止 `local_only` 历史文档、Skill 和 MCP 重新导入，并向页面返回分类数量。
+- 成功上传或获取后生成设备资产 manifest，以 checksum 记录文档副本、Skill bundle 和 MCP 定义的到达状态；台账不再根据设备数量推断逐项可用。
+- merge bundle 增加受限的 `deleted_documents` 和 `deleted_skills`，用于清理从可同步改为 `local_only` 后的 Hub 历史副本；`.vola` 控制文件不允许显式删除。
+- 桌面端从 Hub 获取改为“读取差异 -> 展示新增、更新、删除、不变、冲突和策略跳过数量 -> 人工确认 -> 校验预览指纹 -> 写入本机”。直接调用 pull 而未提供确认指纹会被 API 拒绝。
+- Bundle 预览现已包含 private document library 和显式删除项；mirror 模式不会删除 `.vola` 控制文件。
+- Go sidecar 新增本机后台差异检查：设置保存在 `config.json`，Tauri 隐藏到托盘后继续执行；发现变化时保存待确认摘要和指纹，不自动上传或写入本机。
+- 设备台账同步弹窗新增后台检查开关、间隔、立即检查、最近状态和待确认数量。
+- 正式 `src-tauri/` 工程接入 Tauri autostart plugin；用户开启后，系统登录时以 `--hidden` 启动并直接进入托盘。
+- 人工确认上传或恢复后保存共同内容基线；后台比较本机、Hub 和基线，只有 `local_changed` 且 Hub 未变化时允许用户配置的安全自动上传。
+- 基线指纹忽略设备心跳、设备回执、导出时间、MCP 生成时间和一次性删除命令，避免运行状态制造虚假差异。
+- 本机 Markdown FTS 通过桌面 MCP 提供先搜索、后读有限片段的 Agent 入口；tracked roots 与 MCP 设备配置都按路径从 Hub 和 Git mirror 排除。
+- 主资料台账增加最多 5 项选择和上下文包预览；单条与多条 Prompt 共用 `prefer_original / hub_fallback / hub_only` 读取模式，不再根据旧状态值复制错误路径。
+
+验收：
+
+- portable device record 不包含 Token、密码和本机凭证。
+- MCP portable definition 只包含环境变量名称和占位符。
+- 项目 Markdown 详情能区分原文与 Hub 副本。
+- Skill 仍通过 managed marker 安装，不覆盖手工目录。
+- 页面能直接进入云同步、Skill 安装、MCP 配置和项目重新绑定流程。
+- 云端恢复必须先显示影响范围，确认时云端内容发生变化则要求重新预览。
+
+限制：
+
+- 当前 bundle transport 仍是 merge；共同基线可判断变化方向，但不提供文档内容级三方合并，`both_changed` 不执行后台写入。
+- `local_only` 旧副本不会通过正常获取流程回到设备，更新后的 Hub 也会处理显式删除；跨长时间离线设备传播删除仍需要持久 tombstone 协议。
+- 设备记录在执行云同步后才会出现在其他电脑。
+- MCP secret 已加密保存在当前设备 Vault，不进入 portable definition、Hub 或项目 Git；系统 Keychain / Credential Manager 保护 Vault 主密钥仍属于后续任务。
+- 托盘驻留、登录时隐藏启动、后台差异检查和受基线保护的自动上传已经写入代码；自动恢复和目录监听尚未实现。
+- 本次按用户要求不执行编译和运行验证，桌面窗口与托盘行为由用户侧验证。

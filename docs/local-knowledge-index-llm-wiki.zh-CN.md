@@ -14,6 +14,7 @@
 
 相关开源调研见 `docs/codex-project-docs-open-source-landscape.zh-CN.md`。
 多端同步和 Git 分流规则见 `docs/codex-project-docs-sync-strategy.zh-CN.md`。
+本地上下文客户端路线见 `docs/local-agent-context-client-plan.zh-CN.md`。
 
 ## 当前实现
 
@@ -67,7 +68,9 @@ Vola 不应该鼓励用户无限收藏文档。文档库默认规则是：
 
 ## 下一阶段
 
-下一阶段是真正的 LLM Wiki 编译器：
+下一阶段分成两条相互配合的线。
+
+第一条是真正的 LLM Wiki 编译器：
 
 - 用户选择项目或文档集合。
 - Vola 生成编译计划。
@@ -89,6 +92,13 @@ Vola 不应该鼓励用户无限收藏文档。文档库默认规则是：
 - 先补 `log.md` 和基础 `lint`，把“整理过什么、哪里有问题”留下来。
 - 继续坚持“原始文件不改，Vola 只生成索引和整理副本”。
 - 等整理产物稳定以后，再考虑协作和更重的编辑能力。
+
+第二条是本地 Agent Context Client：
+
+- 把 Markdown 索引从“项目文档页能力”升级为 Agent 可通过 MCP/API 使用的上下文来源。
+- 增加安全目录授权、后台任务状态、全文检索、片段引用和来源状态。
+- 先做好 Markdown 的关键词检索和 Agent 阅读工具，再扩展 PDF、docx、epub、html 和邮件归档。
+- 2026-07-13 起语义检索、知识图谱和自动记忆暂停；恢复需要新的产品决定。当前只继续关键词检索、来源引用和片段读取。
 
 ## 产品边界
 

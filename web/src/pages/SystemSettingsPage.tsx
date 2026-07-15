@@ -850,10 +850,24 @@ export default function SystemSettingsPage() {
   )
 
   return (
-    <div className="page materials-page">
-      {renderModelProvidersPanel()}
+    <div className="page materials-page secondary-page system-settings-page">
+      <header className="workspace-page-header secondary-page-header">
+        <div>
+          <span className="workspace-page-kicker">System</span>
+          <h2>{tx('系统与安全', 'System and security')}</h2>
+          <p>{tx('管理本地服务、敏感配置、模型提供方和 Git 高级选项。', 'Manage the local service, sensitive settings, model providers, and advanced Git options.')}</p>
+        </div>
+      </header>
 
-      <div className="materials-panel data-sync-card">
+      <details className="secondary-disclosure system-settings-block">
+        <summary>
+          <span>
+            <strong>{tx('本地服务与敏感配置', 'Local service and sensitive settings')}</strong>
+            <small>{tx('监听地址、存储、Vault 和配置文件', 'Listen address, storage, Vault, and configuration file')}</small>
+          </span>
+          <em>{settingsDraft.storage || 'sqlite'}</em>
+        </summary>
+        <div className="materials-panel data-sync-card">
         <div className="card-header">
           <h3 className="card-title">{tx('本地配置', 'Local Configuration')}</h3>
         </div>
@@ -970,9 +984,29 @@ export default function SystemSettingsPage() {
         )}
         {localConfigError && <div className="alert alert-warn" style={{ marginTop: 16 }}>{localConfigError}</div>}
         {localConfigMessage && <div className="alert alert-ok" style={{ marginTop: 16 }}>{localConfigMessage}</div>}
-      </div>
+        </div>
+      </details>
 
-      <div className="materials-panel data-sync-card">
+      <details className="secondary-disclosure system-settings-block">
+        <summary>
+          <span>
+            <strong>{tx('模型提供方', 'Model providers')}</strong>
+            <small>{tx('每日学习、总结和提案使用的模型', 'Models used for daily learning, summaries, and proposals')}</small>
+          </span>
+          <em>{modelProviderDrafts.filter((provider) => provider.enabled).length}</em>
+        </summary>
+        {renderModelProvidersPanel()}
+      </details>
+
+      <details className="secondary-disclosure system-settings-block">
+        <summary>
+          <span>
+            <strong>{tx('Git Mirror 高级设置', 'Advanced Git Mirror settings')}</strong>
+            <small>{tx('自动提交、认证方式和远端参数', 'Automatic commits, authentication, and remote parameters')}</small>
+          </span>
+          <em>{gitMirror?.auto_push_enabled ? tx('自动推送', 'Auto push') : tx('手动', 'Manual')}</em>
+        </summary>
+        <div className="materials-panel data-sync-card">
         <div className="card-header">
           <h3 className="card-title">{tx('Git Mirror Advanced', 'Git Mirror Advanced')}</h3>
         </div>
@@ -1132,6 +1166,20 @@ export default function SystemSettingsPage() {
             {gitMirrorMessage && <div className="alert alert-ok" style={{ marginTop: 12 }}>{gitMirrorMessage}</div>}
             {gitMirrorError && <div className="alert alert-warn" style={{ marginTop: 12 }}>{gitMirrorError}</div>}
             {gitMirror.last_error && <div className="alert alert-warn" style={{ marginTop: 12 }}>{gitMirror.last_error}</div>}
+            {!!gitMirror.sensitive_history_paths?.length && (
+              <div className="alert alert-warn" style={{ marginTop: 12 }}>
+                <strong>{tx('Git 历史中发现设备本地配置', 'Device-local configuration was found in Git history')}</strong>
+                <div style={{ marginTop: 6 }}>
+                  {tx(
+                    '当前工作区已移除这些文件，但旧提交仍可能包含本机路径或凭证。请轮换相关凭证，并由仓库管理员决定是否清理历史：',
+                    'These files have been removed from the current working tree, but older commits may still contain local paths or credentials. Rotate related credentials and ask the repository administrator to decide whether history must be rewritten:',
+                  )}
+                </div>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                  {gitMirror.sensitive_history_paths.map((path) => <li key={path}><code>{path}</code></li>)}
+                </ul>
+              </div>
+            )}
 
             <div className="data-sync-actions">
               <button className="btn btn-primary" type="button" onClick={handleGitMirrorSave} disabled={gitMirrorSaving}>
@@ -1146,7 +1194,8 @@ export default function SystemSettingsPage() {
         {!gitMirrorBusy && !gitMirror && gitMirrorError && (
           <div className="alert alert-warn" style={{ marginTop: 16 }}>{gitMirrorError}</div>
         )}
-      </div>
+        </div>
+      </details>
     </div>
   )
 }

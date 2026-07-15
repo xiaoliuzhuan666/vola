@@ -359,6 +359,108 @@ func TestBuildLocalKnowledgeIndexLinksConceptsAndBacklinks(t *testing.T) {
 	}
 }
 
+func TestSearchLocalKnowledgeIndexScoresAndFilters(t *testing.T) {
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{
+				Title:       "Release Checklist",
+				Path:        "/tmp/app/docs/release.md",
+				ProjectName: "app",
+				Category:    "project",
+				Summary:     "Steps for shipping a Vola desktop release.",
+				Concepts:    []string{"release", "desktop"},
+				UpdatedAt:   "2026-07-09T10:00:00Z",
+			},
+			{
+				Title:       "Design Notes",
+				Path:        "/tmp/app/docs/design.md",
+				ProjectName: "app",
+				Category:    "design",
+				Summary:     "Visual notes for navigation.",
+				Concepts:    []string{"design"},
+				UpdatedAt:   "2026-07-08T10:00:00Z",
+			},
+		},
+	}
+	results := searchLocalKnowledgeIndex(index, localContextSearchRequest{Query: "desktop release", Project: "app"}, 10)
+	if len(results) != 1 {
+		t.Fatalf("results = %+v", results)
+	}
+	if results[0].Title != "Release Checklist" || results[0].Score <= 0 {
+		t.Fatalf("unexpected top result: %+v", results[0])
+	}
+}
+
+func TestLocalContextFTSSaveAndSearch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{
+				Title:       "Desktop Release Notes",
+				Path:        "/tmp/vola/docs/release.md",
+				ProjectName: "vola",
+				Category:    "project",
+				Summary:     "Desktop release verification and updater notes.",
+				Concepts:    []string{"release", "desktop"},
+				Headings:    []string{"Verification"},
+				UpdatedAt:   "2026-07-09T10:00:00Z",
+				SizeBytes:   128,
+			},
+		},
+	}
+	if err := saveLocalContextFTSIndex(context.Background(), "task-1", index); err != nil {
+		t.Fatalf("save FTS index: %v", err)
+	}
+	results, taskID, err := searchLocalContextFTS(context.Background(), localContextSearchRequest{Query: "desktop release"}, 5)
+	if err != nil {
+		t.Fatalf("search FTS: %v", err)
+	}
+	if taskID != "task-1" {
+		t.Fatalf("taskID = %q, want task-1", taskID)
+	}
+	if len(results) != 1 || results[0].Path != "/tmp/vola/docs/release.md" {
+		t.Fatalf("unexpected FTS results: %+v", results)
+	}
+	if err := services.NewLocalContextService().ClearIndex(context.Background()); err != nil {
+		t.Fatalf("clear FTS index: %v", err)
+	}
+	results, taskID, err = searchLocalContextFTS(context.Background(), localContextSearchRequest{Query: "desktop release"}, 5)
+	if err != nil || len(results) != 0 || taskID != "" {
+		t.Fatalf("cleared FTS remained searchable: taskID=%q results=%+v err=%v", taskID, results, err)
+	}
+}
+
+func TestReadLocalContextSnippetsReadsIndexedMarkdown(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	docPath := filepath.Join(root, "notes.md")
+	content := "# Notes\n\nFirst line.\n\nThe needle appears in this paragraph with useful context.\n\nLast line.\n"
+	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{Title: "Notes", Path: docPath, Summary: "First line."},
+		},
+	}
+	snippets, warnings := readLocalContextSnippets(index, []string{docPath}, "needle", 80)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %+v", warnings)
+	}
+	if len(snippets) != 1 {
+		t.Fatalf("snippets = %+v", snippets)
+	}
+	if !strings.Contains(snippets[0].Snippet, "needle") {
+		t.Fatalf("snippet does not contain query: %+v", snippets[0])
+	}
+	if snippets[0].StartLine == 0 || snippets[0].EndLine == 0 {
+		t.Fatalf("expected line numbers, got %+v", snippets[0])
+	}
+	if len(snippets[0].ReadChecksum) != 64 || snippets[0].ChecksumScope != "full_file" {
+		t.Fatalf("expected SHA-256 checksum, got %+v", snippets[0])
+	}
+}
+
 func TestLocalKnowledgeGitStatusAndStaging(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")

@@ -40,18 +40,21 @@ function CommandBlock({
 }) {
   const { tx } = useI18n()
   return (
-    <article className="cli-command-item">
-      <div className="cli-command-item-head">
+    <details className="cli-command-item">
+      <summary className="cli-command-item-head">
         <div>
           <h3 className="card-title">{title}</h3>
           <p className="materials-section-copy">{description}</p>
         </div>
+        <span className="cli-command-open-label">{tx('查看命令', 'View command')}</span>
+      </summary>
+      <div className="cli-command-item-body">
+        <pre className="cli-command-code"><code>{command}</code></pre>
         <button className="btn btn-sm" type="button" onClick={() => onCopy(copyKey, command)}>
-          {copied === copyKey ? tx('已复制', 'Copied') : tx('复制', 'Copy')}
+          {copied === copyKey ? tx('已复制', 'Copied') : tx('复制命令', 'Copy command')}
         </button>
       </div>
-      <pre className="cli-command-code"><code>{command}</code></pre>
-    </article>
+    </details>
   )
 }
 
@@ -86,19 +89,19 @@ export default function CommandLineToolsPage() {
   }
 
   return (
-    <div className="page materials-page cli-tools-page">
-      <section className="materials-hero cli-tools-hero">
-        <div className="materials-hero-copy">
-          <div className="materials-kicker">neu CLI</div>
-          <h2 className="materials-title">{tx('命令行工具', 'Command Line Tools')}</h2>
-          <p className="materials-subtitle">
+    <div className="page materials-page cli-tools-page secondary-page">
+      <header className="workspace-page-header secondary-page-header">
+        <div>
+          <span className="workspace-page-kicker">neu CLI</span>
+          <h2>{tx('命令行工具', 'Command line tools')}</h2>
+          <p>
             {tx(
-              '使用 neu 在终端里登录官方云服务、检查本地运行状态、连接 AI 工具、导入本地数据，并把 Vola 内容备份出来。',
-              'Use neu from your terminal to sign in to the hosted service, check local status, connect AI tools, import local data, and back up Vola content.',
+              '安装 neu 后，可在终端中检查状态、连接 AI 工具、导入资料和执行备份。',
+              'Install neu to check status, connect AI tools, import sources, and run backups from Terminal.',
             )}
           </p>
         </div>
-      </section>
+      </header>
 
       <section className="materials-panel cli-install-panel">
         <div className="cli-install-copy">

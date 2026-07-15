@@ -41,47 +41,49 @@ const (
 
 // Server holds the HTTP router and all service dependencies.
 type Server struct {
-	Router                   *chi.Mux
-	Storage                  string
-	UserService              *services.UserService
-	TeamService              *services.TeamService
-	AuthService              *services.AuthService
-	ExternalAuthService      *services.ExternalAuthService
-	ConnectionService        *services.ConnectionService
-	FileTreeService          *services.FileTreeService
-	VaultService             *services.VaultService
-	MemoryService            *services.MemoryService
-	ProjectService           *services.ProjectService
-	SummaryService           *services.SummaryService
-	SkillLearningService     *services.SkillLearningService
-	ModelProviderService     *services.ModelProviderService
-	GrowthProposalService    *services.GrowthProposalService
-	RoleService              *services.RoleService
-	InboxService             *services.InboxService
-	DashboardService         *services.DashboardService
-	TokenService             *services.TokenService
-	ImportService            *services.ImportService
-	ExportService            *services.ExportService
-	SyncService              *services.SyncService
-	CollaborationService     *services.CollaborationService
-	WebhookService           *services.WebhookService
-	OAuthService             *services.OAuthService
-	LocalGitSync             *localgitsync.Service
-	BackupService            *backups.Service
-	LocalOwnerID             uuid.UUID
-	Vault                    *vaultpkg.Vault
-	AuthHandler              *auth.Handler
-	Config                   *config.Config
-	JWTSecret                string
-	GitHubClientID           string
-	GitHubClientSecret       string
-	GitHubAppClientID        string
-	GitHubAppClientSecret    string
-	GitHubAppSlug            string
-	MCPGateway               *mcp.MCPGateway
-	mcpSessionSources        sync.Map
-	localPlatformPreviewJobs sync.Map
-	localKnowledgeIndexJobs  sync.Map
+	Router                    *chi.Mux
+	Storage                   string
+	UserService               *services.UserService
+	TeamService               *services.TeamService
+	AuthService               *services.AuthService
+	ExternalAuthService       *services.ExternalAuthService
+	ConnectionService         *services.ConnectionService
+	FileTreeService           *services.FileTreeService
+	VaultService              *services.VaultService
+	MemoryService             *services.MemoryService
+	ProjectService            *services.ProjectService
+	SummaryService            *services.SummaryService
+	SkillLearningService      *services.SkillLearningService
+	ModelProviderService      *services.ModelProviderService
+	GrowthProposalService     *services.GrowthProposalService
+	RoleService               *services.RoleService
+	InboxService              *services.InboxService
+	DashboardService          *services.DashboardService
+	TokenService              *services.TokenService
+	ImportService             *services.ImportService
+	ExportService             *services.ExportService
+	SyncService               *services.SyncService
+	CollaborationService      *services.CollaborationService
+	WebhookService            *services.WebhookService
+	OAuthService              *services.OAuthService
+	LocalGitSync              *localgitsync.Service
+	BackupService             *backups.Service
+	LocalOwnerID              uuid.UUID
+	Vault                     *vaultpkg.Vault
+	AuthHandler               *auth.Handler
+	Config                    *config.Config
+	JWTSecret                 string
+	GitHubClientID            string
+	GitHubClientSecret        string
+	GitHubAppClientID         string
+	GitHubAppClientSecret     string
+	GitHubAppSlug             string
+	MCPGateway                *mcp.MCPGateway
+	mcpSessionSources         sync.Map
+	localPlatformPreviewJobs  sync.Map
+	localKnowledgeIndexJobs   sync.Map
+	localCloudSyncMu          sync.Mutex
+	bundleConditionalImportMu sync.Mutex
 }
 
 type ServerDeps struct {
@@ -448,8 +450,15 @@ func (s *Server) setupRoutes() {
 		r.Post("/api/local/cloud/login", s.handleLocalCloudLogin)
 		r.Post("/api/local/cloud/register", s.handleLocalCloudRegister)
 		r.Post("/api/local/cloud/push", s.handleLocalCloudPush)
+		r.Post("/api/local/cloud/pull/preview", s.handleLocalCloudPullPreview)
 		r.Post("/api/local/cloud/pull", s.handleLocalCloudPull)
+		r.Get("/api/local/cloud/background", s.handleLocalCloudBackgroundStatus)
+		r.Put("/api/local/cloud/background", s.handleLocalCloudBackgroundUpdate)
+		r.Post("/api/local/cloud/background/check", s.handleLocalCloudBackgroundCheck)
 		r.Post("/api/local/cloud/disconnect", s.handleLocalCloudDisconnect)
+		r.Get("/api/local/devices", s.handleLocalDeviceLedger)
+		r.Post("/api/local/devices/heartbeat", s.handleLocalDeviceHeartbeat)
+		r.Put("/api/local/devices/current", s.handleLocalDeviceRename)
 		r.Get("/api/local/git-mirror", s.handleLocalGitMirrorGet)
 		r.Put("/api/local/git-mirror", s.handleLocalGitMirrorUpdate)
 		r.Post("/api/local/git-mirror/github/test", s.handleLocalGitMirrorGitHubTest)
@@ -470,6 +479,8 @@ func (s *Server) setupRoutes() {
 		r.Get("/api/local/library/index-task/{id}", s.handleLocalKnowledgeIndexTaskGet)
 		r.Post("/api/local/library/index-task/{id}/cancel", s.handleLocalKnowledgeIndexTaskCancel)
 		r.Get("/api/local/library/index-task/{id}/page", s.handleLocalKnowledgeIndexTaskPage)
+		r.Post("/api/local/library/context/search", s.handleLocalContextSearch)
+		r.Post("/api/local/library/context/read-snippets", s.handleLocalContextReadSnippets)
 		r.Post("/api/local/library/git-stage", s.handleLocalLibraryGitStage)
 		r.Post("/api/local/library/import", s.handleLocalLibraryImport)
 		r.Post("/api/local/library/upload", s.handleLocalLibraryUpload)
@@ -488,6 +499,9 @@ func (s *Server) setupRoutes() {
 		r.Post("/api/local/mcp/clients/register", s.handleLocalMCPClientsRegister)
 		r.Post("/api/local/mcp/clients/unregister", s.handleLocalMCPClientsUnregister)
 		r.Get("/api/local/mcp/health", s.handleLocalMcpHealth)
+		r.Get("/api/local/mcp/servers", s.handleLocalMCPServersGet)
+		r.Get("/api/local/mcp/portable", s.handleLocalMCPPortableGet)
+		r.Put("/api/local/mcp/servers", s.handleLocalMCPServersUpdate)
 		r.Get("/api/local/tools/status", s.handleLocalToolsStatus)
 		r.Post("/api/local/platform/connection/refresh", s.handleLocalPlatformConnectionRefresh)
 
@@ -590,6 +604,7 @@ func (s *Server) setupRoutes() {
 		r.Post("/agent/import/bulk", s.handleAgentImportBulk)
 		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/preview", s.handleAgentPreviewBundle)
 		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/bundle", s.handleAgentImportBundle)
+		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/bundle/conditional", s.handleAgentConditionalImportBundle)
 		r.Post("/agent/import/session", s.handleAgentStartSyncSession)
 		r.With(MaxBodySizeMiddleware(8<<20)).Put("/agent/import/session/{id}/parts/{index}", s.handleAgentUploadSyncPart)
 		r.Get("/agent/import/session/{id}", s.handleAgentGetSyncSession)

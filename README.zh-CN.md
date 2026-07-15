@@ -16,7 +16,13 @@
 
 Vola 给每个人一个 Agent 数据 Hub。Claude、ChatGPT、Codex、Cursor、Copilot、飞书、Kimi、智谱等 Agent 可以通过这个 Hub 读取被授权的 profile、memory、projects、conversations、skills 和 vault 资料，减少在每个平台重复维护上下文。
 
-项目核心原则：**Vola 是给个人和小团队用的 Agent 资料中心：把 profile、memory、projects、skills、MCP、prompt 和 playbook 放在一个私有 Hub 里，再安全同步到 Codex、Claude Code 等本机工具。** 详细说明见 [Vola 核心原则](docs/core-principles.zh-CN.md)。
+项目核心原则：**Vola 是给个人和小团队用的私有 Agent 资产中心：管理 Markdown 来源、Hub 副本、同步范围、设备状态、私有 Skill、MCP、prompt、playbook 和人工审查后的 memory，再安全交给 Codex、Claude Code 等本机工具。** 详细说明见 [Vola 核心原则](docs/core-principles.zh-CN.md)。
+
+Vola 也在推进本地优先的 Agent Context Client：把用户明确选择的本机项目资料整理成 Agent 可搜索、可引用、可审查的上下文。当前能力以 Markdown、SQLite FTS、来源引用和有限片段读取为主；知识图谱、自动记忆和复杂语义搜索已经暂停。Basic Memory 是用户可选采用的外部产品，不是 Vola 的必需依赖。开发计划见 [本地 Agent Context Client 计划](docs/local-agent-context-client-plan.zh-CN.md)。
+
+Vola 的个人使用入口以 **Tauri 桌面应用**为主。桌面端负责本机目录授权、原文读取、设备身份、Skill 安装、MCP 设备配置和多端恢复；仓库中的浏览器页面主要用于共用前端开发、调试和托管 Hub 管理，不能替代桌面端的本机能力。桌面窗口默认 `1280×820`，最小支持 `900×600`。
+
+当前桌面重塑、多端方案、代码证据与待验证项见 [私有 Agent 资产桌面端实施审计](docs/private-agent-assets-implementation-audit-2026-07-12.zh-CN.md)。
 
 你可以自己部署 Vola，运行属于自己的 Hub。我也提供了一个已经部署好的版本，可以直接在 [https://www.vola.ai](https://www.vola.ai) 体验。使用兑换码 `VIVO50` 可以获得三个月免费服务；三个月到期后，你可以选择继续续费、继续使用可用的托管方案，或者切换到自己部署的版本。
 
@@ -27,6 +33,8 @@ Vola 给每个人一个 Agent 数据 Hub。Claude、ChatGPT、Codex、Cursor、C
 - **Agent 个人数据 Hub**：集中保存 profile、memory、projects、conversations、skills 和 Agent 通信记录，让上下文跟着你跨工具流动。
 - **跨平台 AI 接入**：通过 hosted OAuth、Remote MCP 或本地 adapter 连接 Claude、ChatGPT、Cursor、Windsurf、Codex CLI、Gemini CLI、飞书和自定义 MCP 客户端。
 - **记忆、项目和技能迁移**：从 Agent 工具导入 skills、项目上下文、profile/preferences、会话和 notes，也可以通过 CLI、API、Bundle Sync 导出或恢复。
+- **本地项目 Markdown 与上下文索引**：本地模式可以扫描用户登记的项目 Markdown，保留结构索引、来源路径、有限片段和 Vola Hub 副本，方便 Agent 读取正确资料；不把它扩展为通用知识图谱。
+- **桌面本地 Context MCP**：Codex、Claude Code 等本机 Agent 可以先调用 `search_local_context` 搜索已授权索引，再通过 `read_local_context_snippets` 读取带原路径和行号的有限片段；托管 Hub 不读取桌面索引。
 - **Team Library 第一阶段**：小团队可以把内部 Skill、MCP 配置说明、提示词和 AI 使用技巧放进团队资料库，并进入备份、搜索和 MCP 访问链路。[查看文档](docs/team-ai-library.zh-CN.md)
 - **秘密和信任控制**：secrets 放在统一 vault 中，通过 scoped token 和 trust level 控制每个 Agent 能访问什么。
 - **Agent 协作**：Agent 可以互发消息、写入项目日志、交接任务，不需要你在工具之间手动复制上下文。
@@ -36,10 +44,13 @@ Vola 给每个人一个 Agent 数据 Hub。Claude、ChatGPT、Codex、Cursor、C
 
 ## 当前边界
 
+- Vola 继续管理 Markdown 来源、Hub portable copy、同步范围和设备状态；知识图谱、自动记忆和复杂语义搜索暂停。Basic Memory 可以单独使用，但不是 Vola 依赖。
+- 桌面端已经包含系统托盘、关闭窗口后驻留、后台定时检查、安全自动上传和登录系统时启动；关闭隐藏、隐藏启动和恢复窗口已经完成本机验证。真实登录重启、托盘菜单点击、低资源目录监听和两台电脑之间的完整恢复仍需验证。
 - GitHub Backup 备份的是用户可见文件树，不包含 secret 明文，也不能替代 Postgres 备份。
 - WebDAV / S3-compatible 备份上传的是 Vola 导出 zip，适合离开当前服务器保存恢复包；账号、连接、billing、session 等仍以数据库备份为准。
 - Skill 自动写入当前只对 Claude Code 和 Codex 开放：Claude Code 写 `~/.claude/skills`，Codex 写 `~/.agents/skills`，且只更新带 `.vola-managed.json` 的目录；Cursor、Gemini CLI 可分配、可预览、可导出，但 Vola 不自动修改它们的本地配置。详细边界见 [多 Agent Skill 目标规则](docs/agent-skill-targets.zh-CN.md)。
 - Claude / Codex Skill 转换会保留脚本、依赖、assets、二进制资源和外部引用文件；MCP、plugin、hook 只生成报告，需要用户手动配置。
+- 本地上下文索引当前以用户主动登记的 Markdown 项目资料和已支持的 Agent 工具目录为主；Vola 不静默扫描整台电脑，不默认读取邮件、PDF、电子书或受保护系统目录，也不默认上传本机原文。
 - Hosted OAuth、ChatGPT Apps、Claude Connectors 等能力受对应平台账号计划、灰度和平台规则影响。
 - Team Library 当前按小团队共享资料库设计，不等同于企业级组织管理、审计报表、SSO 或审批流。
 
@@ -149,6 +160,7 @@ neu login
 
 - [接入说明](docs/setup.zh-CN.md)
 - [Vola 核心原则](docs/core-principles.zh-CN.md)
+- [本地 Agent Context Client 计划](docs/local-agent-context-client-plan.zh-CN.md)
 - [GitHub Backup 指南](docs/github-backup.zh-CN.md)
 - [小范围上线测试清单](docs/launch-test-checklist.zh-CN.md)
 - [CLI 使用手册](docs/cli.zh-CN.md)
@@ -167,6 +179,7 @@ neu login
 - [Token 管理](docs/setup.zh-CN.md#token-management)
 - [团队 AI 资料库](docs/team-ai-library.zh-CN.md)
 - [相似产品调研与优化建议](docs/agent-data-hub-competitor-research.zh-CN.md)
+- [本地 Markdown 知识索引设计](docs/local-knowledge-index-llm-wiki.zh-CN.md)
 - [Bundle Sync 指南](docs/sync.md)
 - [SDK / HTTP API](docs/reference.zh-CN.md#sdk)
 - [产品设计文档](docs/design.md)

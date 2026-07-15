@@ -5,6 +5,8 @@ __pycache__/
 *.py[cod]
 node_modules/
 web/dist/
+.DS_Store
+.vite/
 desktop/sidecars/
 desktop/target/
 .env

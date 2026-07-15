@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,6 +150,7 @@ type localDocumentUploadedFile struct {
 	ProjectPath        string `json:"project_path,omitempty"`
 	SizeBytes          int64  `json:"size_bytes"`
 	SHA1               string `json:"sha1"`
+	SHA256             string `json:"sha256"`
 	SensitiveCandidate bool   `json:"sensitive_candidate,omitempty"`
 	GitRoot            string `json:"git_root,omitempty"`
 	GitRelativePath    string `json:"git_relative_path,omitempty"`
@@ -260,16 +262,22 @@ func (s *Server) handleLocalLibraryScan(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	userID, _ := userIDFromCtx(r.Context())
-	roots := req.Roots
+	rootConfigs, err := localLibraryScanRootConfigsFromPaths(req.Roots)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
+	useDefaultRoots := false
 	if userID != uuid.Nil {
-		resolvedRoots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+		resolvedRoots, useDefault, err := s.localLibraryRootConfigsForRequest(r.Context(), userID, req.Roots)
 		if err != nil {
 			respondInternalError(w, err)
 			return
 		}
-		roots = resolvedRoots
+		rootConfigs = resolvedRoots
+		useDefaultRoots = useDefault
 	}
-	resp, err := runLocalLibraryScan(r.Context(), roots, req.MaxMarkdown, req.MaxProjects)
+	resp, err := runLocalLibraryScanWithRootConfigs(r.Context(), rootConfigs, useDefaultRoots, req.MaxMarkdown, req.MaxProjects)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		return
@@ -299,12 +307,12 @@ func (s *Server) handleLocalLibraryImport(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
 		return
 	}
-	roots, err := s.localLibraryRootsForRequest(r.Context(), userID, req.Roots)
+	rootConfigs, useDefaultRoots, err := s.localLibraryRootConfigsForRequest(r.Context(), userID, req.Roots)
 	if err != nil {
 		respondInternalError(w, err)
 		return
 	}
-	scan, err := runLocalLibraryScan(r.Context(), roots, req.MaxMarkdown, req.MaxProjects)
+	scan, err := runLocalLibraryScanWithRootConfigs(r.Context(), rootConfigs, useDefaultRoots, req.MaxMarkdown, req.MaxProjects)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
 		return
@@ -441,7 +449,13 @@ func (s *Server) handleLocalLibraryUpload(w http.ResponseWriter, r *http.Request
 	}
 
 	now := time.Now().UTC()
-	deviceName, _ := os.Hostname()
+	device, err := s.recordLocalDeviceEvent(r.Context(), userID, "heartbeat", "")
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	deviceName := device.Name
+	sourceDeviceID := device.ID
 	resp := localLibraryUploadResponse{
 		Version:         localDocumentLibraryVersion,
 		GeneratedAt:     now.Format(time.RFC3339),
@@ -465,7 +479,7 @@ func (s *Server) handleLocalLibraryUpload(w http.ResponseWriter, r *http.Request
 		if _, err := s.FileTreeService.WriteEntry(ctx, userID, uploaded.HubPath, content, "text/markdown", models.FileTreeWriteOptions{
 			Kind:          "project_file",
 			MinTrustLevel: models.TrustLevelWork,
-			Metadata: localDocumentUploadMetadata(uploaded, deviceName, now, map[string]interface{}{
+			Metadata: localDocumentUploadMetadata(uploaded, sourceDeviceID, deviceName, now, map[string]interface{}{
 				"share_state": "personal",
 			}),
 		}); err != nil {
@@ -477,7 +491,7 @@ func (s *Server) handleLocalLibraryUpload(w http.ResponseWriter, r *http.Request
 			if _, err := s.FileTreeService.WriteEntry(ctx, teamTarget.UserID, teamPath, content, "text/markdown", models.FileTreeWriteOptions{
 				Kind:          "team_document",
 				MinTrustLevel: models.TrustLevelWork,
-				Metadata: localDocumentUploadMetadata(uploaded, deviceName, now, map[string]interface{}{
+				Metadata: localDocumentUploadMetadata(uploaded, sourceDeviceID, deviceName, now, map[string]interface{}{
 					"share_state":          "team",
 					"personal_source_path": uploaded.HubPath,
 				}),
@@ -884,14 +898,29 @@ func fileTitleFromEntry(entry *models.FileTreeEntry) string {
 }
 
 func runLocalLibraryScan(ctx context.Context, roots []string, maxMarkdown, maxProjects int) (*localLibraryScanResponse, error) {
+	rootConfigs, err := localLibraryScanRootConfigsFromPaths(roots)
+	if err != nil {
+		return nil, err
+	}
+	return runLocalLibraryScanWithRootConfigs(ctx, rootConfigs, false, maxMarkdown, maxProjects)
+}
+
+func runLocalLibraryScanWithRootConfigs(ctx context.Context, rootConfigs []localLibraryScanRootConfig, useDefaultRoots bool, maxMarkdown, maxProjects int) (*localLibraryScanResponse, error) {
+	if useDefaultRoots {
+		var err error
+		rootConfigs, err = localLibraryScanRootConfigsFromPaths(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
 	scanner := localLibraryScanner{
 		maxMarkdown: maxMarkdown,
 		maxProjects: maxProjects,
 	}
-	return scanner.scan(ctx, roots)
+	return scanner.scan(ctx, rootConfigs)
 }
 
-func (s localLibraryScanner) scan(ctx context.Context, roots []string) (*localLibraryScanResponse, error) {
+func (s localLibraryScanner) scan(ctx context.Context, rootConfigs []localLibraryScanRootConfig) (*localLibraryScanResponse, error) {
 	warnings := []string{}
 	if s.maxMarkdown <= 0 {
 		s.maxMarkdown = defaultLocalLibraryMaxMarkdown
@@ -905,20 +934,16 @@ func (s localLibraryScanner) scan(ctx context.Context, roots []string) (*localLi
 		warnings = append(warnings, fmt.Sprintf("Project result limit reduced from %d to %d to keep the desktop app responsive.", s.maxProjects, hardLocalLibraryMaxProjects))
 		s.maxProjects = hardLocalLibraryMaxProjects
 	}
-	resolvedRoots, err := resolveLocalLibraryRoots(roots)
-	if err != nil {
-		return nil, err
-	}
-	requestedRoots := len(resolvedRoots)
-	if len(resolvedRoots) > hardLocalLibraryMaxRoots {
-		responseRootLimitWarning := fmt.Sprintf("Scan root count reduced from %d to %d to keep the desktop app responsive.", len(resolvedRoots), hardLocalLibraryMaxRoots)
+	requestedRoots := len(rootConfigs)
+	if len(rootConfigs) > hardLocalLibraryMaxRoots {
+		responseRootLimitWarning := fmt.Sprintf("Scan root count reduced from %d to %d to keep the desktop app responsive.", len(rootConfigs), hardLocalLibraryMaxRoots)
 		warnings = append(warnings, responseRootLimitWarning)
-		resolvedRoots = resolvedRoots[:hardLocalLibraryMaxRoots]
+		rootConfigs = rootConfigs[:hardLocalLibraryMaxRoots]
 	}
 	response := &localLibraryScanResponse{
 		Version:     localLibraryVersion,
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Roots:       make([]localLibraryRoot, 0, len(resolvedRoots)),
+		Roots:       make([]localLibraryRoot, 0, len(rootConfigs)),
 		Projects:    []localLibraryProjectCandidate{},
 		Markdown:    []localLibraryMarkdownCandidate{},
 		Warnings:    warnings,
@@ -930,7 +955,8 @@ func (s localLibraryScanner) scan(ctx context.Context, roots []string) (*localLi
 	markdownCollectLimit := max(s.maxMarkdown*2, s.maxMarkdown)
 	totalEntries := 0
 
-	for _, root := range resolvedRoots {
+	for _, rootConfig := range rootConfigs {
+		root := rootConfig.Path
 		rootStatus := localLibraryRoot{Path: root}
 		if reason := localLibraryRootScanSkipReason(root); reason != "" {
 			rootStatus.Exists = true
@@ -969,6 +995,13 @@ func (s localLibraryScanner) scan(ctx context.Context, roots []string) (*localLi
 			}
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if pathValue != root && localLibraryPathMatchesExclude(root, pathValue, d.Name(), rootConfig.ExcludePatterns) {
+				if d.IsDir() {
+					response.Stats.DirsSkipped++
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			entriesInRoot++
 			totalEntries++
@@ -1229,6 +1262,50 @@ func shouldSkipLocalLibraryDir(pathValue, name string) bool {
 	}
 	clean := filepath.ToSlash(strings.ToLower(pathValue))
 	return strings.Contains(clean, "/node_modules/") || strings.Contains(clean, "/.git/")
+}
+
+func localLibraryPathMatchesExclude(root, pathValue, name string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	rel, err := filepath.Rel(root, pathValue)
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "." || rel == "" {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	for _, pattern := range patterns {
+		pattern = filepath.ToSlash(strings.TrimSpace(pattern))
+		pattern = strings.Trim(pattern, "/")
+		if pattern == "" {
+			continue
+		}
+		if !strings.Contains(pattern, "/") {
+			if matched, _ := pathpkg.Match(pattern, name); matched {
+				return true
+			}
+			if pattern == name {
+				return true
+			}
+			continue
+		}
+		if strings.HasSuffix(pattern, "/**") {
+			base := strings.TrimSuffix(pattern, "/**")
+			if rel == base || strings.HasPrefix(rel, base+"/") {
+				return true
+			}
+		}
+		if matched, _ := pathpkg.Match(pattern, rel); matched {
+			return true
+		}
+		if pattern == rel {
+			return true
+		}
+	}
+	return false
 }
 
 func inspectLocalProjectCandidate(dir string) *localLibraryProjectCandidate {
@@ -1737,6 +1814,8 @@ func buildLocalDocumentUploadItem(ctx context.Context, rawPath, destinationRoot,
 	}
 	hash := sha1.Sum(contentBytes)
 	sum := hex.EncodeToString(hash[:])
+	sha256Hash := sha256.Sum256(contentBytes)
+	sha256Sum := hex.EncodeToString(sha256Hash[:])
 	title := strings.TrimSpace(candidate.Title)
 	if title == "" {
 		title = markdownTitleFromFilename(abs)
@@ -1756,6 +1835,7 @@ func buildLocalDocumentUploadItem(ctx context.Context, rawPath, destinationRoot,
 		ProjectPath:        projectPath,
 		SizeBytes:          int64(len(contentBytes)),
 		SHA1:               sum,
+		SHA256:             sha256Sum,
 		SensitiveCandidate: candidate.SensitiveCandidate,
 		GitRoot:            gitStatus.GitRoot,
 		GitRelativePath:    gitStatus.GitRelativePath,
@@ -1833,7 +1913,7 @@ func localDocumentSlug(value, fallback string) string {
 	return out
 }
 
-func localDocumentUploadMetadata(item localDocumentUploadedFile, deviceName string, now time.Time, extra map[string]interface{}) map[string]interface{} {
+func localDocumentUploadMetadata(item localDocumentUploadedFile, sourceDeviceID, deviceName string, now time.Time, extra map[string]interface{}) map[string]interface{} {
 	meta := map[string]interface{}{
 		"source":               "local-document-library",
 		"source_kind":          "local_document_upload",
@@ -1841,7 +1921,10 @@ func localDocumentUploadMetadata(item localDocumentUploadedFile, deviceName stri
 		"source_project":       item.ProjectName,
 		"source_project_path":  item.ProjectPath,
 		"device_name":          deviceName,
+		"source_device_id":     sourceDeviceID,
 		"sha1":                 item.SHA1,
+		"sha256":               item.SHA256,
+		"checksum":             "sha256:" + item.SHA256,
 		"uploaded_at":          now.Format(time.RFC3339),
 		"document_role":        "source",
 		"sync_channel":         "vola-cloud",

@@ -78,17 +78,17 @@ function copyText(value: string) {
   return Promise.resolve()
 }
 
-function tokenStatus(token: ScopedTokenResponse) {
-  if (token.is_revoked) return 'Revoked'
-  if (token.is_expired) return 'Expired'
-  return 'Active'
+function tokenStatus(token: ScopedTokenResponse, tx: (zh: string, en: string) => string) {
+  if (token.is_revoked) return tx('已吊销', 'Revoked')
+  if (token.is_expired) return tx('已过期', 'Expired')
+  return tx('可用', 'Active')
 }
 
-function tokenPurpose(scopes: string[]) {
-  if (scopes.includes('write:projects')) return 'CLI / Local app'
-  if (scopes.includes('write:tree')) return 'API / Local app'
-  if (scopes.length === 0) return 'Unknown'
-  return 'Custom Agent'
+function tokenPurpose(scopes: string[], tx: (zh: string, en: string) => string) {
+  if (scopes.includes('write:projects')) return tx('CLI / 本地应用', 'CLI / Local app')
+  if (scopes.includes('write:tree')) return tx('API / 本地应用', 'API / Local app')
+  if (scopes.length === 0) return tx('未知', 'Unknown')
+  return tx('自定义 Agent', 'Custom Agent')
 }
 
 export default function DeveloperAccessPage() {
@@ -197,25 +197,16 @@ export default function DeveloperAccessPage() {
   if (loading) return <div className="page-loading">{tx('加载中...', 'Loading...')}</div>
 
   return (
-    <div className="page developer-page developer-access-page">
-      {error && <div className="alert alert-warn">{error}</div>}
-
-      <section className="developer-manual-card">
+    <div className="page developer-page developer-access-page secondary-page">
+      <header className="workspace-page-header secondary-page-header">
         <div>
-          <h2>{tx('开发者访问用于什么？', 'What is Developer Access for?')}</h2>
-          <p>
-            {tx(
-              '这里用来为命令行工具、本地应用或自定义 Agent 创建访问凭证。',
-              'Create access credentials here for CLI tools, local apps, or custom agents.',
-            )}
-          </p>
+          <span className="workspace-page-kicker">API</span>
+          <h2>{tx('Token 与 API 访问', 'Tokens and API access')}</h2>
+          <p>{tx('为命令行工具、本地应用或自定义 Agent 创建独立凭证。', 'Create separate credentials for CLI tools, local apps, and custom agents.')}</p>
         </div>
-        <ol>
-          <li>{tx('选择只读、读+写或自定义权限。', 'Choose read-only, read + write, or custom permissions.')}</li>
-          <li>{tx('创建后立即复制访问凭证；它只会显示一次。', 'Copy the credential immediately after creation; it is shown only once.')}</li>
-          <li>{tx('不再使用时，在列表里吊销。', 'Revoke it from the list when it is no longer needed.')}</li>
-        </ol>
-      </section>
+      </header>
+
+      {error && <div className="alert alert-warn">{error}</div>}
 
       <section className="developer-create-card">
         <div className="developer-section-title">
@@ -248,10 +239,10 @@ export default function DeveloperAccessPage() {
                   value={String(days)}
                   onChange={(val) => setDays(Number(val))}
                   options={[
-                    { value: '7', label: '7 days' },
-                    { value: '30', label: '30 days' },
-                    { value: '90', label: '90 days' },
-                    { value: '365', label: '365 days' },
+                    { value: '7', label: tx('7 天', '7 days') },
+                    { value: '30', label: tx('30 天', '30 days') },
+                    { value: '90', label: tx('90 天', '90 days') },
+                    { value: '365', label: tx('365 天', '365 days') },
                     { value: '0', label: tx('永不过期', 'Never') },
                   ]}
                   ariaLabel={tx('有效期', 'Expires')}
@@ -260,7 +251,7 @@ export default function DeveloperAccessPage() {
             </div>
 
             <button className="btn btn-primary developer-create-button" disabled={creating || !name.trim() || scopes.length === 0} onClick={() => { void createToken() }}>
-              {creating ? tx('生成中...', 'Creating...') : tx('创建 token', 'Create token')}
+              {creating ? tx('生成中...', 'Creating...') : tx('创建 Token', 'Create token')}
             </button>
           </div>
 
@@ -343,8 +334,8 @@ export default function DeveloperAccessPage() {
                 {filteredTokens.map((token) => (
                   <tr key={token.id} className={token.is_expired || token.is_revoked ? 'is-muted' : ''}>
                     <td><strong>{token.name}</strong><small>{token.token_prefix}...</small></td>
-                    <td><span className={token.is_expired || token.is_revoked ? 'status-pill' : 'status-pill connected'}>{tokenStatus(token)}</span></td>
-                    <td>{tokenPurpose(token.scopes)}</td>
+                    <td><span className={token.is_expired || token.is_revoked ? 'status-pill' : 'status-pill connected'}>{tokenStatus(token, tx)}</span></td>
+                    <td>{tokenPurpose(token.scopes, tx)}</td>
                     <td>{tx(accessPresets[accessChoiceForScopes(token.scopes)].label.zh, accessPresets[accessChoiceForScopes(token.scopes)].label.en)}</td>
                     <td>{token.request_count || 0}</td>
                     <td>{token.expires_at ? formatDateTime(token.expires_at, locale) : tx('永不过期', 'Never')}</td>
@@ -364,6 +355,20 @@ export default function DeveloperAccessPage() {
           <div className="empty-action-state"><p>{tx('没有匹配的 token。', 'No matching tokens.')}</p></div>
         )}
       </section>
+
+      <details className="secondary-disclosure developer-manual-card">
+        <summary>
+          <span>
+            <strong>{tx('使用与安全说明', 'Usage and security notes')}</strong>
+            <small>{tx('创建前了解权限、复制和吊销规则', 'Review scope, copy, and revocation rules')}</small>
+          </span>
+        </summary>
+        <ol>
+          <li>{tx('选择只读、读+写或自定义权限。', 'Choose read-only, read + write, or custom permissions.')}</li>
+          <li>{tx('创建后立即复制访问凭证；它只会显示一次。', 'Copy the credential immediately after creation; it is shown only once.')}</li>
+          <li>{tx('不再使用时，在列表里吊销。', 'Revoke it from the list when it is no longer needed.')}</li>
+        </ol>
+      </details>
     </div>
   )
 }

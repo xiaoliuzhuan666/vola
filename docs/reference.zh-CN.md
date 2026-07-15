@@ -470,8 +470,8 @@ vola/
 
 - [ ] 设备 Adapter 真实对接 (HTTP/MQTT/米家/HomeAssistant)
 - [ ] Webhook 事件面补齐并统一命名
-- [ ] 向量搜索 (pgvector 语义检索)
-- [ ] Claude Memory 自动导入
+- [ ] 向量搜索 (pgvector 语义检索) — 2026-07-13 产品决定暂停
+- [ ] Claude Memory 自动导入 — 2026-07-13 产品决定暂停，保留手工导入与人工审查
 - [ ] 平台 portability 手册 (Claude/ChatGPT/Codex)
 - [ ] 邮件通知 (注册验证/密码重置)
 - [ ] 国际化 (中/英)

@@ -1,10 +1,10 @@
 # Vola Agent 资产库主线
 
-更新日期：2026-07-07
+更新日期：2026-07-11
 
 ## 一句话定位
 
-Vola 是我的 Agent 资产库。它帮我管理 Skill、MCP、项目 Markdown 和长期上下文，让这些资产能跨工具、跨电脑使用，并且在使用中持续进化。
+Vola 是我的私有 Agent 资产中心。它把不适合进入项目 Git 的 Skill、MCP、项目 Markdown 和长期上下文保存为来源明确的可移植资产，让它们跨电脑、跨工具使用。
 
 ## 为什么要统一这条线
 
@@ -14,44 +14,44 @@ Vola 是我的 Agent 资产库。它帮我管理 Skill、MCP、项目 Markdown �
 
 ## 七步生命周期
 
-1. 收集资产
+1. 添加资产
 
 - 来源：Codex、Claude Code、本地项目、团队资料、手动导入。
 - 资产：Skill、MCP、Markdown、memory、prompt、playbook。
 
-2. 识别边界
+2. 选择范围
 
-- 判断资产类型。
-- 记录来源路径、项目路径、Git 状态、团队归属、同步策略。
-- 对 MCP 识别本机写入、导出、团队共享边界。
+- `仅本机`：不进入 Hub 同步。
+- `我的设备`：保存 portable copy，通过 Vola Hub 使用。
+- `团队共享`：进入团队空间和审查流程。
 
-3. 保存副本
+3. 保存来源和副本
 
 - Vola Hub 保存原始内容和 metadata。
 - 对项目 Markdown 保存 portable copy。
 - 对 Skill 保存 bundle、manifest、转换报告。
-- 对 MCP 保存说明、状态和配置边界。
+- 对 MCP 保存脱敏定义、状态和设备配置边界，不保存凭证值。
 
-4. 同步到工具
+4. 同步到设备
 
-- Codex 自动同步到 `~/.agents/skills`。
-- Claude Code 自动同步到 `~/.claude/skills`。
-- Cursor / Gemini CLI 以导出和手工接入为主。
-- Vola cloud 同步 Hub 资产。
-- Team Library 同步团队资产。
+- Vola cloud 同步 Hub 资产，不依赖项目 Git。
+- 新设备获取 portable copy 和来源 metadata。
+- 项目原路径存在时优先读原文，不存在时读 Hub 副本。
+- MCP 路径和凭证按设备恢复。
 
-5. 交给 AI 使用
+5. 安装并交给 Agent
 
-- 提供真实路径、Hub path、短知识包、问题卡、决策卡和交接卡。
-- 让 Codex / Claude Code 先读对资料，再继续任务。
+- Codex Skill 同步到 `~/.agents/skills`，Claude Code Skill 同步到 `~/.claude/skills`。
+- Cursor / Gemini CLI 继续使用导出和手工接入。
+- 提供真实路径、Hub path、当前读取来源、短知识包和可复制 prompt。
 
-6. 学习使用痕迹
+6. 搜索与使用
 
-- Skill learning 检查说明、manifest、质量、分配状态和验证风险。
-- Codex Console 生成 memory / skill candidates。
-- 项目 Markdown 保存 hash、Git 状态和读取策略，为后续变化提示做准备。
+- 关键词或自然语言检索发生在资产已经多端可用之后。
+- 每次读取返回来源、checksum、原文或 Hub 状态。
+- Agent 结果先作为候选，不直接覆盖权威来源。
 
-7. 审查后进化
+7. 人工确认后更新
 
 - 用户审查 growth proposal、candidate Skill、memory candidate、文档资料包。
 - 确认后更新 Skill、MCP 说明、项目决策或 Markdown 资料包。
@@ -61,11 +61,11 @@ Vola 是我的 Agent 资产库。它帮我管理 Skill、MCP、项目 Markdown �
 
 生命周期是产品判断标准，不一定要在每个页面露出成说明区。2026-07-07 的页面减负已经移除首页上的主线宣讲、四类资料推荐和快速入门说明；后续页面也应优先显示状态和动作，少放概念解释。
 
-工作台：
+设备台账：
 
-- 负责告诉用户现在有哪些资产可交给 Codex / Claude Code 使用。
-- 首屏只保留连接状态、最近活动、资料数量、最近索引时间和存储状态。
-- 不把生命周期图当成默认首页内容。
+- 负责告诉用户哪些资产在当前电脑可用、哪些只存在 Hub 副本、哪些缺少路径、安装或凭证。
+- 首屏使用资产列表和来源详情，不使用统计卡片墙。
+- 同步、恢复和 Agent 使用入口与资产状态放在同一处。
 
 资产工作台：
 

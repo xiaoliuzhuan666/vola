@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { api, isTauri, type FileNode, type LocalCloudPullResponse, type LocalCloudPushResponse, type LocalCloudStatus, type MemoryConflict } from '../api'
+import { api, isTauri, type FileNode, type LocalCloudPullPreviewResponse, type LocalCloudPullResponse, type LocalCloudPushResponse, type LocalCloudStatus, type MemoryConflict } from '../api'
 import { useI18n } from '../i18n'
 import CustomSelect from '../components/CustomSelect'
 
@@ -117,6 +117,18 @@ function formatInventoryValue(item: { count: number; bytes: number }, locale: st
   return locale === 'zh-CN' ? `${item.count} 项` : `${item.count} items`
 }
 
+function friendlyCloudError(value: unknown, tx: (zh: string, en: string) => string) {
+  const message = String(value || '').trim()
+  if (!message) return ''
+  if (/\b502\b|bad gateway/i.test(message)) {
+    return tx('云服务暂时不可用（502），请稍后重试。', 'The cloud service is temporarily unavailable (502). Try again later.')
+  }
+  if (/<(?:!doctype|html|head|body|title|center|h\d|hr)\b/i.test(message)) {
+    return tx('云服务暂时不可用，请稍后重试。', 'The cloud service is temporarily unavailable. Try again later.')
+  }
+  return message.length > 240 ? `${message.slice(0, 240)}...` : message
+}
+
 export default function InfoPage() {
   const { locale, tx } = useI18n()
   const location = useLocation()
@@ -140,6 +152,7 @@ export default function InfoPage() {
   const [cloudStatus, setCloudStatus] = useState<LocalCloudStatus | null>(null)
   const [lastPush, setLastPush] = useState<LocalCloudPushResponse | null>(null)
   const [lastPull, setLastPull] = useState<LocalCloudPullResponse | null>(null)
+  const [pullPreview, setPullPreview] = useState<LocalCloudPullPreviewResponse | null>(null)
   const [isSignUpMode, setIsSignUpMode] = useState(false)
   const [signupSlug, setSignupSlug] = useState('')
   const [signupDisplayName, setSignupDisplayName] = useState('')
@@ -293,7 +306,7 @@ export default function InfoPage() {
       setCloudDialogOpen(false)
       setMessage(tx('官方云账号已连接。现在可以把本机资料上传到云端。', 'Official cloud account connected. You can now upload local data to the cloud.'))
     } catch (err: any) {
-      setError(err?.message || tx('登录失败，请检查您的邮箱和密码。', 'Login failed. Please check your email and password.'))
+      setError(friendlyCloudError(err?.message, tx) || tx('登录失败，请检查您的邮箱和密码。', 'Login failed. Please check your email and password.'))
     } finally {
       setSyncLoading(false)
     }
@@ -329,7 +342,7 @@ export default function InfoPage() {
       setCloudDialogOpen(false)
       setMessage(tx('官方云账号已创建，初始额度已返回。可以上传本机资料查看用量变化。', 'Official cloud account created and quota returned. Upload local data to see usage change.'))
     } catch (err: any) {
-      setError(err?.message || tx('注册并绑定失败，请检查表单信息。', 'Failed to register and bind account. Check form fields.'))
+      setError(friendlyCloudError(err?.message, tx) || tx('注册并绑定失败，请检查表单信息。', 'Failed to register and bind account. Check form fields.'))
     } finally {
       setSyncLoading(false)
     }
@@ -345,10 +358,11 @@ export default function InfoPage() {
       setCloudStatus(status)
       setLastPush(null)
       setLastPull(null)
+      setPullPreview(null)
       setCloudDialogOpen(false)
       setMessage(tx('已解除这台电脑上的官方云账号绑定。', 'Official cloud account disconnected on this computer.'))
     } catch (err: any) {
-      setError(err?.message || tx('解除绑定失败。', 'Failed to disconnect cloud account.'))
+      setError(friendlyCloudError(err?.message, tx) || tx('解除绑定失败。', 'Failed to disconnect cloud account.'))
     } finally {
       setSyncLoading(false)
     }
@@ -361,6 +375,7 @@ export default function InfoPage() {
     setMessage('')
     try {
       const result = await api.pushLocalCloud()
+      setPullPreview(null)
       setLastPush(result)
       setCloudStatus(result.status)
       const quota = result.status.quota
@@ -374,11 +389,12 @@ export default function InfoPage() {
         setMessage(tx(`本机资料已上传到官方云端。${usage}`, `Local data uploaded to official cloud. ${usage}`))
       }
     } catch (err: any) {
+      setPullPreview(null)
       try {
         const status = await api.getLocalCloudStatus()
         setCloudStatus(status)
       } catch {}
-      setError(err?.message || tx('上传到云端失败。', 'Failed to upload to cloud.'))
+      setError(friendlyCloudError(err?.message, tx) || tx('上传到云端失败。', 'Failed to upload to cloud.'))
     } finally {
       setPushLoading(false)
     }
@@ -390,21 +406,38 @@ export default function InfoPage() {
     setError('')
     setMessage('')
     try {
-      const result = await api.pullLocalCloud()
+      if (!pullPreview) {
+        const preview = await api.previewLocalCloudPull()
+        setPullPreview(preview)
+        setCloudStatus(preview.status)
+        setMessage(tx('已读取云端差异，请确认后再写入本机。', 'Cloud changes are ready for review. Confirm before writing locally.'))
+        return
+      }
+      const fingerprint = pullPreview.preview.fingerprint
+      if (!fingerprint) throw new Error(tx('恢复预览缺少校验指纹，请重新预览。', 'The recovery preview has no fingerprint. Refresh the preview.'))
+      const result = await api.pullLocalCloud({ confirmed: true, expected_fingerprint: fingerprint })
       setLastPull(result)
+      setPullPreview(null)
       setCloudStatus(result.status)
       const imported = result.import_result
-      setMessage(tx(
-        `云端资料已同步到本机：写入 ${imported?.files_written || 0} 个文件、${imported?.memory_imported || 0} 条记忆。`,
-        `Cloud data synced to this device: wrote ${imported?.files_written || 0} files and ${imported?.memory_imported || 0} memories.`,
-      ))
+      const skipped = result.local_only_skipped?.total || 0
+      setMessage(skipped > 0
+        ? tx(
+          `云端资料已同步到本机，${skipped} 个“仅本机”历史副本未导入。`,
+          `Cloud data synced to this device; ${skipped} historical local-only copies were not imported.`,
+        )
+        : tx(
+          `云端资料已同步到本机：写入 ${imported?.files_written || 0} 个文件、${imported?.memory_imported || 0} 条记忆。`,
+          `Cloud data synced to this device: wrote ${imported?.files_written || 0} files and ${imported?.memory_imported || 0} memories.`,
+        ))
       await load()
     } catch (err: any) {
+      setPullPreview(null)
       try {
         const status = await api.getLocalCloudStatus()
         setCloudStatus(status)
       } catch {}
-      setError(err?.message || tx('从云端同步到本机失败。', 'Failed to sync cloud data to this device.'))
+      setError(friendlyCloudError(err?.message, tx) || tx('从云端同步到本机失败。', 'Failed to sync cloud data to this device.'))
     } finally {
       setPullLoading(false)
     }
@@ -489,23 +522,22 @@ export default function InfoPage() {
   const profileInitials = initialsFromName(String(profileName))
   const accountId = String(cloudAccount.slug || userProfile.slug || cloudAccount.email || (localMode ? 'local-owner' : 'vola-user'))
   const cloudUpdatedLabel = formatStatusTime(cloudStatus?.updated_at, locale)
+  const cloudStatusError = friendlyCloudError(cloudStatus?.error, tx)
   const localInventory = summarizeLocalInventory(entries)
   const effectiveStorageUsed = cloudQuota ? Number(cloudQuota.storage_used_bytes || 0) : localInventory.totalBytes
-  const effectiveStorageLimit = cloudQuota ? Number(cloudQuota.effective_storage_quota_bytes || 0) : localInventory.totalBytes
+  const effectiveStorageLimit = cloudQuota ? Number(cloudQuota.effective_storage_quota_bytes || 0) : 0
   const storageBreakdown = [
     { key: 'skills', label: tx('Skill 与 MCP', 'Skills & MCP'), stat: localInventory.skills },
     { key: 'docs', label: tx('项目文档', 'Project docs'), stat: localInventory.docs },
     { key: 'memory', label: tx('Memory/Profile', 'Memory/Profile'), stat: localInventory.memory },
     { key: 'other', label: tx('其他/日志', 'Other/logs'), stat: localInventory.other },
   ]
-  const storageSegments = localInventory.totalBytes > 0
+  const storageSegments = cloudQuota && effectiveStorageLimit > 0 && localInventory.totalBytes > 0
     ? storageBreakdown.map((item) => ({
         key: item.key,
-        percent: cloudQuota && effectiveStorageLimit > 0
-          ? (item.stat.bytes / localInventory.totalBytes) * cloudUsagePercent
-          : (item.stat.bytes / localInventory.totalBytes) * 100,
+        percent: (item.stat.bytes / localInventory.totalBytes) * cloudUsagePercent,
       }))
-    : [{ key: 'skills', percent: cloudUsagePercent }]
+    : []
   const activityItems = [
     {
       tone: cloudConnected ? 'primary' : 'muted',
@@ -546,7 +578,23 @@ export default function InfoPage() {
   ]
 
   return (
-    <div className="page profile-page">
+    <div className="page profile-page secondary-page">
+      <header className="workspace-page-header secondary-page-header profile-page-header">
+        <div>
+          <span className="workspace-page-kicker">Account</span>
+          <h2>{tx('账号与云同步', 'Account and cloud sync')}</h2>
+          <p>{tx('管理个人资料、云端连接、容量和桌面版本。', 'Manage your profile, cloud connection, storage, and desktop version.')}</p>
+        </div>
+        <div className="workspace-page-actions">
+          <button className="btn" type="button" onClick={() => setProfileDialogOpen(true)}>{tx('编辑资料', 'Edit profile')}</button>
+          {localMode && (
+            <button className="btn btn-primary" type="button" onClick={() => setCloudDialogOpen(true)}>
+              {cloudConnected ? tx('管理云账号', 'Manage cloud account') : tx('连接云账号', 'Connect cloud account')}
+            </button>
+          )}
+        </div>
+      </header>
+
       {message && <div className="alert alert-success">{message}</div>}
       {error && <div className="alert alert-warn">{error}</div>}
 
@@ -555,9 +603,6 @@ export default function InfoPage() {
           <div>
             <h3 className="card-title">{tx('Vola 了解你的信息', 'What Vola knows about you')}</h3>
           </div>
-          <button className="btn btn-primary" disabled={saving !== ''} onClick={() => setProfileDialogOpen(true)}>
-            {tx('编辑资料', 'Edit profile')}
-          </button>
         </div>
         <div className="profile-summary-grid">
           <div className="profile-summary-item">
@@ -673,18 +718,24 @@ export default function InfoPage() {
                   </div>
                   <div className="sync-storage-number">
                     <strong>{formatBytes(effectiveStorageUsed, locale)}</strong>
-                    <span>{effectiveStorageLimit > 0 ? `/ ${formatBytes(effectiveStorageLimit, locale)}` : tx('未返回配额', 'Quota unavailable')}</span>
+                    <span>{cloudQuota
+                      ? effectiveStorageLimit > 0
+                        ? `/ ${formatBytes(effectiveStorageLimit, locale)}`
+                        : tx('未返回配额', 'Quota unavailable')
+                      : tx('本机估算', 'Local estimate')}</span>
                   </div>
                 </div>
-                <div className="sync-storage-bar" aria-hidden="true">
-                  {storageSegments.map((segment) => (
-                    <span
-                      key={segment.key}
-                      className={`sync-storage-segment is-${segment.key}`}
-                      style={{ width: `${Math.min(100, Math.max(segment.percent > 0 ? 2 : 0, segment.percent))}%` }}
-                    />
-                  ))}
-                </div>
+                {storageSegments.length > 0 && (
+                  <div className="sync-storage-bar" aria-hidden="true">
+                    {storageSegments.map((segment) => (
+                      <span
+                        key={segment.key}
+                        className={`sync-storage-segment is-${segment.key}`}
+                        style={{ width: `${Math.min(100, Math.max(segment.percent > 0 ? 2 : 0, segment.percent))}%` }}
+                      />
+                    ))}
+                  </div>
+                )}
                 <div className="sync-storage-breakdown">
                   {storageBreakdown.map((item) => (
                     <div key={item.key} className="sync-storage-item">
@@ -717,16 +768,20 @@ export default function InfoPage() {
                 </div>
               </article>
 
-              {cloudStatus?.error && <div className="alert alert-warn">{cloudStatus.error}</div>}
+              {cloudStatusError && <div className="alert alert-warn">{cloudStatusError}</div>}
 
               <div className="sync-status-actions">
                 {cloudConnected ? (
                   <>
-                    <button className="btn btn-primary" type="button" onClick={() => { void handleCloudPush() }} disabled={pushLoading || pullLoading || syncLoading}>
+                    <button className="btn btn-primary" type="button" onClick={() => { void handleCloudPush() }} disabled={pushLoading || pullLoading || syncLoading || !!pullPreview}>
                       {pushLoading ? tx('上传中...', 'Uploading...') : tx('上传本机资料到云端', 'Upload local data')}
                     </button>
                     <button className="btn" type="button" onClick={() => { void handleCloudPull() }} disabled={pullLoading || pushLoading || syncLoading}>
-                      {pullLoading ? tx('同步中...', 'Syncing...') : tx('从云端同步到本机', 'Sync cloud data locally')}
+                      {pullLoading
+                        ? tx('处理中...', 'Working...')
+                        : pullPreview
+                          ? tx('确认恢复到本机', 'Confirm local recovery')
+                          : tx('预览云端恢复', 'Preview cloud recovery')}
                     </button>
                     <button className="btn btn-danger" type="button" onClick={handleCloudLogout} disabled={syncLoading || pushLoading || pullLoading}>
                       {syncLoading ? tx('解除绑定中...', 'Disconnecting...') : tx('解除云账号绑定', 'Disconnect')}
@@ -738,6 +793,25 @@ export default function InfoPage() {
                   </button>
                 )}
               </div>
+              {pullPreview && (
+                <div className="cloud-pull-preview" role="status">
+                  <div>
+                    <strong>{tx('恢复预览', 'Recovery preview')}</strong>
+                    <button type="button" onClick={() => setPullPreview(null)} disabled={pullLoading}>{tx('取消', 'Cancel')}</button>
+                  </div>
+                  <dl>
+                    <div><dt>{tx('新增', 'Create')}</dt><dd>{pullPreview.preview.summary.create || 0}</dd></div>
+                    <div><dt>{tx('更新', 'Update')}</dt><dd>{pullPreview.preview.summary.update || 0}</dd></div>
+                    <div><dt>{tx('删除', 'Delete')}</dt><dd>{pullPreview.preview.summary.delete || 0}</dd></div>
+                    <div><dt>{tx('不变', 'Unchanged')}</dt><dd>{pullPreview.preview.summary.skip || 0}</dd></div>
+                    <div><dt>{tx('冲突', 'Conflict')}</dt><dd>{pullPreview.preview.summary.conflict || 0}</dd></div>
+                  </dl>
+                  {(pullPreview.local_only_skipped?.total || 0) > 0 && <p>{tx(
+                    `${pullPreview.local_only_skipped?.total || 0} 个“仅本机”历史副本不会导入。`,
+                    `${pullPreview.local_only_skipped?.total || 0} historical local-only copies will not be imported.`,
+                  )}</p>}
+                </div>
+              )}
             </div>
           </div>
 
@@ -762,6 +836,12 @@ export default function InfoPage() {
                 `从云端读取 ${lastPull.bundle_stats.total_files || 0} 个文件，写入 ${lastPull.import_result?.files_written || 0} 个文件、${lastPull.import_result?.memory_imported || 0} 条记忆。`,
                 `Read ${lastPull.bundle_stats.total_files || 0} cloud files and wrote ${lastPull.import_result?.files_written || 0} files and ${lastPull.import_result?.memory_imported || 0} memories locally.`
               )}</span>
+              {(lastPull.local_only_skipped?.total || 0) > 0 && (
+                <span>{tx(
+                  `同步策略阻止导入 ${lastPull.local_only_skipped?.documents || 0} 个文档、${lastPull.local_only_skipped?.skills || 0} 个 Skill、${lastPull.local_only_skipped?.mcp || 0} 个 MCP 历史副本。`,
+                  `Sync policy blocked ${lastPull.local_only_skipped?.documents || 0} documents, ${lastPull.local_only_skipped?.skills || 0} Skills, and ${lastPull.local_only_skipped?.mcp || 0} historical MCP copies.`,
+                )}</span>
+              )}
             </div>
           )}
         </section>
@@ -804,17 +884,20 @@ export default function InfoPage() {
         </section>
       )}
 
-      <section className="card privacy-actions">
-        <div className="card-header">
-          <h3 className="card-title">{tx('隐私操作', 'Privacy Actions')}</h3>
-        </div>
+      <details className="secondary-disclosure privacy-actions">
+        <summary>
+          <span>
+            <strong>{tx('隐私与数据操作', 'Privacy and data actions')}</strong>
+            <small>{tx('导出、清理资料或撤销凭证', 'Export, clear data, or revoke credentials')}</small>
+          </span>
+        </summary>
         <div className="page-actions">
           <button className="btn btn-outline" onClick={() => { void exportAll() }}>{tx('导出全部数据', 'Export all data')}</button>
           <button className="btn btn-outline" onClick={() => { void deleteImportedConversations() }}>{tx('删除导入会话', 'Delete imported conversations')}</button>
           <button className="btn btn-outline" onClick={() => { void clearMemory() }}>{tx('清空记忆', 'Clear memory')}</button>
           <button className="btn btn-danger" onClick={() => { void revokeAllTokens() }}>{tx('撤销全部 token', 'Revoke all tokens')}</button>
         </div>
-      </section>
+      </details>
 
       {profileDialogOpen && (
         <div className="materials-modal-backdrop" onClick={() => setProfileDialogOpen(false)}>
@@ -882,7 +965,7 @@ export default function InfoPage() {
 
             {!cloudConnected ? (
               <div className="cloud-bind-flow">
-                {cloudStatus?.error && <div className="alert alert-warn">{cloudStatus.error}</div>}
+                {cloudStatusError && <div className="alert alert-warn">{cloudStatusError}</div>}
                 <div className="cloud-auth-tabs">
                   <button
                     type="button"

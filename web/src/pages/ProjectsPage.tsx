@@ -197,7 +197,12 @@ export default function ProjectsPage() {
   }, [])
 
   const trackedRootInputs = useCallback((roots: LocalLibraryTrackedRoot[]): LocalLibraryTrackedRootInput[] => (
-    roots.map((root) => ({ path: root.path, label: root.label || '' }))
+    roots.map((root) => ({
+      path: root.path,
+      label: root.label || '',
+      disabled: !!root.disabled,
+      exclude_patterns: root.exclude_patterns || [],
+    }))
   ), [])
 
   const loadTrackedRoots = useCallback(async () => {
@@ -297,10 +302,7 @@ export default function ProjectsPage() {
     setLocalLibraryImport(null)
     setError('')
     try {
-      const scanRoots = trackedRoots.map((root) => root.path).slice(0, LOCAL_LIBRARY_MAX_PROJECTS)
-      const request = trackedRoots.length
-        ? { roots: scanRoots, max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
-        : { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+      const request = { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
       const scan = await api.scanLocalLibrary(request)
       setLocalLibraryScan(scan)
       if (trackedRoots.length) {
@@ -343,10 +345,7 @@ export default function ProjectsPage() {
     setLocalLibraryNotice('')
     setError('')
     try {
-      const scanRoots = trackedRoots.map((root) => root.path).slice(0, LOCAL_LIBRARY_MAX_PROJECTS)
-      const request = trackedRoots.length
-        ? { roots: scanRoots, max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
-        : { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
+      const request = { max_markdown: LOCAL_LIBRARY_MAX_MARKDOWN, max_projects: LOCAL_LIBRARY_MAX_PROJECTS }
       const result = await api.importLocalLibrary(request)
       setLocalLibraryImport(result)
       setLocalLibraryNotice(tx(
@@ -399,6 +398,7 @@ export default function ProjectsPage() {
 
   const isTrackedRoot = useCallback((path: string) => trackedRoots.some((root) => root.path === path), [trackedRoots])
   const trackedRootPathSet = useMemo(() => new Set(trackedRoots.map((root) => root.path)), [trackedRoots])
+  const activeTrackedRoots = useMemo(() => trackedRoots.filter((root) => !root.disabled), [trackedRoots])
   const visibleTrackedRoots = useMemo(() => trackedRoots.slice(0, LOCAL_LIBRARY_MAX_PROJECTS), [trackedRoots])
 
   const trackedRootDisplayName = useCallback((root: Pick<LocalLibraryTrackedRoot, 'label' | 'path'>) => {
@@ -417,7 +417,7 @@ export default function ProjectsPage() {
     for (const root of rootsToAdd) {
       const path = root.path.trim()
       if (!path || seen.has(path)) continue
-      nextRoots.push({ path, label: root.label || '', exists: false })
+      nextRoots.push({ path, label: root.label || '', disabled: false, exclude_patterns: [], exists: false })
       seen.add(path)
       added += 1
     }
@@ -459,6 +459,32 @@ export default function ProjectsPage() {
   const handleRemoveTrackedRoot = async (path: string) => {
     const nextRoots = trackedRoots.filter((root) => root.path !== path)
     await saveTrackedRoots(nextRoots, tx('已移除这个目录。', 'Removed the tracked root.'))
+  }
+
+  const handleToggleTrackedRoot = async (path: string, disabled: boolean) => {
+    const nextRoots = trackedRoots.map((root) => (
+      root.path === path ? { ...root, disabled } : root
+    ))
+    await saveTrackedRoots(
+      nextRoots,
+      disabled
+        ? tx('已暂停这个目录，后续索引不会读取它。', 'Paused this root; future indexing will not read it.')
+        : tx('已启用这个目录，后续索引会重新读取它。', 'Enabled this root; future indexing will read it again.'),
+    )
+  }
+
+  const handleTrackedRootExcludesChange = (path: string, value: string) => {
+    const excludePatterns = value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    setTrackedRoots((roots) => roots.map((root) => (
+      root.path === path ? { ...root, exclude_patterns: excludePatterns } : root
+    )))
+  }
+
+  const handleSaveTrackedRootOptions = async () => {
+    await saveTrackedRoots(trackedRoots, tx('已保存目录扫描设置。', 'Saved root scan settings.'))
   }
 
   const handleRememberProjectCandidate = async (project: LocalLibraryProjectCandidate) => {
@@ -556,12 +582,30 @@ export default function ProjectsPage() {
       <div className="project-bundle-path-value">
         <div>{root.path}</div>
         <small>
-          {root.exists ? tx('目录可用', 'Available') : tx('目录不存在', 'Missing')}
+          {root.disabled ? tx('已暂停', 'Paused') : root.exists ? tx('目录可用', 'Available') : tx('目录不存在', 'Missing')}
           {root.last_scanned_at ? ` · ${tx('上次扫描', 'Last scan')} ${formatTime(root.last_scanned_at)}` : ''}
           {root.last_markdown ? ` · ${root.last_markdown} ${tx('篇 Markdown', 'Markdown files')}` : ''}
+          {root.exclude_patterns?.length ? ` · ${tx('排除', 'Excludes')} ${root.exclude_patterns.join(', ')}` : ''}
+          {root.last_error ? ` · ${root.last_error}` : ''}
         </small>
+        <div className="project-bundle-path-actions" style={{ marginTop: 6 }}>
+          <input
+            className="form-control"
+            type="text"
+            value={(root.exclude_patterns || []).join(', ')}
+            onChange={(event) => handleTrackedRootExcludesChange(root.path, event.target.value)}
+            placeholder={tx('private/**, *.secret.md', 'private/**, *.secret.md')}
+            disabled={trackedRootsSaving}
+          />
+          <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleSaveTrackedRootOptions() }}>
+            {tx('保存规则', 'Save rules')}
+          </button>
+        </div>
       </div>
       <div className="project-bundle-path-actions">
+        <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleToggleTrackedRoot(root.path, !root.disabled) }}>
+          {root.disabled ? tx('启用', 'Enable') : tx('暂停', 'Pause')}
+        </button>
         <button className="btn btn-sm" type="button" disabled={trackedRootsSaving} onClick={() => { void handleRemoveTrackedRoot(root.path) }}>
           {tx('移除', 'Remove')}
         </button>
@@ -964,7 +1008,7 @@ export default function ProjectsPage() {
                   <div className="project-bundle-path-row">
                     <span className="project-bundle-path-label">{tx('更多目录', 'More roots')}</span>
                     <div className="project-bundle-path-value">
-                      {tx(`还有 ${trackedRoots.length - visibleTrackedRoots.length} 个目录未显示，本次扫描只读取前 ${LOCAL_LIBRARY_MAX_PROJECTS} 个。`, `${trackedRoots.length - visibleTrackedRoots.length} more folders are hidden; this scan reads the first ${LOCAL_LIBRARY_MAX_PROJECTS}.`)}
+                      {tx(`还有 ${trackedRoots.length - visibleTrackedRoots.length} 个目录未显示；当前启用 ${activeTrackedRoots.length} 个，本次扫描最多读取前 ${LOCAL_LIBRARY_MAX_PROJECTS} 个启用目录。`, `${trackedRoots.length - visibleTrackedRoots.length} more folders are hidden; ${activeTrackedRoots.length} are enabled, and this scan reads at most the first ${LOCAL_LIBRARY_MAX_PROJECTS} enabled roots.`)}
                     </div>
                   </div>
                 ) : null}

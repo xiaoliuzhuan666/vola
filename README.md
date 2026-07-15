@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 Vola gives one person one agent data hub. Claude, ChatGPT, Codex, Cursor, Gemini, Feishu, and other agents can read authorized profile, memory, projects, conversations, skills, and vault material through that hub instead of rebuilding context on every platform.
 
-Core principle: Vola is a private Agent knowledge hub for individuals and small teams. It keeps profile, memory, projects, skills, MCP, prompts, and playbooks in one Hub, then safely syncs supported assets to local tools such as Codex and Claude Code. [Chinese principle note](docs/core-principles.zh-CN.md)
+Core principle: Vola is a private Agent asset hub for individuals and small teams. It keeps Markdown provenance, reviewed memory, projects, skills, MCP, prompts, and playbooks in one Hub, then safely syncs supported assets to local tools such as Codex and Claude Code. [Chinese principle note](docs/core-principles.zh-CN.md)
 
 You can deploy Vola yourself and run your own hub. I also host a ready-to-use version at [https://www.vola.ai](https://www.vola.ai) if you want to try it right away. Use promotion code `VIVO50` for three free months of service; after that, you can keep subscribing, continue with the available hosted plan, or move to your own self-hosted deployment.
 
@@ -38,6 +38,7 @@ Your profile, memory, projects, skills, and private material follow the person, 
 
 ## Current Boundaries
 
+- Vola continues to manage Markdown provenance, Hub portable copies, sync scope, and device availability. Knowledge graphs, automatic memory, and complex semantic search are paused. Basic Memory is an optional external product, not a required dependency.
 - GitHub Backup mirrors the user-visible file tree. It does not include plaintext secrets and does not replace a Postgres backup.
 - WebDAV / S3-compatible backup uploads Vola export zip files for off-server recovery packages. Accounts, connections, billing, sessions, and other internal state still depend on database backup.
 - Automatic local Skill writes currently support Claude Code and Codex. Cursor and Gemini CLI are assignable, previewable, and exportable, but Vola does not edit their local configuration automatically.

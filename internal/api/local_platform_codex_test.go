@@ -2035,6 +2035,96 @@ func TestNormalizeLocalLibraryTrackedRootsSkipsProtectedRoots(t *testing.T) {
 	}
 }
 
+func TestNormalizeLocalLibraryTrackedRootsKeepsScanOptions(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	projectDir := filepath.Join(home, "workspace", "app")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	t.Setenv("HOME", home)
+
+	disabled := true
+	roots, _, err := normalizeLocalLibraryTrackedRoots([]localLibraryTrackedRootInput{
+		{
+			Path:            projectDir,
+			Label:           "App",
+			Disabled:        &disabled,
+			ExcludePatterns: []string{"private/**", "*.secret.md", "../bad", ""},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("normalize roots: %v", err)
+	}
+	if len(roots) != 1 {
+		t.Fatalf("expected one root, got %+v", roots)
+	}
+	if !roots[0].Disabled {
+		t.Fatalf("expected disabled root, got %+v", roots[0])
+	}
+	if got, want := strings.Join(roots[0].ExcludePatterns, ","), "private/**,*.secret.md"; got != want {
+		t.Fatalf("exclude patterns = %q, want %q", got, want)
+	}
+
+	enabled := false
+	updated, _, err := normalizeLocalLibraryTrackedRoots([]localLibraryTrackedRootInput{
+		{Path: projectDir, Disabled: &enabled},
+	}, roots)
+	if err != nil {
+		t.Fatalf("normalize updated roots: %v", err)
+	}
+	if updated[0].Disabled {
+		t.Fatalf("expected enabled root, got %+v", updated[0])
+	}
+	if got, want := strings.Join(updated[0].ExcludePatterns, ","), "private/**,*.secret.md"; got != want {
+		t.Fatalf("expected exclude patterns to be preserved, got %q", got)
+	}
+}
+
+func TestLocalLibraryScanRootConfigsFromTrackedSkipsDisabledRoots(t *testing.T) {
+	configs := localLibraryScanRootConfigsFromTracked([]localLibraryTrackedRoot{
+		{Path: "/tmp/paused", Disabled: true},
+		{Path: "/tmp/active", ExcludePatterns: []string{"private/**"}},
+	})
+	if len(configs) != 1 || configs[0].Path != "/tmp/active" {
+		t.Fatalf("expected only active root config, got %+v", configs)
+	}
+	if got := strings.Join(configs[0].ExcludePatterns, ","); got != "private/**" {
+		t.Fatalf("exclude patterns = %q", got)
+	}
+}
+
+func TestLocalLibraryScanUsesRootExcludePatterns(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "private"), 0o755); err != nil {
+		t.Fatalf("mkdir private: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Public\n"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "docs", "token.secret.md"), []byte("# Secret\n"), 0o644); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "private", "notes.md"), []byte("# Private\n"), 0o644); err != nil {
+		t.Fatalf("write private notes: %v", err)
+	}
+
+	resp, err := runLocalLibraryScanWithRootConfigs(context.Background(), []localLibraryScanRootConfig{
+		{Path: root, ExcludePatterns: []string{"private/**", "*.secret.md"}},
+	}, false, 20, 20)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if resp.Stats.MarkdownFound != 1 || len(resp.Markdown) != 1 {
+		t.Fatalf("expected only public markdown, stats=%+v markdown=%+v", resp.Stats, resp.Markdown)
+	}
+	if resp.Markdown[0].Path != filepath.Join(root, "README.md") {
+		t.Fatalf("unexpected markdown result: %+v", resp.Markdown)
+	}
+}
+
 func createCodexDashboardFixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

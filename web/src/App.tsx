@@ -1,5 +1,18 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useState, useMemo, type ErrorInfo, type ReactNode } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import {
+  Brain,
+  CaretRight,
+  Cube,
+  DesktopTower,
+  FolderOpen,
+  GearSix,
+  House,
+  PlugsConnected,
+  UsersThree,
+  Wrench,
+  X,
+} from '@phosphor-icons/react'
 import { api, isTauri, type PublicConfig } from './api'
 import LanguageToggle from './components/LanguageToggle'
 import { useI18n } from './i18n'
@@ -49,6 +62,8 @@ const STALE_CHUNK_RELOAD_KEY = 'vola.staleChunkReloadAt'
 
 type NavIconName =
   | 'home'
+  | 'library'
+  | 'devices'
   | 'team'
   | 'developer'
   | 'import'
@@ -61,113 +76,18 @@ type NavIconName =
   | 'skills'
   | 'memory'
 
-const navIconPaths: Record<NavIconName, ReactNode> = {
-  home: (
-    <>
-      <path d="M6.2 8.6c0-1.36 2.6-2.46 5.8-2.46s5.8 1.1 5.8 2.46-2.6 2.46-5.8 2.46-5.8-1.1-5.8-2.46Z" />
-      <path d="M6.2 8.6v5.3c0 1.36 2.6 2.46 5.8 2.46s5.8-1.1 5.8-2.46V8.6" />
-      <path d="M8.4 13.8c1.02.5 2.25.75 3.6.75s2.58-.25 3.6-.75" />
-    </>
-  ),
-  team: (
-    <>
-      <path d="M8.3 7.3h7.4a2 2 0 0 1 2 2v6.1a2 2 0 0 1-2 2H8.3a2 2 0 0 1-2-2V9.3a2 2 0 0 1 2-2Z" />
-      <path d="M9.2 10.4h5.6" />
-      <path d="M9.2 13h4.1" />
-      <path d="M17.7 10.1 20 8.7v7.3l-2.3-1.4" />
-    </>
-  ),
-  developer: (
-    <>
-      <path d="M6.1 7h11.8a1.9 1.9 0 0 1 1.9 1.9v7.6a1.9 1.9 0 0 1-1.9 1.9H6.1a1.9 1.9 0 0 1-1.9-1.9V8.9A1.9 1.9 0 0 1 6.1 7Z" />
-      <path d="m8.1 10.2 2.1 1.8-2.1 1.8" />
-      <path d="M12.3 13.8h3.6" />
-    </>
-  ),
-  import: (
-    <>
-      <path d="M12 5.2v7.7" />
-      <path d="m8.8 10 3.2 3.1 3.2-3.1" />
-      <path d="M5.6 15h12.8" />
-      <path d="M7.2 6.8h9.6" />
-      <path d="M6.2 15v2.1c0 1 .7 1.7 1.8 1.7h8c1.1 0 1.8-.7 1.8-1.7V15" />
-    </>
-  ),
-  mcp: (
-    <>
-      <path d="M12 7.1v4.7" />
-      <path d="m8 14.4 4-2.6 4 2.6" />
-      <circle cx="12" cy="5.8" r="2" />
-      <circle cx="6.7" cy="15.5" r="2" />
-      <circle cx="17.3" cy="15.5" r="2" />
-      <path d="M8.7 15.5h6.6" />
-    </>
-  ),
-  backup: (
-    <>
-      <path d="M7.1 9.2A5.5 5.5 0 0 1 17.8 12h.4a3.05 3.05 0 0 1-.2 6.1H7.4a3.85 3.85 0 0 1-.3-7.7" />
-      <path d="m9.4 14.1 2.6-2.5 2.6 2.5" />
-      <path d="M12 11.7v5.3" />
-    </>
-  ),
-  cli: (
-    <>
-      <rect x="4.8" y="6.5" width="14.4" height="11.4" rx="2.3" />
-      <path d="m8.1 10.1 2.2 1.9-2.2 1.9" />
-      <path d="M12.5 14h3.4" />
-      <path d="M4.8 9h14.4" />
-    </>
-  ),
-  growth: (
-    <>
-      <path d="M5.8 16.7c4.2-.6 7.2-3.3 8-7.4" />
-      <path d="M14 9h4.2v4.2" />
-      <path d="M6.3 8.5 7 6.4l.7 2.1 2.1.7-2.1.7L7 12l-.7-2.1-2.1-.7 2.1-.7Z" />
-      <path d="M16.7 16.5 17.2 15l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5Z" />
-    </>
-  ),
-  account: (
-    <>
-      <circle cx="10" cy="9" r="3" />
-      <path d="M5.4 18.2c.8-3 2.3-4.5 4.6-4.5 1.4 0 2.5.5 3.4 1.5" />
-      <path d="M15.4 9.2a3.6 3.6 0 0 1 4.4 3.5 3.6 3.6 0 0 1-3.6 3.6h-3.1a2.4 2.4 0 0 1-.2-4.8" />
-    </>
-  ),
-  settings: (
-    <>
-      <path d="M6.4 8.1h11.2" />
-      <path d="M6.4 15.9h11.2" />
-      <path d="M6.4 12h11.2" />
-      <circle cx="9" cy="8.1" r="1.7" />
-      <circle cx="15.2" cy="12" r="1.7" />
-      <circle cx="11.4" cy="15.9" r="1.7" />
-    </>
-  ),
-  skills: (
-    <>
-      <path d="M7.2 5.6h9.6a1.7 1.7 0 0 1 1.7 1.7v9.4a1.7 1.7 0 0 1-1.7 1.7H7.2a1.7 1.7 0 0 1-1.7-1.7V7.3a1.7 1.7 0 0 1 1.7-1.7Z" />
-      <path d="M8.8 9.2h6.4" />
-      <path d="M8.8 12h4.8" />
-      <path d="M8.8 14.8h6.4" />
-      <path d="M16.5 5.6v12.8" />
-    </>
-  ),
-  memory: (
-    <>
-      <path d="M8.1 7.3a3.4 3.4 0 0 1 6.4-1.6 3.3 3.3 0 0 1 3.7 3.3 3.4 3.4 0 0 1-.8 2.2 3.6 3.6 0 0 1-1.7 6.7H8.3a3.6 3.6 0 0 1-1.7-6.7A3.4 3.4 0 0 1 8.1 7.3Z" />
-      <path d="M9.4 11.4h5.2" />
-      <path d="M10.2 14.1h3.6" />
-    </>
-  ),
-}
-
 function NavIcon({ name }: { name: NavIconName }) {
+  const icon = name === 'home' ? <House />
+    : name === 'library' ? <FolderOpen />
+      : name === 'skills' ? <Cube />
+        : name === 'mcp' ? <PlugsConnected />
+          : name === 'devices' ? <DesktopTower />
+            : name === 'team' ? <UsersThree />
+              : name === 'memory' ? <Brain />
+                : name === 'settings' ? <GearSix />
+                  : <Wrench />
   return (
-    <span className={`nav-icon nav-icon-${name}`} aria-hidden="true">
-      <svg viewBox="0 0 24 24" focusable="false">
-        {navIconPaths[name]}
-      </svg>
-    </span>
+    <span className={`nav-icon nav-icon-${name}`} aria-hidden="true">{icon}</span>
   )
 }
 
@@ -265,6 +185,7 @@ function App() {
   const [publicConfig, setPublicConfig] = useState<PublicConfig>({})
   const [loading, setLoading] = useState(true)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [localConfig, setLocalConfig] = useState<any>(null)
   const [teams, setTeams] = useState<any[]>([])
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false)
@@ -479,7 +400,9 @@ function App() {
     const pageParams = new URLSearchParams(location.search)
     const isProjectDocsPage = path.startsWith('/project-docs') || (path.startsWith('/codex-console') && pageParams.get('view') === 'context_index')
     const pageTitle =
-      path === '/' ? 'Home' :
+      path === '/' ? 'Overview' :
+      path.startsWith('/library') ? 'Library' :
+      path.startsWith('/devices') ? 'Devices' :
       path.startsWith('/plan') ? 'Get Started' :
       path.startsWith('/onboarding') ? 'Get Started' :
       path.startsWith('/connections') ? 'Connections' :
@@ -500,7 +423,7 @@ function App() {
       path.startsWith('/memory') ? 'Memory' :
       path.startsWith('/growth-proposals') ? 'Growth Proposals' :
       path.startsWith('/skills') ? 'Skills' :
-      path.startsWith('/mcp-hub') ? 'MCP Hub' :
+      path.startsWith('/mcp-hub') ? 'Connections' :
       path.startsWith('/imports/local-apps') || path.startsWith('/imports/claude') || path.startsWith('/imports/codex') ? 'Local App Data Import' :
       path.startsWith('/imports') ? 'Data Imports' :
       PRODUCT_NAME
@@ -509,6 +432,7 @@ function App() {
 
   useEffect(() => {
     setUserMenuOpen(false)
+    setMoreMenuOpen(false)
   }, [location.pathname])
 
   const routeFallback = (
@@ -655,9 +579,14 @@ function App() {
     (location.pathname.startsWith('/codex-console') &&
     contextIndexParams.get('view') === 'context_index')
   const isAssetsWorkspaceRoute = location.pathname.startsWith('/assets')
+  const isLibraryRoute = location.pathname.startsWith('/library')
   const isSkillsRoute = location.pathname.startsWith('/skills')
   const isMcpHubRoute = location.pathname.startsWith('/mcp-hub')
+  const isDevicesRoute = location.pathname.startsWith('/devices')
   const isMoreNavRoute =
+    location.pathname.startsWith('/project-docs') ||
+    location.pathname.startsWith('/devices') ||
+    location.pathname.startsWith('/team') ||
     location.pathname.startsWith('/assets') ||
     location.pathname.startsWith('/imports') ||
     location.pathname.startsWith('/memory') ||
@@ -694,85 +623,57 @@ function App() {
         </div>
 
         <nav className="sidebar-nav">
-          <div className="sidebar-group-header">{tx('核心', 'Core')}</div>
-
           <NavLink to={homePath} end className={({ isActive }) => isActive && !isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="home" />
-            <span>{tx('工作台', 'Workbench')}</span>
+            <span>{tx('总览', 'Overview')}</span>
+          </NavLink>
+
+          <NavLink to="/library" className={() => isLibraryRoute ? 'nav-item active' : 'nav-item'}>
+            <NavIcon name="library" />
+            <span>{tx('资料', 'Library')}</span>
           </NavLink>
 
           <NavLink to="/skills" className={() => isSkillsRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="skills" />
-            <span>{tx('Skill', 'Skills')}</span>
+            <span>Skills</span>
           </NavLink>
 
           <NavLink to="/mcp-hub" className={() => isMcpHubRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="mcp" />
-            <span>MCP</span>
+            <span>{tx('连接', 'Connections')}</span>
           </NavLink>
-
-          {localMode && (
-            <NavLink to="/project-docs" className={() => isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="memory" />
-              <span>{tx('项目文档', 'Project Docs')}</span>
-            </NavLink>
-          )}
-
-          <NavLink to="/team" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="team" />
-            <span>{tx('团队', 'Team')}</span>
-          </NavLink>
-
-          <div className="sidebar-divider" />
-          <div className="sidebar-group-header is-secondary">{tx('辅助', 'Support')}</div>
-          <div className="nav-group">
-            <details open={isMoreNavRoute || undefined}>
-              <summary className={isMoreNavRoute ? 'nav-item nav-item-button group-active' : 'nav-item nav-item-button'}>
-                <NavIcon name="settings" />
-                <span>{tx('设置与导入', 'Settings')}</span>
-                <span className="nav-group-caret">›</span>
-              </summary>
-              <div className="nav-submenu">
-                <NavLink to="/assets" className={() => isAssetsWorkspaceRoute ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('资产总览', 'Asset workspace')}
-                </NavLink>
-                {localMode && (
-                  <NavLink to={importsHomePath} className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('导入资料', 'Import Data')}
-                  </NavLink>
-                )}
-                {localMode && (
-                  <NavLink to="/settings/profile#cloud-account" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('同步与账号', 'Sync & Account')}
-                  </NavLink>
-                )}
-                {showGitHubBackup && (
-                  <NavLink to="/sync-backup" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('备份与同步', 'Backup & Sync')}
-                  </NavLink>
-                )}
-                <NavLink to="/cli" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('命令行工具', 'Command Line')}
-                </NavLink>
-                {localMode && (
-                  <NavLink to="/codex-console" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    Codex Console
-                  </NavLink>
-                )}
-                {systemSettingsEnabled && (
-                  <NavLink to="/settings/security" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                    {tx('系统设置', 'System Settings')}
-                  </NavLink>
-                )}
-                <NavLink to="/settings/developer-access" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>
-                  {tx('Token 与 API', 'Tokens & API')}
-                </NavLink>
-              </div>
-            </details>
-          </div>
         </nav>
 
         <div className="sidebar-footer">
+          <details
+            className="sidebar-settings-menu"
+            open={moreMenuOpen}
+            onToggle={(event) => setMoreMenuOpen(event.currentTarget.open)}
+          >
+            <summary className={isMoreNavRoute ? 'nav-item nav-item-button group-active' : 'nav-item nav-item-button'}>
+              <NavIcon name="settings" />
+              <span>{tx('更多', 'More')}</span>
+              <CaretRight className="nav-group-caret" aria-hidden="true" />
+            </summary>
+            <div className="nav-submenu">
+              <span className="nav-submenu-label">{tx('工作空间', 'Workspace')}</span>
+              {localMode && <NavLink to="/project-docs" className={() => isContextIndexRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('项目资料', 'Project sources')}</NavLink>}
+              {localMode && <NavLink to="/devices" className={() => isDevicesRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('设备', 'Devices')}</NavLink>}
+              <NavLink to="/team" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('团队空间', 'Team workspace')}</NavLink>
+              {localMode && <NavLink to={importsHomePath} className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('导入', 'Import')}</NavLink>}
+
+              <span className="nav-submenu-label">{tx('数据与恢复', 'Data & recovery')}</span>
+              <NavLink to="/assets" className={() => isAssetsWorkspaceRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('资产管理', 'Asset management')}</NavLink>
+              {localMode && <NavLink to="/settings/profile#cloud-account" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('账号与云同步', 'Account & cloud sync')}</NavLink>}
+              {showGitHubBackup && <NavLink to="/sync-backup" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('备份与恢复', 'Backup & restore')}</NavLink>}
+
+              <span className="nav-submenu-label">{tx('高级', 'Advanced')}</span>
+              {localMode && <NavLink to="/codex-console" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>Codex Console</NavLink>}
+              <NavLink to="/cli" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('命令行工具', 'Command line')}</NavLink>
+              {systemSettingsEnabled && <NavLink to="/settings/security" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('系统与安全', 'System & security')}</NavLink>}
+              <NavLink to="/settings/developer-access" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('Token 与 API', 'Tokens & API')}</NavLink>
+            </div>
+          </details>
           <LanguageToggle compact />
           <div className="sidebar-user-menu-wrap">
             <button
@@ -796,7 +697,7 @@ function App() {
                 </NavLink>
                 {localMode && (
                   <NavLink to="/settings/profile#cloud-account" role="menuitem" onClick={() => setUserMenuOpen(false)}>
-                    {tx('同步与账号', 'Sync & Account')}
+                    {tx('账号与云同步', 'Account & Cloud Sync')}
                   </NavLink>
                 )}
                 {localMode && (
@@ -817,7 +718,9 @@ function App() {
         <RouteErrorBoundary key={location.pathname} fallback={routeErrorFallback}>
         <Suspense fallback={routeFallback}>
           <Routes>
-            <Route path="/" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} />} />
+            <Route path="/" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="overview" />} />
+            <Route path="/library" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="library" />} />
+            <Route path="/devices" element={localMode ? <DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="devices" /> : <Navigate to="/" replace />} />
             <Route path="/plan" element={<Navigate to="/onboarding" replace />} />
             <Route path="/onboarding" element={<Navigate to="/setup/mcp" replace />} />
             <Route path="/onboarding/:platform" element={<LegacyOnboardingRedirect />} />
@@ -913,7 +816,7 @@ function App() {
                 <h3 id="workspace-modal-title">{tx('切换工作空间', 'Switch Workspace')}</h3>
                 <p>{tx('选择要在本地激活的团队或个人工作空间。切换后，团队资料和本机同步目标会跟着变化。', 'Select the team or personal workspace to activate locally. Team data and local sync targets follow the active workspace.')}</p>
               </div>
-              <button className="modal-icon-btn" type="button" aria-label={tx('关闭', 'Close')} onClick={() => setWorkspaceModalOpen(false)}>×</button>
+              <button className="modal-icon-btn" type="button" aria-label={tx('关闭', 'Close')} onClick={() => setWorkspaceModalOpen(false)}><X aria-hidden="true" /></button>
             </div>
             <div className="workspace-list" role="radiogroup" aria-label={tx('工作空间列表', 'Workspace list')}>
               <label className={`workspace-item ${!selectedTeamID ? 'active' : ''}`}>

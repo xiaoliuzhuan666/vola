@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -93,6 +94,12 @@ func (s *Server) handleLocalCodexProjectDocsImport(w http.ResponseWriter, r *htt
 		if err := s.writeLocalLibraryTrackedRoots(ctx, userID, combinedRoots); err != nil {
 			respondInternalError(w, err)
 			return
+		}
+		if len(addedRoots) > 0 {
+			if err := s.invalidateLocalKnowledgeIndex(context.Background(), userID); err != nil {
+				respondInternalError(w, err)
+				return
+			}
 		}
 	}
 

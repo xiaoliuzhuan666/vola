@@ -288,6 +288,81 @@ export interface LocalCloudPullResponse {
     profile_categories?: number;
     memory_imported?: number;
   };
+  local_only_skipped?: {
+    total: number;
+    documents: number;
+    skills: number;
+    mcp: number;
+  };
+}
+
+export interface LocalCloudPullPreviewResponse {
+  status: LocalCloudStatus;
+  bundle_stats: LocalCloudPullResponse["bundle_stats"];
+  preview: BundlePreviewResult;
+  local_only_skipped?: LocalCloudPullResponse["local_only_skipped"];
+}
+
+export interface LocalCloudBackgroundStatus {
+  enabled: boolean;
+  auto_push: boolean;
+  interval_minutes: number;
+  state: "disabled" | "waiting" | "checking" | "current" | "changes_available" | "error" | string;
+  direction?: "current" | "unclassified" | "cloud_changed" | "local_changed" | "both_changed" | string;
+  baseline_ready: boolean;
+  last_checked_at?: string;
+  last_auto_push_at?: string;
+  next_check_at?: string;
+  last_error?: string;
+  consecutive_failures?: number;
+  pending_fingerprint?: string;
+  pending_summary: {
+    create?: number;
+    update?: number;
+    delete?: number;
+    skip?: number;
+    conflict?: number;
+  };
+  local_only_skipped?: number;
+}
+
+export interface LocalDeviceRecord {
+  version: string;
+  id: string;
+  name: string;
+  platform: string;
+  architecture?: string;
+  current?: boolean;
+  last_seen_at: string;
+  last_push_at?: string;
+  last_pull_at?: string;
+  last_error?: string;
+  capabilities?: string[];
+}
+
+export interface LocalDeviceLedgerResponse {
+  version: string;
+  current_device_id: string;
+  storage_path: string;
+  devices: LocalDeviceRecord[];
+}
+
+export interface LocalMCPServerConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  env_keys?: string[];
+  credential_keys?: string[];
+  required_bindings?: string[];
+  ready_on_device?: boolean;
+}
+
+export interface LocalMCPServersConfig {
+  version: string;
+  servers: LocalMCPServerConfig[];
 }
 
 export interface Session {
@@ -429,15 +504,20 @@ export interface LocalLibraryScanRequest {
 export interface LocalLibraryTrackedRootInput {
   path: string;
   label?: string;
+  disabled?: boolean;
+  exclude_patterns?: string[];
 }
 
 export interface LocalLibraryTrackedRoot {
   path: string;
   label?: string;
+  disabled?: boolean;
+  exclude_patterns?: string[];
   added_at?: string;
   last_scanned_at?: string;
   last_projects?: number;
   last_markdown?: number;
+  last_error?: string;
   exists: boolean;
 }
 
@@ -672,6 +752,64 @@ export interface LocalKnowledgeIndexTaskPageResponse {
   total: number;
   next_offset?: number;
   index: LocalKnowledgeIndexResponse;
+}
+
+export interface LocalContextSearchRequest {
+  query: string;
+  limit?: number;
+  project?: string;
+  category?: string;
+}
+
+export interface LocalContextSearchResult {
+  path: string;
+  title: string;
+  project_name?: string;
+  project_path?: string;
+  category?: string;
+  score: number;
+  snippet?: string;
+  concepts?: string[];
+  headings?: string[];
+  updated_at?: string;
+  size_bytes?: number;
+}
+
+export interface LocalContextSearchResponse {
+  version: string;
+  generated_at: string;
+  query: string;
+  task_id?: string;
+  results: LocalContextSearchResult[];
+  warning?: string;
+}
+
+export interface LocalContextReadSnippetsRequest {
+  paths: string[];
+  query?: string;
+  max_chars?: number;
+}
+
+export interface LocalContextSnippetResult {
+  path: string;
+  title: string;
+  snippet: string;
+  start_line?: number;
+  end_line?: number;
+  truncated: boolean;
+  source_mode: string;
+  read_checksum: string;
+  checksum_scope: 'full_file' | 'read_prefix';
+  warning?: string;
+}
+
+export interface LocalContextReadSnippetsResponse {
+  version: string;
+  generated_at: string;
+  query?: string;
+  task_id?: string;
+  snippets: LocalContextSnippetResult[];
+  warnings?: string[];
 }
 
 export interface LocalDocumentLibraryUploadRequest {
@@ -1613,6 +1751,7 @@ export interface LocalGitSyncInfo {
   commit_created?: boolean;
   push_attempted?: boolean;
   push_succeeded?: boolean;
+  sensitive_history_paths?: string[];
 }
 
 export interface RequestEnvelope<T> {
@@ -2138,8 +2277,29 @@ export const api = {
       body: JSON.stringify({}),
     }),
 
-  pullLocalCloud: (): Promise<LocalCloudPullResponse> =>
+  previewLocalCloudPull: (): Promise<LocalCloudPullPreviewResponse> =>
+    request<LocalCloudPullPreviewResponse>("/local/cloud/pull/preview", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  pullLocalCloud: (data: { confirmed: true; expected_fingerprint: string }): Promise<LocalCloudPullResponse> =>
     request<LocalCloudPullResponse>("/local/cloud/pull", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  getLocalCloudBackground: (): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background"),
+
+  updateLocalCloudBackground: (data: { enabled: boolean; auto_push: boolean; interval_minutes: number }): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  checkLocalCloudBackground: (): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background/check", {
       method: "POST",
       body: JSON.stringify({}),
     }),
@@ -2148,6 +2308,18 @@ export const api = {
     request<LocalCloudStatus>("/local/cloud/disconnect", {
       method: "POST",
       body: JSON.stringify({}),
+    }),
+  getLocalDevices: (): Promise<LocalDeviceLedgerResponse> =>
+    request<LocalDeviceLedgerResponse>("/local/devices"),
+  heartbeatLocalDevice: (): Promise<LocalDeviceRecord> =>
+    request<LocalDeviceRecord>("/local/devices/heartbeat", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  renameLocalDevice: (name: string): Promise<LocalDeviceRecord> =>
+    request<LocalDeviceRecord>("/local/devices/current", {
+      method: "PUT",
+      body: JSON.stringify({ name }),
     }),
 
   getSessions: (): Promise<Session[]> => request<Session[]>("/auth/sessions"),
@@ -2214,6 +2386,15 @@ export const api = {
     request("/local/mcp/clients/unregister", {
       method: "POST",
       body: JSON.stringify({ client_id: clientId }),
+    }),
+  getLocalMCPServers: (): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/servers"),
+  getLocalMCPPortableServers: (): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/portable"),
+  updateLocalMCPServers: (config: LocalMCPServersConfig): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/servers", {
+      method: "PUT",
+      body: JSON.stringify(config),
     }),
   refreshLocalPlatformConnection: (platform: string): Promise<LocalPlatformConnectionRefreshResponse> =>
     request("/local/platform/connection/refresh", {
@@ -2318,6 +2499,16 @@ export const api = {
     request<LocalKnowledgeIndexTaskPageResponse>(
       `/local/library/index-task/${encodeURIComponent(id)}/page?offset=${encodeURIComponent(String(offset))}&limit=${encodeURIComponent(String(limit))}`,
     ),
+  searchLocalContext: (data: LocalContextSearchRequest) =>
+    request<LocalContextSearchResponse>("/local/library/context/search", {
+      method: "POST",
+      body: JSON.stringify(data || { query: "" }),
+    }),
+  readLocalContextSnippets: (data: LocalContextReadSnippetsRequest) =>
+    request<LocalContextReadSnippetsResponse>("/local/library/context/read-snippets", {
+      method: "POST",
+      body: JSON.stringify(data || { paths: [] }),
+    }),
   updateLocalLibraryGitStage: (data: LocalLibraryGitStageRequest) =>
     request<LocalLibraryGitStageResponse>("/local/library/git-stage", {
       method: "POST",
@@ -3027,8 +3218,8 @@ export const api = {
       body: JSON.stringify(req || {}),
     }),
 
-  getCodexConsole: (): Promise<CodexConsoleResponse> =>
-    request<CodexConsoleResponse>("/local/codex-console"),
+  getCodexConsole: (signal?: AbortSignal): Promise<CodexConsoleResponse> =>
+    request<CodexConsoleResponse>("/local/codex-console", { signal }),
   saveCodexConsoleArtifacts: (data: CodexConsoleArtifactRegistrySaveRequest = {}): Promise<CodexConsoleArtifactRegistrySaveResponse> =>
     request<CodexConsoleArtifactRegistrySaveResponse>("/local/codex-console/artifacts/save", {
       method: "POST",
@@ -3906,6 +4097,7 @@ export interface BundlePreviewResult {
   summary: Record<string, number>;
   profile?: Array<{ path: string; action: string; kind?: string }>;
   memory?: Array<{ path: string; action: string; kind?: string }>;
+  documents?: Array<{ path: string; action: string; kind?: string }>;
   skills?: Record<
     string,
     {
@@ -3977,6 +4169,7 @@ export interface GitMirrorSettings {
   github_app_user_authorized_at?: string;
   github_app_user_refresh_expires_at?: string;
   message?: string;
+  sensitive_history_paths?: string[];
 }
 
 export interface LocalConfigFile {

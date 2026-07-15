@@ -26,18 +26,23 @@ const (
 )
 
 type localLibraryTrackedRootInput struct {
-	Path  string `json:"path"`
-	Label string `json:"label,omitempty"`
+	Path            string   `json:"path"`
+	Label           string   `json:"label,omitempty"`
+	Disabled        *bool    `json:"disabled,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
 }
 
 type localLibraryTrackedRoot struct {
-	Path          string `json:"path"`
-	Label         string `json:"label,omitempty"`
-	AddedAt       string `json:"added_at,omitempty"`
-	LastScannedAt string `json:"last_scanned_at,omitempty"`
-	LastProjects  int    `json:"last_projects,omitempty"`
-	LastMarkdown  int    `json:"last_markdown,omitempty"`
-	Exists        bool   `json:"exists"`
+	Path            string   `json:"path"`
+	Label           string   `json:"label,omitempty"`
+	Disabled        bool     `json:"disabled,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
+	AddedAt         string   `json:"added_at,omitempty"`
+	LastScannedAt   string   `json:"last_scanned_at,omitempty"`
+	LastProjects    int      `json:"last_projects,omitempty"`
+	LastMarkdown    int      `json:"last_markdown,omitempty"`
+	LastError       string   `json:"last_error,omitempty"`
+	Exists          bool     `json:"exists"`
 }
 
 type localLibraryTrackedRootsRequest struct {
@@ -103,6 +108,10 @@ func (s *Server) handleLocalLibraryTrackedRootsUpdate(w http.ResponseWriter, r *
 		respondInternalError(w, err)
 		return
 	}
+	if err := s.invalidateLocalKnowledgeIndex(context.Background(), userID); err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	resp, err := s.localLibraryTrackedRootsResponse(r.Context(), userID)
 	if err != nil {
 		respondInternalError(w, err)
@@ -112,22 +121,25 @@ func (s *Server) handleLocalLibraryTrackedRootsUpdate(w http.ResponseWriter, r *
 	respondOKWithLocalGitSync(w, resp, s.syncLocalGitMirror(r.Context(), userID))
 }
 
-func (s *Server) localLibraryRootsForRequest(ctx context.Context, userID uuid.UUID, requested []string) ([]string, error) {
+type localLibraryScanRootConfig struct {
+	Path            string
+	ExcludePatterns []string
+}
+
+func (s *Server) localLibraryRootConfigsForRequest(ctx context.Context, userID uuid.UUID, requested []string) ([]localLibraryScanRootConfig, bool, error) {
 	if len(compactLocalLibraryStrings(requested, 0)) > 0 {
-		return requested, nil
+		configs, err := localLibraryScanRootConfigsFromPaths(requested)
+		return configs, false, err
 	}
 	tracked, err := s.loadLocalLibraryTrackedRoots(ctx, userID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(tracked) == 0 {
-		return nil, nil
+		return nil, true, nil
 	}
-	roots := make([]string, 0, len(tracked))
-	for _, root := range tracked {
-		roots = append(roots, root.Path)
-	}
-	return roots, nil
+	configs := localLibraryScanRootConfigsFromTracked(tracked)
+	return configs, false, nil
 }
 
 func (s *Server) syncLocalLibraryTrackedRootStats(ctx context.Context, userID uuid.UUID, scan *localLibraryScanResponse) {
@@ -150,6 +162,10 @@ func (s *Server) syncLocalLibraryTrackedRootStats(ctx context.Context, userID uu
 		}
 		if roots[i].Exists != state.Exists {
 			roots[i].Exists = state.Exists
+			changed = true
+		}
+		if roots[i].LastError != state.Error {
+			roots[i].LastError = state.Error
 			changed = true
 		}
 		if !state.Scanned {
@@ -248,7 +264,7 @@ func (s *Server) writeLocalLibraryTrackedRoots(ctx context.Context, userID uuid.
 			"source_kind":      "local_library_roots",
 			"source_path":      localLibraryTrackedRootsJSONPath,
 			"source_count":     len(roots),
-			"sync_channel":     "vola-cloud",
+			"sync_scope":       "local_only",
 			"exclude_from_git": true,
 		},
 	}); err != nil {
@@ -263,7 +279,7 @@ func (s *Server) writeLocalLibraryTrackedRoots(ctx context.Context, userID uuid.
 			"source_kind":      "local_library_roots",
 			"source_path":      localLibraryTrackedRootsMarkdownPath,
 			"source_count":     len(roots),
-			"sync_channel":     "vola-cloud",
+			"sync_scope":       "local_only",
 			"exclude_from_git": true,
 		},
 	}); err != nil {
@@ -310,9 +326,20 @@ func normalizeLocalLibraryTrackedRoots(inputs []localLibraryTrackedRootInput, ex
 			root.LastScannedAt = current.LastScannedAt
 			root.LastProjects = current.LastProjects
 			root.LastMarkdown = current.LastMarkdown
+			root.LastError = current.LastError
+			root.Disabled = current.Disabled
+			root.ExcludePatterns = append([]string{}, current.ExcludePatterns...)
 			if root.Label == "" {
 				root.Label = current.Label
 			}
+		}
+		if input.Disabled != nil {
+			root.Disabled = *input.Disabled
+		}
+		if input.ExcludePatterns != nil {
+			root.ExcludePatterns = normalizeLocalLibraryExcludePatterns(input.ExcludePatterns)
+		} else {
+			root.ExcludePatterns = normalizeLocalLibraryExcludePatterns(root.ExcludePatterns)
 		}
 		if root.Label == "" {
 			root.Label = filepath.Base(pathValue)
@@ -343,10 +370,14 @@ func annotateLocalLibraryTrackedRoots(roots []localLibraryTrackedRoot) {
 
 func localTrackedRootSortKey(root localLibraryTrackedRoot) string {
 	label := strings.TrimSpace(root.Label)
-	if label != "" {
-		return strings.ToLower(label)
+	prefix := "0:"
+	if root.Disabled {
+		prefix = "1:"
 	}
-	return strings.ToLower(filepath.Base(root.Path))
+	if label != "" {
+		return prefix + strings.ToLower(label)
+	}
+	return prefix + strings.ToLower(filepath.Base(root.Path))
 }
 
 func localLibraryProjectCountWithin(projects []localLibraryProjectCandidate, root string) int {
@@ -380,25 +411,93 @@ func renderLocalLibraryTrackedRootsMarkdown(resp localLibraryTrackedRootsRespons
 		b.WriteString("当前还没有登记目录。可以在 Vola 的项目页添加项目根目录。\n")
 		return b.String()
 	}
-	b.WriteString("| Label | Path | Exists | Last scan | Markdown | Projects |\n| --- | --- | --- | --- | ---: | ---: |\n")
+	b.WriteString("| Label | Path | Status | Excludes | Last scan | Markdown | Projects |\n| --- | --- | --- | --- | --- | ---: | ---: |\n")
 	for _, root := range resp.Roots {
-		exists := "no"
-		if root.Exists {
-			exists = "yes"
+		status := "missing"
+		if root.Disabled {
+			status = "paused"
+		} else if root.Exists {
+			status = "active"
 		}
 		lastScan := "-"
 		if strings.TrimSpace(root.LastScannedAt) != "" {
 			lastScan = root.LastScannedAt
 		}
+		excludes := "-"
+		if len(root.ExcludePatterns) > 0 {
+			excludes = strings.Join(root.ExcludePatterns, ", ")
+		}
 		b.WriteString(fmt.Sprintf(
-			"| %s | `%s` | %s | %s | %d | %d |\n",
+			"| %s | `%s` | %s | %s | %s | %d | %d |\n",
 			markdownTableCell(firstNonEmpty(root.Label, filepath.Base(root.Path))),
 			root.Path,
-			exists,
+			status,
+			markdownTableCell(excludes),
 			markdownTableCell(lastScan),
 			root.LastMarkdown,
 			root.LastProjects,
 		))
 	}
 	return b.String()
+}
+
+func normalizeLocalLibraryExcludePatterns(values []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, value := range values {
+		value = filepath.ToSlash(strings.TrimSpace(value))
+		value = strings.Trim(value, "/")
+		if value == "" || value == "." || strings.Contains(value, "..") {
+			continue
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return out
+}
+
+func localLibraryScanRootConfigsFromPaths(paths []string) ([]localLibraryScanRootConfig, error) {
+	resolved, err := resolveLocalLibraryRoots(paths)
+	if err != nil {
+		return nil, err
+	}
+	configs := make([]localLibraryScanRootConfig, 0, len(resolved))
+	for _, pathValue := range resolved {
+		configs = append(configs, localLibraryScanRootConfig{Path: pathValue})
+	}
+	return configs, nil
+}
+
+func localLibraryScanRootConfigsFromTracked(roots []localLibraryTrackedRoot) []localLibraryScanRootConfig {
+	configs := make([]localLibraryScanRootConfig, 0, len(roots))
+	for _, root := range roots {
+		if root.Disabled {
+			continue
+		}
+		if strings.TrimSpace(root.Path) == "" {
+			continue
+		}
+		configs = append(configs, localLibraryScanRootConfig{
+			Path:            root.Path,
+			ExcludePatterns: compactLocalLibraryStrings(root.ExcludePatterns, 32),
+		})
+	}
+	return configs
+}
+
+func localLibraryScanRootConfigPaths(configs []localLibraryScanRootConfig) []string {
+	paths := make([]string, 0, len(configs))
+	for _, config := range configs {
+		if strings.TrimSpace(config.Path) == "" {
+			continue
+		}
+		paths = append(paths, config.Path)
+	}
+	return paths
 }

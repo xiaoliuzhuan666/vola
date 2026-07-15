@@ -1269,6 +1269,8 @@ func bundlePreviewFingerprint(preview *models.BundlePreviewResult) string {
 	builder.WriteString("|")
 	writePreviewEntries(&builder, preview.Memory)
 	builder.WriteString("|")
+	writePreviewEntries(&builder, preview.Documents)
+	builder.WriteString("|")
 	skillNames := make([]string, 0, len(preview.Skills))
 	for name := range preview.Skills {
 		skillNames = append(skillNames, name)
