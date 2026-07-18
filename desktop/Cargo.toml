@@ -1,6 +1,6 @@
 [package]
 name = "vola-desktop"
-version = "0.1.0"
+version = "0.1.2"
 description = "Vola desktop application"
 authors = ["Vola"]
 edition = "2021"
@@ -17,6 +17,6 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rfd = "0.15"
 tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"

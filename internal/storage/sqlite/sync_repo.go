@@ -21,6 +21,8 @@ type SyncRepo struct {
 	Store *Store
 }
 
+const privateDocumentLibraryPrefix = "/projects/private-doc-library"
+
 func NewSyncRepo(store *Store) services.SyncRepo {
 	return &SyncRepo{Store: store}
 }
@@ -56,12 +58,13 @@ func (r *SyncRepo) ExportBundleJSON(ctx context.Context, userID uuid.UUID, filte
 		Mode:      "merge",
 		Profile:   map[string]string{},
 		Skills:    map[string]models.BundleSkill{},
+		Memory:    []models.BundleMemoryItem{},
+		Documents: map[string]models.BundleDocumentFile{},
 	}
 	includeDomains := domainSet(filters.IncludeDomains)
 	if includeDomains["profile"] || len(includeDomains) == 0 {
 		for _, profile := range profiles {
 			bundle.Profile[profile.Category] = profile.Content
-			bundle.Stats.ProfileItems++
 		}
 	}
 	if includeDomains["memory"] || len(includeDomains) == 0 {
@@ -73,7 +76,6 @@ func (r *SyncRepo) ExportBundleJSON(ctx context.Context, userID uuid.UUID, filte
 				CreatedAt: item.CreatedAt.UTC().Format(time.RFC3339),
 				ExpiresAt: formatOptionalTime(item.ExpiresAt),
 			})
-			bundle.Stats.MemoryItems++
 		}
 	}
 	if (includeDomains["skills"] || len(includeDomains) == 0) && snapshot != nil {
@@ -111,17 +113,49 @@ func (r *SyncRepo) ExportBundleJSON(ctx context.Context, userID uuid.UUID, filte
 					SizeBytes:     int64(len(data)),
 					SHA256:        hex.EncodeToString(hash[:]),
 				}
-				bundle.Stats.BinaryFiles++
-				bundle.Stats.TotalBytes += int64(len(data))
 			} else {
 				skill.Files[relPath] = entry.Content
-				bundle.Stats.TotalBytes += int64(len(entry.Content))
 			}
 			bundle.Skills[skillName] = skill
-			bundle.Stats.TotalFiles++
 		}
 	}
-	bundle.Stats.TotalSkills = len(bundle.Skills)
+	if includeDomains["documents"] || len(includeDomains) == 0 {
+		docSnapshot, err := r.Store.Snapshot(ctx, userID, privateDocumentLibraryPrefix, models.TrustLevelFull)
+		if err != nil && err != services.ErrEntryNotFound {
+			return nil, err
+		}
+		if docSnapshot != nil {
+			for _, entry := range docSnapshot.Entries {
+				if entry.IsDirectory {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if _, ok, err := r.Store.ReadBlobByEntryID(ctx, entry.ID); err != nil {
+					return nil, err
+				} else if ok {
+					continue
+				}
+				metadata := cloneFileMetadata(entry.Metadata)
+				if _, ok := metadata["sync_channel"]; !ok {
+					metadata["sync_channel"] = "vola-cloud"
+				}
+				if _, ok := metadata["exclude_from_git"]; !ok {
+					metadata["exclude_from_git"] = true
+				}
+				kind := strings.TrimSpace(entry.Kind)
+				if kind == "" {
+					kind = "project_file"
+				}
+				bundle.Documents[publicPath] = models.BundleDocumentFile{
+					Content:     entry.Content,
+					ContentType: entry.ContentType,
+					Kind:        kind,
+					Metadata:    metadata,
+				}
+			}
+		}
+	}
+	bundle.Stats = bundleStats(*bundle)
 	return bundle, nil
 }
 
@@ -700,11 +734,55 @@ func domainSet(values []string) map[string]bool {
 	set := map[string]bool{}
 	for _, value := range values {
 		value = strings.ToLower(strings.TrimSpace(value))
-		if value != "" {
+		switch value {
+		case "":
+			continue
+		case "docs":
+			set["documents"] = true
+		default:
 			set[value] = true
 		}
 	}
 	return set
+}
+
+func bundleStats(bundle models.Bundle) models.BundleStats {
+	stats := models.BundleStats{
+		TotalSkills:   len(bundle.Skills),
+		ProfileItems:  len(bundle.Profile),
+		MemoryItems:   len(bundle.Memory),
+		DocumentFiles: len(bundle.Documents),
+	}
+	for _, content := range bundle.Profile {
+		stats.TotalBytes += int64(len(content))
+	}
+	for _, item := range bundle.Memory {
+		stats.TotalBytes += int64(len(item.Content))
+	}
+	for _, skill := range bundle.Skills {
+		for _, content := range skill.Files {
+			stats.TotalFiles++
+			stats.TotalBytes += int64(len(content))
+		}
+		for _, blob := range skill.BinaryFiles {
+			stats.TotalFiles++
+			stats.BinaryFiles++
+			stats.TotalBytes += blob.SizeBytes
+		}
+	}
+	for _, doc := range bundle.Documents {
+		stats.TotalFiles++
+		stats.TotalBytes += int64(len(doc.Content))
+	}
+	return stats
+}
+
+func cloneFileMetadata(metadata map[string]interface{}) map[string]interface{} {
+	cloned := map[string]interface{}{}
+	for key, value := range metadata {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func splitSkillPath(publicPath string) (string, string, bool) {

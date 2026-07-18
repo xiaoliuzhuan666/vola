@@ -12,6 +12,7 @@ import (
 	"github.com/agi-bar/vola/internal/auth"
 	"github.com/agi-bar/vola/internal/mcp"
 	"github.com/agi-bar/vola/internal/models"
+	"github.com/agi-bar/vola/internal/services"
 	"github.com/google/uuid"
 )
 
@@ -150,6 +151,9 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 		Team:        s.TeamService,
 		Source:      source,
 		Gateway:     s.MCPGateway,
+	}
+	if s.isLocalMode() {
+		mcpServer.LocalContext = services.NewLocalContextService()
 	}
 
 	resp := mcpServer.HandleJSONRPC(req)

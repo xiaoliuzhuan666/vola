@@ -378,7 +378,17 @@ export default function ClaudeMigrationPage({
         : "";
 
   return (
-    <div className="page materials-page">
+    <div className="page materials-page secondary-page local-import-page">
+      <header className="workspace-page-header secondary-page-header">
+        <div>
+          <span className="workspace-page-kicker">Import</span>
+          <h2>{tx("从本机 App 导入", "Import from local apps")}</h2>
+          <p>{tx("选择来源，先检查扫描结果，再确认写入 Vola Hub。", "Choose a source, review the scan, then confirm the import into Vola Hub.")}</p>
+        </div>
+        <div className="workspace-page-actions">
+          <Link to="/library" className="btn">{tx("返回资料库", "Back to library")}</Link>
+        </div>
+      </header>
       {!localMode ? (
         <div className="card">
           <div className="alert alert-warn">
@@ -410,11 +420,17 @@ export default function ClaudeMigrationPage({
         </div>
       ) : (
         <>
+          <ol className="secondary-stepper" aria-label={tx("导入步骤", "Import steps")}>
+            <li className="is-active"><span>1</span><strong>{tx("选择来源", "Choose source")}</strong></li>
+            <li className={preview ? "is-complete" : previewing ? "is-active" : ""}><span>2</span><strong>{tx("检查扫描", "Review scan")}</strong></li>
+            <li className={result ? "is-complete" : importing ? "is-active" : ""}><span>3</span><strong>{tx("确认导入", "Confirm import")}</strong></li>
+          </ol>
+
           <section className="local-import-layout">
             <div className="card local-import-action-card">
               <div className="card-header">
-                <h3 className="card-title">{tx("本地 App Data 导入", "Local app data import")}</h3>
-                <span className="status-pill">{tx("语义迁移", "Semantic import")}</span>
+                <h3 className="card-title">{tx("选择来源并扫描", "Choose a source and scan")}</h3>
+                <span className="status-pill">{selectedPlatform.label}</span>
               </div>
               <div className="local-import-tabs" role="tablist" aria-label={tx("选择本地 App", "Choose local app")}>
                 {localImportPlatforms.map((item) => (
@@ -449,7 +465,7 @@ export default function ClaudeMigrationPage({
                 <button
                   className="btn btn-primary"
                   type="button"
-                  disabled={previewing || importing}
+                  disabled={!preview || previewing || importing || loadingPreviewTask}
                   onClick={() => void handleImport()}
                 >
                   {importing
@@ -457,12 +473,15 @@ export default function ClaudeMigrationPage({
                     : tx("导入", "Import")}
                 </button>
               </div>
-              <div className="local-import-command">
-                <div className="local-import-command-label">{tx("也可使用终端命令", "Terminal command")}</div>
-                <pre className="migration-command">
-                  {displayImportCommand(preview?.next_command, platform)}
-                </pre>
-              </div>
+              <details className="secondary-inline-disclosure local-import-command">
+                <summary>
+                  <span>
+                    <strong>{tx("终端命令", "Terminal command")}</strong>
+                    <small>{tx("需要脚本化时使用", "Use this for scripted imports")}</small>
+                  </span>
+                </summary>
+                <pre className="migration-command">{displayImportCommand(preview?.next_command, platform)}</pre>
+              </details>
             </div>
           </section>
 
@@ -620,8 +639,10 @@ export default function ClaudeMigrationPage({
           </div>
 
           {previewNotes.length ? (
-            <div className="card">
-              <h3 className="card-title">{tx("扫描备注", "Scan notes")}</h3>
+            <details className="secondary-disclosure local-import-notes">
+              <summary>
+                <span><strong>{tx("扫描备注", "Scan notes")}</strong><small>{tx(`${previewNotes.length} 条`, `${previewNotes.length} notes`)}</small></span>
+              </summary>
               <div className="migration-note-list">
                 {previewNotes.map((note) => (
                   <div key={note} className="migration-note-item">
@@ -629,7 +650,7 @@ export default function ClaudeMigrationPage({
                   </div>
                 ))}
               </div>
-            </div>
+            </details>
           ) : null}
 
           {result ? (

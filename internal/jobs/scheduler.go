@@ -58,7 +58,7 @@ func DefaultSchedulerConfig() SchedulerConfig {
 			Interval: 1 * time.Hour,
 		},
 		GenerateDailySkillLearning: JobConfig{
-			Enabled:  true,
+			Enabled:  false,
 			Interval: 24 * time.Hour,
 		},
 		RunQueuedGitMirrors: JobConfig{

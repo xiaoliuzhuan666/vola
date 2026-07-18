@@ -260,6 +260,9 @@ func (s *Service) writeFileTreeDir(ctx context.Context, userID uuid.UUID, rootPa
 }
 
 func (s *Service) writeFileTreeEntry(ctx context.Context, userID uuid.UUID, rootPath string, entry models.FileTreeEntry) error {
+	if shouldSkipGitMirrorEntry(entry) {
+		return nil
+	}
 	relativePath := strings.TrimPrefix(hubpath.NormalizePublic(entry.Path), "/")
 	if relativePath == "" {
 		return nil
@@ -282,6 +285,27 @@ func (s *Service) writeFileTreeEntry(ctx context.Context, userID uuid.UUID, root
 		return err
 	}
 	return nil
+}
+
+func shouldSkipGitMirrorEntry(entry models.FileTreeEntry) bool {
+	switch hubpath.NormalizePublic(entry.Path) {
+	case "/settings/mcp-servers.json",
+		"/projects/local-knowledge-index/tracked-roots.json",
+		"/projects/local-knowledge-index/tracked-roots.md":
+		return true
+	}
+	if len(entry.Metadata) == 0 {
+		return false
+	}
+	if value, ok := entry.Metadata["exclude_from_git"].(bool); ok && value {
+		return true
+	}
+	if channel, ok := entry.Metadata["sync_channel"].(string); ok && strings.TrimSpace(strings.ToLower(channel)) == "vola-cloud" {
+		if source, _ := entry.Metadata["source"].(string); strings.TrimSpace(strings.ToLower(source)) == "local-document-library" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveMirrorRoot(outputRoot string) (string, error) {
@@ -438,7 +462,7 @@ func buildFailureInfo(mirror models.LocalGitMirror, err error) *SyncInfo {
 	return info
 }
 
-func (s *Service) buildSyncInfo(_ context.Context, _ uuid.UUID, mirror models.LocalGitMirror, synced, commitCreated, pushAttempted, pushSucceeded bool) *SyncInfo {
+func (s *Service) buildSyncInfo(ctx context.Context, _ uuid.UUID, mirror models.LocalGitMirror, synced, commitCreated, pushAttempted, pushSucceeded bool) *SyncInfo {
 	path := mirror.RootPath
 	if mirror.ExecutionMode == ExecutionModeHosted {
 		path = ""
@@ -471,7 +495,37 @@ func (s *Service) buildSyncInfo(_ context.Context, _ uuid.UUID, mirror models.Lo
 		PushSucceeded:        pushSucceeded,
 		Message:              mirrorSummaryMessage(mirror, commitCreated, pushAttempted, pushSucceeded),
 	}
+	info.SensitiveHistoryPaths = sensitiveGitHistoryPaths(ctx, mirror.RootPath)
+	info.Message = appendSensitiveHistoryWarning(info.Message, info.SensitiveHistoryPaths)
 	return info
+}
+
+func appendSensitiveHistoryWarning(message string, paths []string) string {
+	if len(paths) == 0 {
+		return message
+	}
+	return strings.TrimSpace(message + " 安全提醒：设备本地配置曾进入 Git 历史；当前工作区已移除，但历史提交仍需人工清理，并应轮换相关凭证。")
+}
+
+func sensitiveGitHistoryPaths(ctx context.Context, rootPath string) []string {
+	if strings.TrimSpace(rootPath) == "" {
+		return nil
+	}
+	blocked := []string{
+		"settings/mcp-servers.json",
+		"projects/local-knowledge-index/tracked-roots.json",
+		"projects/local-knowledge-index/tracked-roots.md",
+	}
+	found := make([]string, 0, len(blocked))
+	for _, pathValue := range blocked {
+		cmd := exec.CommandContext(ctx, "git", "-C", rootPath, "log", "--all", "--format=%H", "--max-count=1", "--", pathValue)
+		cmd.Env = gitCommandEnv(nil)
+		output, err := cmd.Output()
+		if err == nil && strings.TrimSpace(string(output)) != "" {
+			found = append(found, pathValue)
+		}
+	}
+	return found
 }
 
 func mirrorCreatedAt(active *models.LocalGitMirror, fallback time.Time) time.Time {

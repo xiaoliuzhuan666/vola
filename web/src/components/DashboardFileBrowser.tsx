@@ -128,7 +128,8 @@ export default function DashboardFileBrowser({ stats, initialSnapshotEntries = [
   const [treeNode, setTreeNode] = useState<FileNode | null>(null)
   const [snapshotEntries, setSnapshotEntries] = useState<FileNode[]>(initialSnapshotEntries)
   const [treeLoading, setTreeLoading] = useState(true)
-  const [snapshotLoading, setSnapshotLoading] = useState(initialSnapshotEntries.length === 0)
+  const [snapshotLoading, setSnapshotLoading] = useState(false)
+  const [snapshotRequested, setSnapshotRequested] = useState(initialSnapshotEntries.length > 0)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
   const [openMenuPath, setOpenMenuPath] = useState('')
@@ -165,6 +166,7 @@ export default function DashboardFileBrowser({ stats, initialSnapshotEntries = [
   }
 
   const loadSnapshot = async () => {
+    setSnapshotRequested(true)
     setSnapshotLoading(true)
     try {
       const snapshot = await api.getTreeSnapshot('/')
@@ -189,7 +191,11 @@ export default function DashboardFileBrowser({ stats, initialSnapshotEntries = [
 
   const reloadData = async () => {
     setError('')
-    await Promise.all([loadSnapshot(), loadTree()])
+    const tasks: Promise<unknown>[] = [loadTree()]
+    if (snapshotEntries.length > 0 || hasFilters) {
+      tasks.push(loadSnapshot())
+    }
+    await Promise.all(tasks)
     onDataChange?.()
   }
 
@@ -201,12 +207,14 @@ export default function DashboardFileBrowser({ stats, initialSnapshotEntries = [
 
   useEffect(() => {
     setSnapshotEntries(initialSnapshotEntries)
-    setSnapshotLoading(initialSnapshotEntries.length === 0)
+    setSnapshotLoading(false)
+    setSnapshotRequested(initialSnapshotEntries.length > 0)
   }, [initialSnapshotEntries])
 
   useEffect(() => {
+    if (!hasFilters || snapshotEntries.length > 0 || snapshotLoading || snapshotRequested) return
     void loadSnapshot()
-  }, [])
+  }, [hasFilters, snapshotEntries.length, snapshotLoading, snapshotRequested])
 
   useEffect(() => {
     void loadTree()

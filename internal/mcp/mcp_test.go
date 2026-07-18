@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,17 +93,18 @@ func (m *mockFileTreeService) Search(_ context.Context, _ uuid.UUID, query strin
 // capabilities we expect to be advertised.
 func newTestMCPServer() *MCPServer {
 	return &MCPServer{
-		UserID:     testUserID,
-		TrustLevel: models.TrustLevelFull,
-		Scopes:     []string{}, // empty = no scope filtering (full access)
-		FileTree:   &services.FileTreeService{},
-		Memory:     &services.MemoryService{},
-		Project:    &services.ProjectService{},
-		Vault:      &services.VaultService{},
-		Inbox:      &services.InboxService{},
-		Dashboard:  &services.DashboardService{},
-		Import:     &services.ImportService{},
-		Token:      &services.TokenService{},
+		UserID:       testUserID,
+		TrustLevel:   models.TrustLevelFull,
+		Scopes:       []string{}, // empty = no scope filtering (full access)
+		FileTree:     &services.FileTreeService{},
+		Memory:       &services.MemoryService{},
+		Project:      &services.ProjectService{},
+		Vault:        &services.VaultService{},
+		Inbox:        &services.InboxService{},
+		Dashboard:    &services.DashboardService{},
+		Import:       &services.ImportService{},
+		Token:        &services.TokenService{},
+		LocalContext: services.NewLocalContextService(),
 	}
 }
 
@@ -275,6 +278,7 @@ func TestToolsList(t *testing.T) {
 	// Verify expected tools exist.
 	expectedTools := []string{
 		"read_profile", "update_profile", "search_memory",
+		"search_local_context", "read_local_context_snippets",
 		"list_projects", "get_project", "log_action",
 		"list_directory", "read_file", "write_file",
 		"list_secrets", "read_secret",
@@ -326,6 +330,90 @@ func TestToolsList(t *testing.T) {
 	}
 	if toolNames["create_skills_import_token"] {
 		t.Error("create_skills_import_token should not be exposed after the rename")
+	}
+}
+
+func TestLocalContextToolsSearchAndReadIndexedMarkdown(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fixtureRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve local context fixture root: %v", err)
+	}
+	documentPath := filepath.Join(fixtureRoot, "private-notes.md")
+	sensitivePath := filepath.Join(filepath.Dir(documentPath), "api-token.md")
+	content := "# Private Notes\n\nThe desktop release checklist contains a unique-indexed-needle and source details.\n"
+	if err := os.WriteFile(documentPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write local context fixture: %v", err)
+	}
+	if err := os.WriteFile(sensitivePath, []byte("# API Token\n\nmust not be returned\n"), 0o600); err != nil {
+		t.Fatalf("write sensitive local context fixture: %v", err)
+	}
+	localContext := services.NewLocalContextService()
+	if err := localContext.SaveIndex(context.Background(), "mcp-local-task", []services.LocalContextDocument{
+		{
+			Path:        documentPath,
+			Title:       "Private Notes",
+			ProjectName: "Vola",
+			Category:    "project-docs",
+			Excerpt:     content,
+			Headings:    []string{"Private Notes", "Release checklist"},
+		},
+		{
+			Path:     sensitivePath,
+			Title:    "Sensitive metadata",
+			Category: "sensitive-metadata",
+		},
+	}); err != nil {
+		t.Fatalf("SaveIndex: %v", err)
+	}
+	server := &MCPServer{
+		UserID:       testUserID,
+		TrustLevel:   models.TrustLevelFull,
+		Scopes:       []string{models.ScopeReadTree},
+		LocalContext: localContext,
+	}
+
+	searchText, isErr := server.callTool(ToolCallParams{
+		Name: "search_local_context",
+		Arguments: map[string]interface{}{
+			"query": "unique indexed needle",
+			"limit": float64(5),
+		},
+	})
+	if isErr || !strings.Contains(searchText, documentPath) || !strings.Contains(searchText, "device_local_fts") || !strings.Contains(searchText, "Release checklist") {
+		t.Fatalf("search_local_context failed: isErr=%v payload=%s", isErr, searchText)
+	}
+
+	readText, isErr := server.callTool(ToolCallParams{
+		Name: "read_local_context_snippets",
+		Arguments: map[string]interface{}{
+			"paths":     []interface{}{documentPath},
+			"query":     "unique-indexed-needle",
+			"max_chars": float64(200),
+		},
+	})
+	if isErr || !strings.Contains(readText, "unique-indexed-needle") || !strings.Contains(readText, `"source_mode": "original"`) || !strings.Contains(readText, `"start_line"`) || !strings.Contains(readText, `"read_checksum"`) || !strings.Contains(readText, `"checksum_scope": "full_file"`) {
+		t.Fatalf("read_local_context_snippets failed: isErr=%v payload=%s", isErr, readText)
+	}
+
+	outsideText, isErr := server.callTool(ToolCallParams{
+		Name: "read_local_context_snippets",
+		Arguments: map[string]interface{}{
+			"paths": []interface{}{filepath.Join(t.TempDir(), "not-indexed.md")},
+		},
+	})
+	if isErr || !strings.Contains(outsideText, "is not in the local context FTS index") {
+		t.Fatalf("unindexed path should return a bounded warning: isErr=%v payload=%s", isErr, outsideText)
+	}
+
+	sensitiveText, isErr := server.callTool(ToolCallParams{
+		Name: "read_local_context_snippets",
+		Arguments: map[string]interface{}{
+			"paths": []interface{}{sensitivePath},
+		},
+	})
+	if isErr || !strings.Contains(sensitiveText, "sensitive-looking Markdown files are not read automatically") || strings.Contains(sensitiveText, "must not be returned") {
+		t.Fatalf("sensitive indexed file should return metadata-only warning: isErr=%v payload=%s", isErr, sensitiveText)
 	}
 }
 

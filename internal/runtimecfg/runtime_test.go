@@ -137,7 +137,7 @@ func TestLoadRawConfigReturnsDefaultObjectWhenMissing(t *testing.T) {
 	if path == "" {
 		t.Fatal("expected config path")
 	}
-	for _, expected := range []string{`"version": 3`, `"current_target": "local"`, `"local": {}`} {
+	for _, expected := range []string{`"version": 3`, `"current_target": "local"`, `"local": {`, `"interval_minutes": 15`} {
 		if !strings.Contains(raw, expected) {
 			t.Fatalf("expected %q in raw config: %s", expected, raw)
 		}

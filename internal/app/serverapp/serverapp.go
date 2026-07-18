@@ -135,6 +135,9 @@ func Run(ctx context.Context, opts Options) error {
 		scheduler.Start(context.Background())
 		defer scheduler.Stop()
 	}
+	if opts.LocalMode && app.APIServer != nil {
+		app.APIServer.StartLocalCloudBackgroundSync(ctx)
+	}
 
 	select {
 	case <-ctx.Done():

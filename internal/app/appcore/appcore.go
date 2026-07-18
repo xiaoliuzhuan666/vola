@@ -51,6 +51,7 @@ type App struct {
 	Storage      string
 	Config       *config.Config
 	HTTPHandler  http.Handler
+	APIServer    *api.Server
 	NewMCPServer func(token string) (mcp.JSONRPCHandler, error)
 	Close        func() error
 
@@ -70,8 +71,9 @@ type App struct {
 }
 
 const (
-	DefaultLocalStorage  = "sqlite"
-	DefaultServerStorage = "postgres"
+	DefaultLocalStorage               = "sqlite"
+	DefaultServerStorage              = "postgres"
+	defaultLocalUserStorageQuotaBytes = 5 * 1024 * 1024 * 1024
 )
 
 func ResolveStorageBackend(explicitStorage, explicitSQLitePath, explicitDatabaseURL, defaultStorage string) string {
@@ -146,6 +148,7 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 	exportSvc := services.NewExportService(fileTreeSvc, memorySvc, projectSvc, vaultSvc, inboxSvc, roleSvc, userSvc)
 	syncSvc := services.NewSyncServiceWithRepo(sqlitestorage.NewSyncRepo(store), importSvc, exportSvc, fileTreeSvc, memorySvc)
 	dashboardSvc := services.NewDashboardServiceWithRepo(sqlitestorage.NewDashboardRepo(store))
+	localConversationSvc := services.NewLocalConversationService(sqlitestorage.NewLocalConversationRepo(store))
 	executionMode := localgitsync.ExecutionModeHosted
 	if opts.LocalMode {
 		executionMode = localgitsync.ExecutionModeLocal
@@ -185,48 +188,54 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 	authSvc := services.NewAuthServiceWithRepo(sqlitestorage.NewAuthRepo(store), tokenGen, ghExchange)
 	externalAuthSvc := services.NewExternalAuthServiceWithRepo(sqlitestorage.NewExternalAuthRepo(store), authSvc, cfg)
 	oauthSvc := services.NewOAuthServiceWithRepo(sqlitestorage.NewOAuthRepo(store), cfg.JWTSecret)
+	var localContextSvc *services.LocalContextService
+	if opts.LocalMode {
+		localContextSvc = services.NewLocalContextService()
+	}
 
-	mcpGateway := mcp.NewGateway(fileTreeSvc, owner.ID)
+	mcpGateway := mcp.NewGateway(fileTreeSvc, owner.ID, vaultSvc)
 
 	httpServer := api.NewServerWithDeps(api.ServerDeps{
-		Storage:               "sqlite",
-		Config:                cfg,
-		LocalOwnerID:          owner.ID,
-		UserService:           userSvc,
-		TeamService:           teamSvc,
-		AuthService:           authSvc,
-		ExternalAuthService:   externalAuthSvc,
-		ConnectionService:     connSvc,
-		FileTreeService:       fileTreeSvc,
-		VaultService:          vaultSvc,
-		MemoryService:         memorySvc,
-		ProjectService:        projectSvc,
-		SkillLearningService:  skillLearningSvc,
-		ModelProviderService:  modelProviderSvc,
-		GrowthProposalService: growthProposalSvc,
-		RoleService:           roleSvc,
-		InboxService:          inboxSvc,
-		DashboardService:      dashboardSvc,
-		TokenService:          tokenSvc,
-		ImportService:         importSvc,
-		ExportService:         exportSvc,
-		SyncService:           syncSvc,
-		LocalGitSync:          localGitSyncSvc,
-		BackupService:         backupSvc,
-		OAuthService:          oauthSvc,
-		Vault:                 v,
-		JWTSecret:             cfg.JWTSecret,
-		GitHubClientID:        cfg.GithubClientID,
-		GitHubClientSecret:    cfg.GithubClientSecret,
-		GitHubAppClientID:     cfg.GitHubAppClientID,
-		GitHubAppClientSecret: cfg.GitHubAppClientSecret,
-		GitHubAppSlug:         cfg.GitHubAppSlug,
-		MCPGateway:            mcpGateway,
+		Storage:                  "sqlite",
+		Config:                   cfg,
+		LocalOwnerID:             owner.ID,
+		UserService:              userSvc,
+		TeamService:              teamSvc,
+		AuthService:              authSvc,
+		ExternalAuthService:      externalAuthSvc,
+		ConnectionService:        connSvc,
+		FileTreeService:          fileTreeSvc,
+		VaultService:             vaultSvc,
+		MemoryService:            memorySvc,
+		ProjectService:           projectSvc,
+		SkillLearningService:     skillLearningSvc,
+		ModelProviderService:     modelProviderSvc,
+		GrowthProposalService:    growthProposalSvc,
+		RoleService:              roleSvc,
+		InboxService:             inboxSvc,
+		DashboardService:         dashboardSvc,
+		LocalConversationService: localConversationSvc,
+		TokenService:             tokenSvc,
+		ImportService:            importSvc,
+		ExportService:            exportSvc,
+		SyncService:              syncSvc,
+		LocalGitSync:             localGitSyncSvc,
+		BackupService:            backupSvc,
+		OAuthService:             oauthSvc,
+		Vault:                    v,
+		JWTSecret:                cfg.JWTSecret,
+		GitHubClientID:           cfg.GithubClientID,
+		GitHubClientSecret:       cfg.GithubClientSecret,
+		GitHubAppClientID:        cfg.GitHubAppClientID,
+		GitHubAppClientSecret:    cfg.GitHubAppClientSecret,
+		GitHubAppSlug:            cfg.GitHubAppSlug,
+		MCPGateway:               mcpGateway,
 	})
 	app := &App{
 		Storage:               "sqlite",
 		Config:                cfg,
 		HTTPHandler:           httpServer.Router,
+		APIServer:             httpServer,
 		UserService:           userSvc,
 		MemoryService:         memorySvc,
 		SkillLearningService:  skillLearningSvc,
@@ -263,7 +272,9 @@ func buildSQLite(ctx context.Context, opts Options) (*App, error) {
 				Import:       importSvc,
 				Token:        tokenSvc,
 				Team:         teamSvc,
+				LocalContext: localContextSvc,
 				LocalGitSync: localGitSyncSvc,
+				Gateway:      mcpGateway,
 			}, nil
 		},
 		Close: store.Close,
@@ -363,6 +374,7 @@ func buildPostgres(ctx context.Context, opts Options) (*App, error) {
 		Storage:               "postgres",
 		Config:                cfg,
 		HTTPHandler:           httpServer.Router,
+		APIServer:             httpServer,
 		UserService:           deps.userSvc,
 		MemoryService:         deps.memorySvc,
 		SkillLearningService:  deps.skillLearningSvc,
@@ -619,7 +631,14 @@ func loadSQLiteConfig(opts Options) (*config.Config, error) {
 	if strings.TrimSpace(sqliteOpts.VaultMasterKey) == "" {
 		sqliteOpts.VaultMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	}
-	return loadConfig(sqliteOpts)
+	cfg, err := loadConfig(sqliteOpts)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("USER_STORAGE_QUOTA_BYTES") == "" && cfg.UserStorageQuotaBytes == 100*1024*1024 {
+		cfg.UserStorageQuotaBytes = defaultLocalUserStorageQuotaBytes
+	}
+	return cfg, nil
 }
 
 func resolveMigrationsDir() string {

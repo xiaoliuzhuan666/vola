@@ -5,6 +5,8 @@ __pycache__/
 *.py[cod]
 node_modules/
 web/dist/
+.DS_Store
+.vite/
 desktop/sidecars/
 desktop/target/
 .env
@@ -23,6 +25,7 @@ test-results/
 web/test-results/
 
 # Local release verification artifacts
+release-packages/
 .playwright-mcp/
 .playwright-cli/
 console-stage4*.txt

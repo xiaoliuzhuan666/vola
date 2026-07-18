@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/agi-bar/vola/internal/storage/sqlite"
 )
@@ -60,6 +62,8 @@ type codexSessionIndexEntry struct {
 type codexSessionSummary struct {
 	ID            string
 	ThreadName    string
+	ThreadKind    string
+	ParentID      string
 	CWD           string
 	StartedAt     string
 	UpdatedAt     string
@@ -90,6 +94,9 @@ type codexScannedSession struct {
 
 const codexJSONLScannerMaxToken = 16 << 20
 const codexSessionConversationMaxBytes = 16 << 20
+const codexProjectMetadataSessionLimit = 120
+
+var errCodexSessionMetadataComplete = errors.New("codex session metadata complete")
 
 func enrichCodexPayload(payload sqlite.AgentExportPayload) (sqlite.AgentExportPayload, []string, error) {
 	scan, err := scanLocalCodexMigration()
@@ -173,6 +180,330 @@ func scanLocalCodexMigration() (*codexLocalScanResult, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// DiscoverCodexProjectRecords reads only Codex session metadata and returns
+// workspace directories. It intentionally skips conversation bodies, skills,
+// memory, auth, and plugin archives so project-doc import stays fast.
+func DiscoverCodexProjectRecords() ([]sqlite.AgentProjectRecord, []string, error) {
+	result := &codexLocalScanResult{}
+	if err := scanCodexSessionProjectMetadata(
+		result,
+		expandUser("~/.codex/session_index.jsonl"),
+		expandUser("~/.codex/sessions"),
+		expandUser("~/.codex/archived_sessions"),
+	); err != nil {
+		return nil, nil, err
+	}
+	return result.Projects, result.Notes, nil
+}
+
+func scanCodexSessionProjectMetadata(result *codexLocalScanResult, indexPath, activeRoot, archivedRoot string) error {
+	indexEntries, err := readCodexSessionIndex(indexPath)
+	if err != nil {
+		return err
+	}
+	summaries := []codexSessionSummary{}
+	activeCount, archivedCount, err := scanRecentCodexSessionProjectMetadata(&summaries, activeRoot, archivedRoot, indexEntries, codexProjectMetadataSessionLimit)
+	if err != nil || len(summaries) == 0 {
+		summaries = []codexSessionSummary{}
+		activeCount, err = scanCodexSessionMetadataDirectory(&summaries, activeRoot, false, indexEntries)
+		if err != nil {
+			return err
+		}
+		archivedCount, err = scanCodexSessionMetadataDirectory(&summaries, archivedRoot, true, indexEntries)
+		if err != nil {
+			return err
+		}
+	}
+	groups := codexProjectGroupsFromSummaries(summaries)
+	groupOrder := make([]string, 0, len(groups))
+	for cwd := range groups {
+		groupOrder = append(groupOrder, cwd)
+	}
+	sort.Strings(groupOrder)
+	usedNames := map[string]int{}
+	for _, cwd := range groupOrder {
+		group := groups[cwd]
+		sourcePaths := append([]string{cwd}, compactStringList(group.SourcePaths)...)
+		lines := []string{
+			"Imported from Codex local session metadata.",
+			"",
+			"- Workspace: " + cwd,
+			fmt.Sprintf("- Active sessions: %d", group.Active),
+			fmt.Sprintf("- Archived sessions: %d", group.Archived),
+		}
+		if group.LastAt != "" {
+			lines = append(lines, "- Last activity: "+group.LastAt)
+		}
+		if names := sortedCodexKeys(group.Originators); len(names) > 0 {
+			lines = append(lines, "- Originators: "+strings.Join(names, ", "))
+		}
+		if names := sortedCodexKeys(group.Sources); len(names) > 0 {
+			lines = append(lines, "- Sources: "+strings.Join(names, ", "))
+		}
+		if len(group.Titles) > 0 {
+			lines = append(lines, "- Recent threads:")
+			for _, title := range group.Titles {
+				lines = append(lines, "  - "+title)
+			}
+		}
+		result.Projects = append(result.Projects, sqlite.AgentProjectRecord{
+			Name:        codexProjectName(cwd, usedNames),
+			Context:     strings.Join(lines, "\n"),
+			Exactness:   "derived",
+			SourcePaths: sourcePaths,
+		})
+	}
+	result.Archives = append(result.Archives, sqlite.AgentRecord{
+		Name:      "session-project-inventory",
+		Exactness: "reference",
+		Content: strings.Join([]string{
+			"Observed Codex local session metadata for project document import.",
+			fmt.Sprintf("- Indexed sessions: %d", len(indexEntries)),
+			fmt.Sprintf("- Active session files: %d", activeCount),
+			fmt.Sprintf("- Archived session files: %d", archivedCount),
+			fmt.Sprintf("- Workspaces discovered: %d", len(groupOrder)),
+		}, "\n"),
+		SourcePaths: compactStringList([]string{indexPath, activeRoot, archivedRoot}),
+		Confidence:  1,
+	})
+	return nil
+}
+
+func scanRecentCodexSessionProjectMetadata(out *[]codexSessionSummary, activeRoot, archivedRoot string, titles map[string]codexSessionIndexEntry, limit int) (int, int, error) {
+	recent := recentCodexSessionIndexEntries(titles, limit)
+	if len(recent) == 0 {
+		return 0, 0, nil
+	}
+	activeCount := 0
+	archivedCount := 0
+	seen := map[string]bool{}
+	for _, entry := range recent {
+		paths := codexSessionCandidatePaths(entry, activeRoot, archivedRoot)
+		for _, candidate := range paths {
+			if seen[candidate.path] {
+				continue
+			}
+			seen[candidate.path] = true
+			if info, err := os.Stat(candidate.path); err != nil || info.IsDir() {
+				continue
+			}
+			if candidate.archived {
+				archivedCount++
+			} else {
+				activeCount++
+			}
+			summary, ok, err := parseCodexSessionMetadataFile(candidate.path, candidate.archived, titles)
+			if err != nil {
+				return activeCount, archivedCount, err
+			}
+			if ok {
+				*out = append(*out, summary)
+			}
+			break
+		}
+	}
+	return activeCount, archivedCount, nil
+}
+
+func recentCodexSessionIndexEntries(titles map[string]codexSessionIndexEntry, limit int) []codexSessionIndexEntry {
+	entries := make([]codexSessionIndexEntry, 0, len(titles))
+	for _, entry := range titles {
+		if strings.TrimSpace(entry.ID) != "" {
+			entries = append(entries, entry)
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].UpdatedAt == entries[j].UpdatedAt {
+			return entries[i].ID > entries[j].ID
+		}
+		return entries[i].UpdatedAt > entries[j].UpdatedAt
+	})
+	if limit > 0 && len(entries) > limit {
+		return entries[:limit]
+	}
+	return entries
+}
+
+type codexSessionPathCandidate struct {
+	path     string
+	archived bool
+}
+
+func codexSessionCandidatePaths(entry codexSessionIndexEntry, activeRoot, archivedRoot string) []codexSessionPathCandidate {
+	id := strings.TrimSpace(entry.ID)
+	if id == "" {
+		return nil
+	}
+	out := []codexSessionPathCandidate{}
+	seen := map[string]bool{}
+	add := func(path string, archived bool) {
+		path = strings.TrimSpace(path)
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		out = append(out, codexSessionPathCandidate{path: path, archived: archived})
+	}
+	if t, ok := parseCodexUpdatedAt(entry.UpdatedAt); ok {
+		name := fmt.Sprintf("rollout-%s-%s.jsonl", t.Format("2006-01-02T15-04-05"), id)
+		add(filepath.Join(activeRoot, t.Format("2006"), t.Format("01"), t.Format("02"), name), false)
+	}
+	add(filepath.Join(archivedRoot, id+".jsonl"), true)
+	add(filepath.Join(activeRoot, id+".jsonl"), false)
+	return out
+}
+
+func parseCodexUpdatedAt(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func scanCodexSessionMetadataDirectory(out *[]codexSessionSummary, root string, archived bool, titles map[string]codexSessionIndexEntry) (int, error) {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return 0, nil
+	}
+	count := 0
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 || d.IsDir() || strings.ToLower(filepath.Ext(d.Name())) != ".jsonl" {
+			return nil
+		}
+		count++
+		summary, ok, err := parseCodexSessionMetadataFile(path, archived, titles)
+		if err != nil {
+			return err
+		}
+		if ok {
+			*out = append(*out, summary)
+		}
+		return nil
+	})
+	return count, err
+}
+
+func parseCodexSessionMetadataFile(path string, archived bool, titles map[string]codexSessionIndexEntry) (codexSessionSummary, bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return codexSessionSummary{}, false, err
+	}
+	defer file.Close()
+	summary := codexSessionSummary{
+		ID:       strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+		FilePath: path,
+		Archived: archived,
+	}
+	if indexEntry, ok := titles[summary.ID]; ok {
+		summary.ThreadName = strings.TrimSpace(indexEntry.ThreadName)
+		summary.UpdatedAt = strings.TrimSpace(indexEntry.UpdatedAt)
+	}
+	foundMetadata := false
+	err = scanCodexJSONLLinesWithMax(io.LimitReader(file, 1<<20), 256*1024, func(line string) error {
+		var envelope map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &envelope); err != nil {
+			return nil
+		}
+		envelopeType := strings.TrimSpace(fmt.Sprint(envelope["type"]))
+		envelopeTimestamp := strings.TrimSpace(fmt.Sprint(envelope["timestamp"]))
+		if envelopeType != "session_meta" {
+			return nil
+		}
+		payload, _ := envelope["payload"].(map[string]interface{})
+		if payload == nil {
+			return nil
+		}
+		foundMetadata = true
+		if id := strings.TrimSpace(fmt.Sprint(payload["id"])); id != "" {
+			summary.ID = id
+		}
+		summary.CWD = strings.TrimSpace(fmt.Sprint(payload["cwd"]))
+		summary.StartedAt = firstNonEmptyString(payload["timestamp"], envelopeTimestamp)
+		if summary.UpdatedAt == "" {
+			summary.UpdatedAt = summary.StartedAt
+		}
+		summary.Originator = strings.TrimSpace(fmt.Sprint(payload["originator"]))
+		summary.Source = strings.TrimSpace(fmt.Sprint(payload["source"]))
+		summary.CLI = strings.TrimSpace(fmt.Sprint(payload["cli_version"]))
+		summary.ModelProvider = strings.TrimSpace(fmt.Sprint(payload["model_provider"]))
+		return errCodexSessionMetadataComplete
+	})
+	if err != nil && !errors.Is(err, errCodexSessionMetadataComplete) {
+		return codexSessionSummary{}, false, err
+	}
+	if indexEntry, ok := titles[summary.ID]; ok {
+		if strings.TrimSpace(indexEntry.ThreadName) != "" {
+			summary.ThreadName = strings.TrimSpace(indexEntry.ThreadName)
+		}
+		if strings.TrimSpace(indexEntry.UpdatedAt) != "" {
+			summary.UpdatedAt = strings.TrimSpace(indexEntry.UpdatedAt)
+		}
+	}
+	if summary.ThreadName == "" {
+		summary.ThreadName = summary.ID
+	}
+	if !foundMetadata {
+		return codexSessionSummary{}, false, nil
+	}
+	return summary, true, nil
+}
+
+func codexProjectGroupsFromSummaries(summaries []codexSessionSummary) map[string]*codexProjectAggregate {
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].UpdatedAt == summaries[j].UpdatedAt {
+			return summaries[i].FilePath < summaries[j].FilePath
+		}
+		return summaries[i].UpdatedAt > summaries[j].UpdatedAt
+	})
+	groups := map[string]*codexProjectAggregate{}
+	for _, session := range summaries {
+		cwd := strings.TrimSpace(session.CWD)
+		if cwd == "" {
+			continue
+		}
+		group := groups[cwd]
+		if group == nil {
+			group = &codexProjectAggregate{
+				CWD:         cwd,
+				Originators: map[string]struct{}{},
+				Sources:     map[string]struct{}{},
+			}
+			groups[cwd] = group
+		}
+		if session.Archived {
+			group.Archived++
+		} else {
+			group.Active++
+		}
+		if session.UpdatedAt > group.LastAt {
+			group.LastAt = session.UpdatedAt
+		}
+		if session.Originator != "" {
+			group.Originators[session.Originator] = struct{}{}
+		}
+		if session.Source != "" {
+			group.Sources[session.Source] = struct{}{}
+		}
+		if len(group.Titles) < 5 && strings.TrimSpace(session.ThreadName) != "" {
+			group.Titles = append(group.Titles, strings.TrimSpace(session.ThreadName))
+		}
+		if len(group.SourcePaths) < 6 && strings.TrimSpace(session.FilePath) != "" {
+			group.SourcePaths = append(group.SourcePaths, session.FilePath)
+		}
+	}
+	return groups
 }
 
 func scanCodexRuleTree(result *codexLocalScanResult, dir string) error {
@@ -678,7 +1009,7 @@ func scanCodexSessionDirectory(out *[]codexScannedSession, root string, archived
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.IsDir() || strings.ToLower(filepath.Ext(info.Name())) != ".jsonl" {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() || strings.ToLower(filepath.Ext(info.Name())) != ".jsonl" {
 			return nil
 		}
 		count++
@@ -695,18 +1026,25 @@ func scanCodexSessionDirectory(out *[]codexScannedSession, root string, archived
 }
 
 func parseCodexSessionFile(path string, archived bool, titles map[string]codexSessionIndexEntry) (codexScannedSession, bool, error) {
-	if info, err := os.Stat(path); err == nil && info.Size() > codexSessionConversationMaxBytes {
-		summary := codexSessionSummary{
-			ID:       strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
-			FilePath: path,
-			Archived: archived,
+	info, err := os.Lstat(path)
+	if err != nil {
+		return codexScannedSession{}, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return codexScannedSession{}, false, nil
+	}
+	if info.Size() > codexSessionConversationMaxBytes {
+		summary, ok, metadataErr := parseCodexSessionMetadataFile(path, archived, titles)
+		if metadataErr != nil {
+			return codexScannedSession{}, false, metadataErr
 		}
-		if indexEntry, ok := titles[summary.ID]; ok {
-			summary.ThreadName = strings.TrimSpace(indexEntry.ThreadName)
-			summary.UpdatedAt = strings.TrimSpace(indexEntry.UpdatedAt)
-		}
-		if summary.ThreadName == "" {
-			summary.ThreadName = summary.ID
+		if !ok {
+			summary = codexSessionSummary{
+				ID:         strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+				ThreadName: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+				FilePath:   path,
+				Archived:   archived,
+			}
 		}
 		return codexScannedSession{Summary: summary, SkippedPath: path}, true, nil
 	}
@@ -911,6 +1249,15 @@ func scanCodexAutomations(result *codexLocalScanResult, dir string) error {
 		if metadata["schedule"] != "" {
 			lines = append(lines, "- Schedule: "+metadata["schedule"])
 		}
+		if metadata["last_run_at"] != "" {
+			lines = append(lines, "- Last run: "+metadata["last_run_at"])
+		}
+		if metadata["next_run_at"] != "" {
+			lines = append(lines, "- Next run: "+metadata["next_run_at"])
+		}
+		if metadata["last_error"] != "" {
+			lines = append(lines, "- Last error: "+metadata["last_error"])
+		}
 		result.Automations = append(result.Automations, sqlite.AgentRecord{
 			Name:        filepath.ToSlash(strings.TrimSuffix(rel, filepath.Ext(rel))),
 			Content:     strings.Join(lines, "\n"),
@@ -918,12 +1265,15 @@ func scanCodexAutomations(result *codexLocalScanResult, dir string) error {
 			SourcePaths: []string{path},
 			Confidence:  1,
 			Metadata: map[string]interface{}{
-				"id":       metadata["id"],
-				"name":     metadata["name"],
-				"kind":     metadata["kind"],
-				"status":   metadata["status"],
-				"schedule": metadata["schedule"],
-				"prompt":   metadata["prompt"],
+				"id":          metadata["id"],
+				"name":        metadata["name"],
+				"kind":        metadata["kind"],
+				"status":      metadata["status"],
+				"schedule":    metadata["schedule"],
+				"prompt":      metadata["prompt"],
+				"last_run_at": metadata["last_run_at"],
+				"next_run_at": metadata["next_run_at"],
+				"last_error":  metadata["last_error"],
 			},
 		})
 	}
@@ -1154,6 +1504,12 @@ func parseCodexAutomationMetadata(path string) map[string]string {
 			metadata["schedule"] = value
 		case section == "" && key == "prompt":
 			metadata["prompt"] = value
+		case section == "" && (key == "last_run_at" || key == "last_run" || key == "last_executed_at"):
+			metadata["last_run_at"] = value
+		case section == "" && (key == "next_run_at" || key == "next_run" || key == "next_scheduled_at"):
+			metadata["next_run_at"] = value
+		case section == "" && (key == "last_error" || key == "error"):
+			metadata["last_error"] = value
 		}
 	}
 	return metadata

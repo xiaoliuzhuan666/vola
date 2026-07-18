@@ -113,6 +113,57 @@ neu login --profile prod --api-base <hub-url> --token ndt_xxx
 
 推荐默认使用 `merge`。只有在你明确要把某个 skill 的 Hub 状态“对齐到 bundle”时，才使用 `mirror`，并且先做 `preview`。
 
+`merge` JSON bundle 也支持受限的显式删除字段：
+
+```json
+{
+  "deleted_skills": ["private-old"],
+  "deleted_documents": ["/projects/private-doc-library/old.md"]
+}
+```
+
+- 只接受合法 Skill 名称和 `/projects/private-doc-library/` 下的文档。
+- `.vola` 控制文件不能通过显式删除清单删除。
+- 同一 bundle 不能同时写入和删除同一 Skill 或文档。
+- `write:bundle` 本来就允许 mirror 删除；显式删除不增加新的权限范围。
+- 当前显式删除用于桌面端把资产从“我的设备”改成“仅本机”后清理 Hub 旧副本，不等于持久 tombstone 协议。
+- 显式删除是 import 命令，不应出现在 Hub export；桌面端会拒绝包含这些字段的云端导出 bundle。
+
+桌面端从 Hub 恢复采用两阶段操作：
+
+- `POST /api/local/cloud/pull/preview` 比较策略过滤后的云端 bundle 与本机 Hub，只返回新增、更新、删除、不变、冲突和策略跳过数量，不写入数据。
+- `POST /api/local/cloud/pull` 必须传入 `confirmed: true` 和预览返回的 `expected_fingerprint`。
+- 指纹不包含每次导出都会变化的 `created_at`。云端内容或本机同步策略在确认前发生变化时，导入会被拒绝并要求重新预览。
+- 预览包含 private document library 和显式删除项；mirror 模式保留 `.vola` 控制文件。
+
+桌面端后台检查：
+
+- `GET /api/local/cloud/background` 返回开关、间隔、最近检查、下次检查、错误和待确认摘要。
+- `PUT /api/local/cloud/background` 设置是否启用、是否允许安全自动上传，以及 5 到 1440 分钟的检查间隔。
+- `POST /api/local/cloud/background/check` 立即执行一次只读差异检查。
+- 设置和状态保存在本机 `config.json`，不进入 Hub 和项目 Git。
+- Tauri 主窗口隐藏后 Go sidecar 继续检查；明确退出应用后检查停止。
+- 用户可通过设备台账开启“登录系统时启动”。正式 `src-tauri/` 使用 Tauri autostart plugin 注册，启动参数为 `--hidden`，不会主动弹出主窗口。
+- 人工确认上传或恢复会保存共同内容基线。后台比较本机、Hub 和基线：`local_changed` 表示只有本机变化，`cloud_changed` 表示只有 Hub 变化，`both_changed` 表示双方变化，`unclassified` 表示尚未建立基线。
+- 安全自动上传必须由用户单独开启，并且只在 `local_changed` 时执行。`cloud_changed`、`both_changed` 和 `unclassified` 不调用 push；后台永远不自动调用 pull。
+- 自动上传使用 `/agent/import/bundle/conditional` 并携带 export 返回的 `X-Vola-Bundle-Revision`。云端在互斥区内重新计算 revision；不一致返回 409，桌面改为 `both_changed`，不会退回普通 import。
+- 基线指纹排除设备心跳、设备 manifest、导出时间、MCP `generated_at` 和一次性删除命令，避免运行状态被当成用户资产变化。
+- 后台检查连续失败时按检查间隔执行指数退避，最长 6 小时；成功后恢复用户选择的固定间隔。
+
+MCP 设备凭证不属于同步内容：
+
+- `/settings/mcp-servers.json` 标记为 `local_only` 和 `exclude_from_git`，只保存环境变量名称与 Vault scope 引用。
+- Bundle 上传和恢复还会按路径硬性排除 `/settings/mcp-servers.json`，用于阻止旧版本中 metadata 不完整的历史设备配置。
+- Git mirror 同样按路径禁止 `/settings/mcp-servers.json`，不依赖旧文件是否已经带上 `exclude_from_git`。
+- 本机目录授权文件 `tracked-roots.json` / `tracked-roots.md` 也按路径从 Bundle 和 Git mirror 排除。它们描述当前设备可以读取的绝对路径，不允许跨设备恢复。
+- Git mirror 同步和配置读取会检查这些设备路径是否曾进入历史提交；命中时备份页列出具体路径，提示轮换相关凭证并由仓库管理员决定是否清理历史。Vola 不会静默改写用户仓库历史。
+- 设备控制文件即使带有 `local_only` metadata，也不会生成 `deleted_documents`；显式云端删除仍只允许私有文档库中的用户资料，并排除 `.vola`。
+- `/api/local/mcp/servers` 是桌面页面读写 MCP 运行配置的入口。写入时把非空凭证加密到设备 Vault；读取时只返回 `credential_keys` 和设备可用状态，不回显凭证或 scope。
+- 旧配置中的明文 `env` 值在首次读取或任何云同步准备阶段迁移到 Vault，并重新写入 `local_only` / `exclude_from_git` metadata。
+- portable definition 只保留 `${ENV_KEY}` 与 `VOLA_MCP_*` 路径占位符。另一台设备必须重新提供凭证并绑定路径后才可启用。
+- MCP 页面与 Gateway 都只接受由 server ID 与 env key 确定生成的 Vault scope；任意 scope 引用、缺失凭证和未绑定路径都不会显示为可用，对应服务保持禁用。
+- 系统 Keychain / Credential Manager 尚未用于保护 Vault 主密钥，不能把当前状态描述成操作系统钥匙串集成。
+
 ## 标准流程
 
 ### 1. 本地导出

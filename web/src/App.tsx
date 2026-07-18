@@ -1,5 +1,18 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useState, type ErrorInfo, type ReactNode } from 'react'
+import { Component, Suspense, lazy, useCallback, useEffect, useState, useMemo, type ErrorInfo, type ReactNode } from 'react'
 import { Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import {
+  Brain,
+  CaretRight,
+  Cube,
+  DesktopTower,
+  FolderOpen,
+  GearSix,
+  House,
+  PlugsConnected,
+  UsersThree,
+  Wrench,
+  X,
+} from '@phosphor-icons/react'
 import { api, isTauri, type PublicConfig } from './api'
 import LanguageToggle from './components/LanguageToggle'
 import { useI18n } from './i18n'
@@ -20,10 +33,12 @@ const DataFileEditorPage = lazy(() => import('./pages/data/DataFileEditorPage'))
 const DataSkillsPage = lazy(() => import('./pages/data/DataSkillsPage'))
 const DataMemoryPage = lazy(() => import('./pages/data/DataMemoryPage'))
 const DataConversationsPage = lazy(() => import('./pages/data/DataConversationsPage'))
+const RecentConversationsPage = lazy(() => import('./pages/data/RecentConversationsPage'))
 const GrowthProposalsPage = lazy(() => import('./pages/GrowthProposalsPage'))
 const ClaudeImportPage = lazy(() => import('./pages/ClaudeImportPage'))
 const SystemSettingsPage = lazy(() => import('./pages/SystemSettingsPage'))
 const TeamLibraryPage = lazy(() => import('./pages/TeamLibraryPage'))
+const AssetWorkspacePage = lazy(() => import('./pages/AssetWorkspacePage'))
 const SyncLoginPage = lazy(() => import('./pages/SyncLoginPage'))
 const SkillsImportPage = lazy(() => import('./pages/SkillsImportPage'))
 const GitMirrorPage = lazy(() => import('./pages/GitMirrorPage'))
@@ -48,6 +63,8 @@ const STALE_CHUNK_RELOAD_KEY = 'vola.staleChunkReloadAt'
 
 type NavIconName =
   | 'home'
+  | 'library'
+  | 'devices'
   | 'team'
   | 'developer'
   | 'import'
@@ -57,98 +74,21 @@ type NavIconName =
   | 'growth'
   | 'account'
   | 'settings'
-
-const navIconPaths: Record<NavIconName, ReactNode> = {
-  home: (
-    <>
-      <path d="M6.2 8.6c0-1.36 2.6-2.46 5.8-2.46s5.8 1.1 5.8 2.46-2.6 2.46-5.8 2.46-5.8-1.1-5.8-2.46Z" />
-      <path d="M6.2 8.6v5.3c0 1.36 2.6 2.46 5.8 2.46s5.8-1.1 5.8-2.46V8.6" />
-      <path d="M8.4 13.8c1.02.5 2.25.75 3.6.75s2.58-.25 3.6-.75" />
-    </>
-  ),
-  team: (
-    <>
-      <path d="M8.3 7.3h7.4a2 2 0 0 1 2 2v6.1a2 2 0 0 1-2 2H8.3a2 2 0 0 1-2-2V9.3a2 2 0 0 1 2-2Z" />
-      <path d="M9.2 10.4h5.6" />
-      <path d="M9.2 13h4.1" />
-      <path d="M17.7 10.1 20 8.7v7.3l-2.3-1.4" />
-    </>
-  ),
-  developer: (
-    <>
-      <path d="M6.1 7h11.8a1.9 1.9 0 0 1 1.9 1.9v7.6a1.9 1.9 0 0 1-1.9 1.9H6.1a1.9 1.9 0 0 1-1.9-1.9V8.9A1.9 1.9 0 0 1 6.1 7Z" />
-      <path d="m8.1 10.2 2.1 1.8-2.1 1.8" />
-      <path d="M12.3 13.8h3.6" />
-    </>
-  ),
-  import: (
-    <>
-      <path d="M12 5.2v7.7" />
-      <path d="m8.8 10 3.2 3.1 3.2-3.1" />
-      <path d="M5.6 15h12.8" />
-      <path d="M7.2 6.8h9.6" />
-      <path d="M6.2 15v2.1c0 1 .7 1.7 1.8 1.7h8c1.1 0 1.8-.7 1.8-1.7V15" />
-    </>
-  ),
-  mcp: (
-    <>
-      <path d="M12 7.1v4.7" />
-      <path d="m8 14.4 4-2.6 4 2.6" />
-      <circle cx="12" cy="5.8" r="2" />
-      <circle cx="6.7" cy="15.5" r="2" />
-      <circle cx="17.3" cy="15.5" r="2" />
-      <path d="M8.7 15.5h6.6" />
-    </>
-  ),
-  backup: (
-    <>
-      <path d="M7.1 9.2A5.5 5.5 0 0 1 17.8 12h.4a3.05 3.05 0 0 1-.2 6.1H7.4a3.85 3.85 0 0 1-.3-7.7" />
-      <path d="m9.4 14.1 2.6-2.5 2.6 2.5" />
-      <path d="M12 11.7v5.3" />
-    </>
-  ),
-  cli: (
-    <>
-      <rect x="4.8" y="6.5" width="14.4" height="11.4" rx="2.3" />
-      <path d="m8.1 10.1 2.2 1.9-2.2 1.9" />
-      <path d="M12.5 14h3.4" />
-      <path d="M4.8 9h14.4" />
-    </>
-  ),
-  growth: (
-    <>
-      <path d="M5.8 16.7c4.2-.6 7.2-3.3 8-7.4" />
-      <path d="M14 9h4.2v4.2" />
-      <path d="M6.3 8.5 7 6.4l.7 2.1 2.1.7-2.1.7L7 12l-.7-2.1-2.1-.7 2.1-.7Z" />
-      <path d="M16.7 16.5 17.2 15l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5Z" />
-    </>
-  ),
-  account: (
-    <>
-      <circle cx="10" cy="9" r="3" />
-      <path d="M5.4 18.2c.8-3 2.3-4.5 4.6-4.5 1.4 0 2.5.5 3.4 1.5" />
-      <path d="M15.4 9.2a3.6 3.6 0 0 1 4.4 3.5 3.6 3.6 0 0 1-3.6 3.6h-3.1a2.4 2.4 0 0 1-.2-4.8" />
-    </>
-  ),
-  settings: (
-    <>
-      <path d="M6.4 8.1h11.2" />
-      <path d="M6.4 15.9h11.2" />
-      <path d="M6.4 12h11.2" />
-      <circle cx="9" cy="8.1" r="1.7" />
-      <circle cx="15.2" cy="12" r="1.7" />
-      <circle cx="11.4" cy="15.9" r="1.7" />
-    </>
-  ),
-}
+  | 'skills'
+  | 'memory'
 
 function NavIcon({ name }: { name: NavIconName }) {
+  const icon = name === 'home' ? <House />
+    : name === 'library' ? <FolderOpen />
+      : name === 'skills' ? <Cube />
+        : name === 'mcp' ? <PlugsConnected />
+          : name === 'devices' ? <DesktopTower />
+            : name === 'team' ? <UsersThree />
+              : name === 'memory' ? <Brain />
+                : name === 'settings' ? <GearSix />
+                  : <Wrench />
   return (
-    <span className={`nav-icon nav-icon-${name}`} aria-hidden="true">
-      <svg viewBox="0 0 24 24" focusable="false">
-        {navIconPaths[name]}
-      </svg>
-    </span>
+    <span className={`nav-icon nav-icon-${name}`} aria-hidden="true">{icon}</span>
   )
 }
 
@@ -243,20 +183,83 @@ function LegacyDataFilesRedirect() {
 
 function App() {
   const [user, setUser] = useState<any>(null)
-  const [connectionCount, setConnectionCount] = useState<number | null>(null)
   const [publicConfig, setPublicConfig] = useState<PublicConfig>({})
   const [loading, setLoading] = useState(true)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [localConfig, setLocalConfig] = useState<any>(null)
+  const [teams, setTeams] = useState<any[]>([])
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false)
+  const [selectedTeamID, setSelectedTeamID] = useState<string>('')
+  const [desktopStartupError, setDesktopStartupError] = useState(false)
   const { tx } = useI18n()
   const navigate = useNavigate()
   const location = useLocation()
   const systemSettingsEnabled = !!publicConfig?.system_settings_enabled
   const localMode = !!publicConfig?.local_mode
+  const publicRegistrationEnabled = publicConfig?.public_registration_enabled !== false
   const currentUser = user || null
   const currentUserName = userDisplayName(currentUser, localMode, tx)
-  const currentUserHint = userDisplayHint(currentUser, localMode, tx)
+
+  const fetchWorkspaceInfo = useCallback(async () => {
+    if (!localMode || !currentUser) return
+    try {
+      const cfg = await api.getLocalConfig()
+      setLocalConfig(cfg)
+      const list = await api.getTeams()
+      setTeams(list)
+    } catch (err) {
+      console.error('Failed to load workspace info:', err)
+    }
+  }, [localMode, currentUser])
+
+  useEffect(() => {
+    void fetchWorkspaceInfo()
+  }, [fetchWorkspaceInfo])
+
+  const currentActiveTeam = useMemo(() => {
+    if (!localConfig) return null
+    try {
+      const parsed = JSON.parse(localConfig.raw)
+      const activeTeamID = parsed.profiles?.[parsed.current_profile || 'default']?.active_team_id || ''
+      if (!activeTeamID) return null
+      return teams.find((t: any) => t.id === activeTeamID) || null
+    } catch {
+      return null
+    }
+  }, [localConfig, teams])
+
+  const currentUserHint = useMemo(() => {
+    if (localMode && currentActiveTeam) {
+      const roleStr = currentActiveTeam.role === 'owner' ? tx('所有者', 'Owner') :
+                      currentActiveTeam.role === 'admin' ? tx('管理员', 'Admin') :
+                      currentActiveTeam.role === 'member' ? tx('成员', 'Member') :
+                      tx('观察员', 'Viewer')
+      return `${tx('团队：', 'Team: ')}${currentActiveTeam.name} (${roleStr})`
+    }
+    return userDisplayHint(currentUser, localMode, tx)
+  }, [currentUser, localMode, currentActiveTeam, tx])
+
+  useEffect(() => {
+    if (workspaceModalOpen) {
+      const currentActiveTeamID = currentActiveTeam?.id || ''
+      setSelectedTeamID(currentActiveTeamID)
+    }
+  }, [workspaceModalOpen, currentActiveTeam])
+
+  const handleConfirmWorkspaceSwitch = async () => {
+    try {
+      await api.updateLocalActiveWorkspace({ active_team_id: selectedTeamID })
+      setWorkspaceModalOpen(false)
+      window.location.reload()
+    } catch (err) {
+      console.error('Failed to switch workspace:', err)
+    }
+  }
+
   const currentUserInitial = currentUserName.slice(0, 1).toUpperCase()
   const importsHomePath = localMode ? '/imports/local-apps' : '/imports/claude-export'
+  const homePath = '/'
 
   const checkAuth = useCallback(async () => {
     const clearAuthParamsFromURL = () => {
@@ -272,6 +275,7 @@ function App() {
     const authToken = params.get('auth_token')
     const authRefresh = params.get('auth_refresh')
     const localToken = params.get('local_token')
+    setDesktopStartupError(false)
     if (authToken) {
       localStorage.setItem('token', authToken)
       if (authRefresh) localStorage.setItem('refresh_token', authRefresh)
@@ -301,6 +305,7 @@ function App() {
           await new Promise((resolve) => setTimeout(resolve, 500))
           continue
         }
+        if (isTauri) setDesktopStartupError(true)
         setPublicConfig({})
         break
       }
@@ -393,8 +398,12 @@ function App() {
   useEffect(() => {
     if (!currentUser) return
     const path = location.pathname
+    const pageParams = new URLSearchParams(location.search)
+    const isProjectDocsPage = path.startsWith('/project-docs') || (path.startsWith('/codex-console') && pageParams.get('view') === 'context_index')
     const pageTitle =
-      path === '/' ? 'Home' :
+      path === '/' ? 'Overview' :
+      path.startsWith('/library') ? 'Library' :
+      path.startsWith('/devices') ? 'Devices' :
       path.startsWith('/plan') ? 'Get Started' :
       path.startsWith('/onboarding') ? 'Get Started' :
       path.startsWith('/connections') ? 'Connections' :
@@ -404,47 +413,28 @@ function App() {
       path.startsWith('/settings/security') ? 'System Settings' :
       path.startsWith('/settings/profile') || path.startsWith('/info') ? 'My Profile' :
       path.startsWith('/team') ? 'Team AI Library' :
+      path.startsWith('/assets') ? 'Assets' :
       path.startsWith('/cli') ? 'Command Line Tools' :
+      isProjectDocsPage ? 'Project Docs' :
       path.startsWith('/codex-console') ? 'Codex Console' :
       path.startsWith('/setup') ? 'Setup Guide' :
+      path.startsWith('/data/conversations/recent') ? 'Recent Conversations' :
       path.startsWith('/data/conversations') ? 'Conversations' :
       path.startsWith('/data/projects') || path.startsWith('/projects') ? 'Projects' :
       path.startsWith('/data') ? 'Data Explorer' :
       path.startsWith('/memory') ? 'Memory' :
       path.startsWith('/growth-proposals') ? 'Growth Proposals' :
       path.startsWith('/skills') ? 'Skills' :
+      path.startsWith('/mcp-hub') ? 'Connections' :
       path.startsWith('/imports/local-apps') || path.startsWith('/imports/claude') || path.startsWith('/imports/codex') ? 'Local App Data Import' :
       path.startsWith('/imports') ? 'Data Imports' :
       PRODUCT_NAME
     document.title = pageTitle === PRODUCT_NAME ? PRODUCT_NAME : `${pageTitle} — ${PRODUCT_NAME}`
-  }, [location.pathname, currentUser])
-
-  useEffect(() => {
-    if (!currentUser) {
-      setConnectionCount(null)
-      return
-    }
-    let active = true
-    const fetchConnections = async () => {
-      try {
-        const conns = await api.getConnections()
-        if (active) setConnectionCount(conns.length)
-      } catch (err) {
-        console.error("Failed to load connections in sidebar:", err)
-      }
-    }
-    void fetchConnections()
-    const timer = setInterval(() => {
-      void fetchConnections()
-    }, 15000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [currentUser])
+  }, [location.pathname, location.search, currentUser])
 
   useEffect(() => {
     setUserMenuOpen(false)
+    setMoreMenuOpen(false)
   }, [location.pathname])
 
   const routeFallback = (
@@ -531,9 +521,36 @@ function App() {
     )
   }
 
+  if (!user && !localMode && isTauri) {
+    return (
+      <div className="loading-screen">
+        {!desktopStartupError && <div className="loading-spinner" />}
+        <h2 style={{ fontSize: '18px', fontWeight: 850, color: '#12192d', marginTop: '16px', marginBottom: '4px' }}>{PRODUCT_NAME}</h2>
+        <p style={{ fontSize: '13px', color: '#506074' }}>
+          {desktopStartupError
+            ? tx('本地数据服务暂时没有响应，请重试或重新打开 Vola。', 'The local data service is not responding. Try again or reopen Vola.')
+            : tx('正在准备桌面控制台...', 'Preparing desktop console...')}
+        </p>
+        {desktopStartupError && (
+          <button
+            className="btn btn-primary"
+            type="button"
+            onClick={() => {
+              setLoading(true)
+              void checkAuth()
+            }}
+          >
+            {tx('重试', 'Retry')}
+          </button>
+        )}
+      </div>
+    )
+  }
+
   if (!user && !localMode) {
     const protectedSignupRedirect = `/signup?redirect=${encodeURIComponent(location.pathname + location.search)}`
     const protectedLoginRedirect = `/login?redirect=${encodeURIComponent(location.pathname + location.search)}`
+    const signupTarget = publicRegistrationEnabled ? protectedSignupRedirect : protectedLoginRedirect
     return (
       <RouteErrorBoundary key={location.key} fallback={routeErrorFallback}>
       <Suspense fallback={routeFallback}>
@@ -547,9 +564,9 @@ function App() {
           <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/terms" element={<TermsPage />} />
           <Route path="/login" element={<LoginPage />} />
-          <Route path="/signup" element={<SignupPage />} />
-          <Route path="/onboarding/*" element={<Navigate to={protectedSignupRedirect} replace />} />
-          <Route path="/plan" element={<Navigate to={protectedSignupRedirect} replace />} />
+          <Route path="/signup" element={<SignupPage publicRegistrationEnabled={publicRegistrationEnabled} />} />
+          <Route path="/onboarding/*" element={<Navigate to={signupTarget} replace />} />
+          <Route path="/plan" element={<Navigate to={signupTarget} replace />} />
           <Route path="*" element={<Navigate to={protectedLoginRedirect} replace />} />
         </Routes>
       </Suspense>
@@ -558,6 +575,32 @@ function App() {
   }
 
   const showGitHubBackup = localMode || !!publicConfig?.github_enabled || !!publicConfig?.github_app_enabled
+  const contextIndexParams = new URLSearchParams(location.search)
+  const isContextIndexRoute =
+    location.pathname.startsWith('/project-docs') ||
+    (location.pathname.startsWith('/codex-console') &&
+    contextIndexParams.get('view') === 'context_index')
+  const isAssetsWorkspaceRoute = location.pathname.startsWith('/assets')
+  const isLibraryRoute = location.pathname.startsWith('/library')
+  const isSkillsRoute = location.pathname.startsWith('/skills')
+  const isMcpHubRoute = location.pathname.startsWith('/mcp-hub')
+  const isDevicesRoute = location.pathname.startsWith('/devices')
+  const isMoreNavRoute =
+    location.pathname.startsWith('/project-docs') ||
+    location.pathname.startsWith('/devices') ||
+    location.pathname.startsWith('/team') ||
+    location.pathname.startsWith('/assets') ||
+    location.pathname.startsWith('/imports') ||
+    location.pathname.startsWith('/memory') ||
+    location.pathname.startsWith('/growth-proposals') ||
+    location.pathname.startsWith('/sync-backup') ||
+    location.pathname.startsWith('/git-mirror') ||
+    location.pathname.startsWith('/settings/profile') ||
+    location.pathname.startsWith('/settings/developer-access') ||
+    location.pathname.startsWith('/settings/developer') ||
+    location.pathname.startsWith('/cli') ||
+    location.pathname.startsWith('/codex-console') ||
+    location.pathname.startsWith('/settings/security')
   const isSyncLoginRoute = location.pathname === '/sync/login'
   const isLegacySyncLoginRoute =
     location.pathname === '/data/sync' &&
@@ -582,99 +625,57 @@ function App() {
         </div>
 
         <nav className="sidebar-nav">
-          <div className="sidebar-group-header">{tx('核心与引导', 'Core & Setup')}</div>
-
-          <NavLink to="/" end className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
+          <NavLink to={homePath} end className={({ isActive }) => isActive && !isContextIndexRoute ? 'nav-item active' : 'nav-item'}>
             <NavIcon name="home" />
-            <span>{tx('数据概览', 'Home')}</span>
+            <span>{tx('总览', 'Overview')}</span>
           </NavLink>
 
-          <NavLink to="/setup/mcp" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="settings" />
-            <span>{tx('新手接入指南', 'Get Started')}</span>
-            {connectionCount !== null && (
-              connectionCount > 0 ? (
-                <span className="nav-item-badge badge-online" title={tx('AI 已就绪', 'AI Connected')}>
-                  {tx('已连接', 'Linked')}
-                </span>
-              ) : (
-                <span className="nav-item-badge badge-offline" title={tx('未连接 AI', 'No AI Connected')}>
-                  {tx('未连接', 'Offline')}
-                </span>
-              )
-            )}
+          <NavLink to="/library" className={() => isLibraryRoute ? 'nav-item active' : 'nav-item'}>
+            <NavIcon name="library" />
+            <span>{tx('资料', 'Library')}</span>
           </NavLink>
 
-          {localMode && (
-            <NavLink to="/settings/profile#cloud-account" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="account" />
-              <span>{tx('云端账号', 'Cloud Account')}</span>
-            </NavLink>
-          )}
-
-          <NavLink to="/growth-proposals" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="growth" />
-            <span>{tx('成长提案', 'Growth Proposals')}</span>
+          <NavLink to="/skills" className={() => isSkillsRoute ? 'nav-item active' : 'nav-item'}>
+            <NavIcon name="skills" />
+            <span>Skills</span>
           </NavLink>
 
-          <div className="sidebar-divider" />
-          <div className="sidebar-group-header">{tx('集成与开发', 'Integrations & Dev')}</div>
-
-          <NavLink to="/settings/developer-access" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="developer" />
-            <span>{tx('开发者访问', 'Developer Access')}</span>
+          <NavLink to="/mcp-hub" className={() => isMcpHubRoute ? 'nav-item active' : 'nav-item'}>
+            <NavIcon name="mcp" />
+            <span>{tx('连接', 'Connections')}</span>
           </NavLink>
-
-          <NavLink to="/cli" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="cli" />
-            <span>{tx('命令行工具', 'Command Line')}</span>
-          </NavLink>
-
-          {localMode && (
-            <NavLink to={importsHomePath} className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="import" />
-              <span>{tx('本地 App Data 导入', 'Local App Data Import')}</span>
-            </NavLink>
-          )}
-
-          {localMode && (
-            <NavLink to="/codex-console" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="cli" />
-              <span>Codex Console</span>
-            </NavLink>
-          )}
-
-          {localMode && (
-            <NavLink to="/mcp-hub" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="mcp" />
-              <span>{tx('MCP 控制中心', 'MCP Hub')}</span>
-            </NavLink>
-          )}
-
-          <div className="sidebar-divider" />
-          <div className="sidebar-group-header">{tx('协作与管理', 'Sync & Collab')}</div>
-
-          <NavLink to="/team" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-            <NavIcon name="team" />
-            <span>{tx('团队资料', 'Team Library')}</span>
-          </NavLink>
-
-          {showGitHubBackup && (
-            <NavLink to="/sync-backup" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="backup" />
-              <span>{tx('GitHub 备份', 'GitHub Backup')}</span>
-            </NavLink>
-          )}
-
-          {systemSettingsEnabled && (
-            <NavLink to="/settings/security" className={({ isActive }) => isActive ? 'nav-item active' : 'nav-item'}>
-              <NavIcon name="settings" />
-              <span>{tx('系统设置', 'System Settings')}</span>
-            </NavLink>
-          )}
         </nav>
 
         <div className="sidebar-footer">
+          <details
+            className="sidebar-settings-menu"
+            open={moreMenuOpen}
+            onToggle={(event) => setMoreMenuOpen(event.currentTarget.open)}
+          >
+            <summary className={isMoreNavRoute ? 'nav-item nav-item-button group-active' : 'nav-item nav-item-button'}>
+              <NavIcon name="settings" />
+              <span>{tx('更多', 'More')}</span>
+              <CaretRight className="nav-group-caret" aria-hidden="true" />
+            </summary>
+            <div className="nav-submenu">
+              <span className="nav-submenu-label">{tx('工作空间', 'Workspace')}</span>
+              {localMode && <NavLink to="/project-docs" className={() => isContextIndexRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('项目资料', 'Project sources')}</NavLink>}
+              {localMode && <NavLink to="/devices" className={() => isDevicesRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('设备', 'Devices')}</NavLink>}
+              <NavLink to="/team" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('团队空间', 'Team workspace')}</NavLink>
+              {localMode && <NavLink to={importsHomePath} className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('导入', 'Import')}</NavLink>}
+
+              <span className="nav-submenu-label">{tx('数据与恢复', 'Data & recovery')}</span>
+              <NavLink to="/assets" className={() => isAssetsWorkspaceRoute ? 'nav-subitem active' : 'nav-subitem'}>{tx('资产管理', 'Asset management')}</NavLink>
+              {localMode && <NavLink to="/settings/profile#cloud-account" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('账号与云同步', 'Account & cloud sync')}</NavLink>}
+              {showGitHubBackup && <NavLink to="/sync-backup" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('备份与恢复', 'Backup & restore')}</NavLink>}
+
+              <span className="nav-submenu-label">{tx('高级', 'Advanced')}</span>
+              {localMode && <NavLink to="/codex-console" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>Codex Console</NavLink>}
+              <NavLink to="/cli" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('命令行工具', 'Command line')}</NavLink>
+              {systemSettingsEnabled && <NavLink to="/settings/security" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('系统与安全', 'System & security')}</NavLink>}
+              <NavLink to="/settings/developer-access" className={({ isActive }) => isActive ? 'nav-subitem active' : 'nav-subitem'}>{tx('Token 与 API', 'Tokens & API')}</NavLink>
+            </div>
+          </details>
           <LanguageToggle compact />
           <div className="sidebar-user-menu-wrap">
             <button
@@ -696,6 +697,16 @@ function App() {
                 <NavLink to="/settings/profile" role="menuitem" onClick={() => setUserMenuOpen(false)}>
                   {tx('个人资料', 'Profile')}
                 </NavLink>
+                {localMode && (
+                  <NavLink to="/settings/profile#cloud-account" role="menuitem" onClick={() => setUserMenuOpen(false)}>
+                    {tx('账号与云同步', 'Account & Cloud Sync')}
+                  </NavLink>
+                )}
+                {localMode && (
+                  <button type="button" role="menuitem" onClick={() => { setWorkspaceModalOpen(true); setUserMenuOpen(false); }}>
+                    {tx('切换空间', 'Switch Workspace')}
+                  </button>
+                )}
                 <button type="button" role="menuitem" onClick={() => { void handleLogout() }}>
                   {tx('退出', 'Sign out')}
                 </button>
@@ -709,7 +720,9 @@ function App() {
         <RouteErrorBoundary key={location.pathname} fallback={routeErrorFallback}>
         <Suspense fallback={routeFallback}>
           <Routes>
-            <Route path="/" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} />} />
+            <Route path="/" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="overview" />} />
+            <Route path="/library" element={<DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="library" />} />
+            <Route path="/devices" element={localMode ? <DashboardPage systemSettingsEnabled={systemSettingsEnabled} localMode={localMode} mode="devices" /> : <Navigate to="/" replace />} />
             <Route path="/plan" element={<Navigate to="/onboarding" replace />} />
             <Route path="/onboarding" element={<Navigate to="/setup/mcp" replace />} />
             <Route path="/onboarding/:platform" element={<LegacyOnboardingRedirect />} />
@@ -724,9 +737,11 @@ function App() {
             <Route path="/settings/developer-access" element={<DeveloperAccessPage />} />
             <Route path="/settings/security" element={systemSettingsEnabled ? <SystemSettingsPage /> : <Navigate to="/settings/profile" replace />} />
             <Route path="/settings/developer" element={<Navigate to="/settings/developer-access" replace />} />
+            <Route path="/assets" element={<AssetWorkspacePage />} />
             <Route path="/team" element={<TeamLibraryPage />} />
             <Route path="/cli" element={<CommandLineToolsPage />} />
             <Route path="/codex-console" element={localMode ? <CodexConsolePage /> : <Navigate to="/" replace />} />
+            <Route path="/project-docs" element={localMode ? <CodexConsolePage /> : <Navigate to="/" replace />} />
             <Route path="/mcp-hub" element={<McpHubPage />} />
             <Route path="/command-line-tools" element={<Navigate to="/cli" replace />} />
 
@@ -753,8 +768,9 @@ function App() {
               <Route path="files/*" element={<LegacyDataFilesRedirect />} />
               <Route path="projects" element={<ProjectsPage />} />
               <Route path="projects/:projectName" element={<ProjectsPage />} />
-              <Route path="conversations" element={<DataConversationsPage />} />
-              <Route path="conversations/*" element={<DataConversationsPage />} />
+              <Route path="conversations" element={<DataConversationsPage localMode={localMode} />} />
+              <Route path="conversations/recent" element={localMode ? <RecentConversationsPage /> : <Navigate to="/data/conversations" replace />} />
+              <Route path="conversations/*" element={<DataConversationsPage localMode={localMode} />} />
               <Route path="skills" element={<Navigate to="/skills" replace />} />
               <Route path="skills/:bundleKey" element={<Navigate to="/skills" replace />} />
               <Route path="memory" element={<Navigate to="/memory" replace />} />
@@ -788,6 +804,82 @@ function App() {
         </Suspense>
         </RouteErrorBoundary>
       </main>
+      {workspaceModalOpen && (
+        <div className="materials-modal-backdrop workspace-modal-backdrop" onClick={() => setWorkspaceModalOpen(false)}>
+          <div
+            className="materials-modal app-modal workspace-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="workspace-modal-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="app-modal-head">
+              <div>
+                <div className="app-modal-kicker">{tx('工作空间', 'Workspace')}</div>
+                <h3 id="workspace-modal-title">{tx('切换工作空间', 'Switch Workspace')}</h3>
+                <p>{tx('选择要在本地激活的团队或个人工作空间。切换后，团队资料和本机同步目标会跟着变化。', 'Select the team or personal workspace to activate locally. Team data and local sync targets follow the active workspace.')}</p>
+              </div>
+              <button className="modal-icon-btn" type="button" aria-label={tx('关闭', 'Close')} onClick={() => setWorkspaceModalOpen(false)}><X aria-hidden="true" /></button>
+            </div>
+            <div className="workspace-list" role="radiogroup" aria-label={tx('工作空间列表', 'Workspace list')}>
+              <label className={`workspace-item ${!selectedTeamID ? 'active' : ''}`}>
+                <span className="materials-tile-icon icon-folder workspace-icon personal-icon" aria-hidden="true" />
+                <span className="workspace-info">
+                  <span className="workspace-name">{tx('个人空间', 'Personal Workspace')}</span>
+                  <span className="workspace-role">{tx('默认空间', 'Default')}</span>
+                </span>
+                <span className="workspace-radio">
+                  <input
+                    type="radio"
+                    name="workspace-selector"
+                    checked={!selectedTeamID}
+                    onChange={() => setSelectedTeamID('')}
+                  />
+                </span>
+              </label>
+
+              {teams.map((t: any) => (
+                <label key={t.id} className={`workspace-item ${selectedTeamID === t.id ? 'active' : ''}`}>
+                  <span className="materials-tile-icon icon-stack workspace-icon team-icon" aria-hidden="true" />
+                  <span className="workspace-info">
+                    <span className="workspace-name">{t.name}</span>
+                    <span className="workspace-role">
+                      {t.role === 'owner' ? tx('所有者', 'Owner') :
+                       t.role === 'admin' ? tx('管理员', 'Admin') :
+                       t.role === 'member' ? tx('成员', 'Member') :
+                       tx('观察员', 'Viewer')}
+                    </span>
+                  </span>
+                  <span className="workspace-radio">
+                    <input
+                      type="radio"
+                      name="workspace-selector"
+                      checked={selectedTeamID === t.id}
+                      onChange={() => setSelectedTeamID(t.id)}
+                    />
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="modal-actions workspace-modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setWorkspaceModalOpen(false)}
+              >
+                {tx('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleConfirmWorkspaceSwitch}
+              >
+                {tx('确认切换', 'Switch')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

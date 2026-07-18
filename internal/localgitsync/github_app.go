@@ -483,7 +483,13 @@ func (s *Service) saveGitHubAppBackupRepo(ctx context.Context, userID uuid.UUID,
 	if err != nil {
 		return nil, err
 	}
-	return buildMirrorSettings(mirror, tokenConfigured, appConnected, s.configuredExecutionMode()), nil
+	return buildMirrorSettings(
+		mirror,
+		tokenConfigured,
+		appConnected,
+		s.configuredExecutionMode(),
+		sensitiveGitHistoryPaths(ctx, mirror.RootPath),
+	), nil
 }
 
 func (s *Service) testGitHubAppRepoAccess(ctx context.Context, userID uuid.UUID, remoteURL string) (*gitHubRepoAccessResult, error) {

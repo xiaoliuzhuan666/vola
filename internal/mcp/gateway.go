@@ -3,6 +3,8 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +12,12 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/agi-bar/vola/internal/models"
 	"github.com/agi-bar/vola/internal/services"
 	"github.com/google/uuid"
 )
@@ -24,12 +28,21 @@ type MCPServersConfig struct {
 }
 
 type ConfigMCPServer struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Enabled bool              `json:"enabled"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args"`
-	Env     map[string]string `json:"env"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Enabled     bool              `json:"enabled"`
+	Transport   string            `json:"transport,omitempty"`
+	Command     string            `json:"command,omitempty"`
+	Args        []string          `json:"args,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	EnvKeys     []string          `json:"env_keys,omitempty"`
+	EnvRefs     map[string]string `json:"env_refs,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Status      string            `json:"status,omitempty"`
+	Visibility  string            `json:"visibility,omitempty"`
+	Tags        []string          `json:"tags,omitempty"`
 }
 
 type ManagedServer struct {
@@ -50,8 +63,9 @@ type ManagedServer struct {
 }
 
 type MCPGateway struct {
-	fileTree *services.FileTreeService
-	ownerID  interface{} // 兼容 uuid.UUID
+	fileTree     *services.FileTreeService
+	vaultService *services.VaultService
+	ownerID      interface{} // 兼容 uuid.UUID
 
 	mu      sync.RWMutex
 	servers map[string]*ManagedServer
@@ -72,12 +86,21 @@ type jsonRPCResponse struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-func NewGateway(fileTree *services.FileTreeService, ownerID interface{}) *MCPGateway {
-	return &MCPGateway{
+func NewGateway(fileTree *services.FileTreeService, ownerID interface{}, vaultServices ...*services.VaultService) *MCPGateway {
+	gateway := &MCPGateway{
 		fileTree: fileTree,
 		ownerID:  ownerID,
 		servers:  make(map[string]*ManagedServer),
 	}
+	if len(vaultServices) > 0 {
+		gateway.vaultService = vaultServices[0]
+	}
+	return gateway
+}
+
+func (g *MCPGateway) Reload(ctx context.Context) error {
+	g.Stop()
+	return g.Start(ctx)
 }
 
 // Start 自动读取文件树中的配置并启动所有 enabled 的外部 MCP Server 进程
@@ -451,5 +474,54 @@ func (g *MCPGateway) loadConfig(ctx context.Context) (*MCPServersConfig, error) 
 	if err := json.Unmarshal([]byte(entry.Content), &cfg); err != nil {
 		return nil, err
 	}
+	g.hydrateDeviceCredentials(ctx, uid, &cfg)
 	return &cfg, nil
+}
+
+func (g *MCPGateway) hydrateDeviceCredentials(ctx context.Context, userID uuid.UUID, cfg *MCPServersConfig) {
+	for index := range cfg.Servers {
+		server := &cfg.Servers[index]
+		if server.Env == nil {
+			server.Env = map[string]string{}
+		}
+		ready := true
+		for key, scope := range server.EnvRefs {
+			if scope != mcpCredentialScope(server.ID, key) {
+				ready = false
+				break
+			}
+			if g.vaultService == nil {
+				ready = false
+				break
+			}
+			value, err := g.vaultService.Read(ctx, userID, scope, models.TrustLevelFull)
+			if err != nil {
+				ready = false
+				break
+			}
+			server.Env[key] = value
+		}
+		for _, key := range server.EnvKeys {
+			if strings.TrimSpace(server.Env[key]) == "" {
+				ready = false
+				break
+			}
+		}
+		for _, value := range append([]string{server.Command}, server.Args...) {
+			if strings.Contains(value, "${VOLA_MCP_") {
+				ready = false
+				break
+			}
+		}
+		server.EnvRefs = nil
+		if !ready {
+			server.Enabled = false
+			slog.Warn("Managed MCP Server disabled because this device is missing a credential or path binding", "id", server.ID)
+		}
+	}
+}
+
+func mcpCredentialScope(serverID, key string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(serverID) + "\x00" + strings.TrimSpace(key)))
+	return "mcp-" + hex.EncodeToString(sum[:20])
 }

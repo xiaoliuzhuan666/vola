@@ -14,6 +14,11 @@ import (
 	"github.com/google/uuid"
 )
 
+type conditionalBundleImportRequest struct {
+	ExpectedRevision string        `json:"expected_revision"`
+	Bundle           models.Bundle `json:"bundle"`
+}
+
 func (s *Server) handleAgentImportBundle(w http.ResponseWriter, r *http.Request) {
 	if !s.agentCheckAuth(w, r, models.TrustLevelWork, models.ScopeWriteBundle) {
 		return
@@ -29,6 +34,8 @@ func (s *Server) handleAgentImportBundle(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
 		return
 	}
+	s.bundleConditionalImportMu.Lock()
+	defer s.bundleConditionalImportMu.Unlock()
 
 	var (
 		result *models.BundleImportResult
@@ -44,6 +51,44 @@ func (s *Server) handleAgentImportBundle(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	respondOKWithLocalGitSync(w, result, s.syncLocalGitMirror(r.Context(), userID))
+}
+
+func (s *Server) handleAgentConditionalImportBundle(w http.ResponseWriter, r *http.Request) {
+	if !s.agentCheckAuth(w, r, models.TrustLevelWork, models.ScopeWriteBundle) {
+		return
+	}
+	if s.SyncService == nil || s.ExportService == nil {
+		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "sync and export services are required for conditional import")
+		return
+	}
+	var req conditionalBundleImportRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ExpectedRevision) == "" {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, "expected_revision and bundle are required")
+		return
+	}
+	userID, _ := userIDFromCtx(r.Context())
+	s.bundleConditionalImportMu.Lock()
+	defer s.bundleConditionalImportMu.Unlock()
+	current, err := s.SyncService.ExportBundleJSON(r.Context(), userID, models.BundleFilters{})
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	currentRevision, err := localCloudSyncContentFingerprint(current)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	if currentRevision != strings.TrimSpace(req.ExpectedRevision) {
+		respondError(w, http.StatusConflict, ErrCodeConflict, "cloud bundle changed after background check")
+		return
+	}
+	result, err := s.SyncService.ImportBundleJSON(r.Context(), userID, req.Bundle)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error())
+		return
+	}
 	respondOKWithLocalGitSync(w, result, s.syncLocalGitMirror(r.Context(), userID))
 }
 
@@ -80,6 +125,8 @@ func (s *Server) handleAgentExportBundle(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusInternalServerError, ErrCodeInternal, "sync service not configured")
 		return
 	}
+	s.bundleConditionalImportMu.Lock()
+	defer s.bundleConditionalImportMu.Unlock()
 
 	userID, _ := userIDFromCtx(r.Context())
 	filters := parseBundleFilters(r)
@@ -117,6 +164,9 @@ func (s *Server) handleAgentExportBundle(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		respondInternalError(w, err)
 		return
+	}
+	if revision, revisionErr := localCloudSyncContentFingerprint(bundle); revisionErr == nil {
+		w.Header().Set("X-Vola-Bundle-Revision", revision)
 	}
 
 	respondOK(w, bundle)

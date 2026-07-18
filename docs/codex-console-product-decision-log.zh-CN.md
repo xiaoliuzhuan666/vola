@@ -136,7 +136,7 @@ Hook 规则：
 
 - 记忆目标类型：people、skill candidate。
 - 自定义合并编辑器：让用户手动编辑最终内容。
-- SQLite FTS 搜索：先做关键词搜索，再考虑 embedding。
+- SQLite FTS 搜索：继续关键词搜索、来源引用和有限片段读取；embedding 与复杂语义搜索自 2026-07-13 起暂停。
 - 记忆来源时间线：展示来自哪个 thread、Chronicle 文件或导入动作。
 
 ### 来自执行型 Agent dashboard

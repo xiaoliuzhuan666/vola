@@ -38,6 +38,7 @@ type SyncProfile struct {
 	UpdatedAt    string   `json:"updated_at,omitempty"`
 	Source       string   `json:"source,omitempty"`
 	AuthMode     string   `json:"auth_mode,omitempty"`
+	ActiveTeamID string   `json:"active_team_id,omitempty"`
 }
 
 type LocalConnection struct {
@@ -63,6 +64,9 @@ type LocalConfig struct {
 	SQLitePath     string                     `json:"sqlite_path,omitempty"`
 	DatabaseURL    string                     `json:"database_url,omitempty"`
 	GitMirrorPath  string                     `json:"git_mirror_path,omitempty"`
+	DeviceID       string                     `json:"device_id,omitempty"`
+	DeviceName     string                     `json:"device_name,omitempty"`
+	CloudSync      LocalCloudSyncConfig       `json:"cloud_sync,omitempty"`
 	JWTSecret      string                     `json:"jwt_secret,omitempty"`
 	VaultMasterKey string                     `json:"vault_master_key,omitempty"`
 	PublicBaseURL  string                     `json:"public_base_url,omitempty"`
@@ -70,6 +74,33 @@ type LocalConfig struct {
 	OwnerTokenID   string                     `json:"owner_token_id,omitempty"`
 	OwnerExpiresAt string                     `json:"owner_expires_at,omitempty"`
 	Connections    map[string]LocalConnection `json:"connections,omitempty"`
+}
+
+type LocalCloudSyncSummary struct {
+	Create   int `json:"create,omitempty"`
+	Update   int `json:"update,omitempty"`
+	Delete   int `json:"delete,omitempty"`
+	Skip     int `json:"skip,omitempty"`
+	Conflict int `json:"conflict,omitempty"`
+}
+
+type LocalCloudSyncConfig struct {
+	Enabled             bool                  `json:"enabled,omitempty"`
+	AutoPush            bool                  `json:"auto_push,omitempty"`
+	IntervalMinutes     int                   `json:"interval_minutes,omitempty"`
+	State               string                `json:"state,omitempty"`
+	Direction           string                `json:"direction,omitempty"`
+	BaselineFingerprint string                `json:"baseline_fingerprint,omitempty"`
+	LocalFingerprint    string                `json:"local_fingerprint,omitempty"`
+	CloudFingerprint    string                `json:"cloud_fingerprint,omitempty"`
+	LastCheckedAt       string                `json:"last_checked_at,omitempty"`
+	LastAutoPushAt      string                `json:"last_auto_push_at,omitempty"`
+	NextCheckAt         string                `json:"next_check_at,omitempty"`
+	LastError           string                `json:"last_error,omitempty"`
+	ConsecutiveFailures int                   `json:"consecutive_failures,omitempty"`
+	PendingFingerprint  string                `json:"pending_fingerprint,omitempty"`
+	PendingSummary      LocalCloudSyncSummary `json:"pending_summary,omitempty"`
+	LocalOnlySkipped    int                   `json:"local_only_skipped,omitempty"`
 }
 
 type CLIConfig struct {
@@ -193,7 +224,7 @@ func LoadConfig(path string) (string, *CLIConfig, error) {
 		},
 	}
 	data, err := readFileWithLegacyFallback(path, legacyPath)
-	
+
 	var unmarshalErr error
 	if err == nil {
 		unmarshalErr = json.Unmarshal(data, cfg)
@@ -247,7 +278,7 @@ func LoadRawConfig(path string) (string, string, error) {
 		legacyPath = legacyDarwinConfigPath()
 	}
 	data, err := readFileWithLegacyFallback(path, legacyPath)
-	
+
 	var checkErr error
 	if err == nil {
 		var dummy map[string]any

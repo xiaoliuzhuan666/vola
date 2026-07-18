@@ -1,496 +1,1387 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { api, type ConnectionResponse, type DashboardStats, type FileNode, type OAuthGrantResponse } from '../api'
-import DashboardFileBrowser from '../components/DashboardFileBrowser'
-import AgentAuditStream from '../components/AgentAuditStream'
+import { useNavigate } from 'react-router-dom'
+import {
+  ArrowRight,
+  ArrowsClockwise,
+  Brain,
+  CheckCircle,
+  Cloud,
+  Copy,
+  Cube,
+  DesktopTower,
+  DownloadSimple,
+  FileText,
+  FolderOpen,
+  HardDrives,
+  Key,
+  MagnifyingGlass,
+  Path,
+  PlugsConnected,
+  Plus,
+  ShieldCheck,
+  Stack,
+  UploadSimple,
+  WarningCircle,
+  X,
+} from '@phosphor-icons/react'
+import {
+  api,
+  isTauri,
+  type FileNode,
+  type LocalCloudBackgroundStatus,
+  type LocalCloudPullPreviewResponse,
+  type LocalCloudStatus,
+  type LocalDeviceLedgerResponse,
+  type LocalDeviceRecord,
+  type LocalDocumentReadStatusResponse,
+  type LocalMCPServersConfig,
+  type LocalSkillSyncResponse,
+} from '../api'
 import { useI18n } from '../i18n'
+
+type DashboardMode = 'overview' | 'library' | 'devices'
+type AssetType = 'document' | 'skill' | 'mcp' | 'memory'
+type SyncScope = 'local_only' | 'personal_devices' | 'team'
 
 interface DashboardPageProps {
   systemSettingsEnabled?: boolean
   localMode?: boolean
+  mode?: DashboardMode
 }
 
-const emptyStats: DashboardStats = {
-  connections: 0,
-  files: 0,
-  projects: 0,
-  conversations: 0,
-  skills: 0,
-  memory: 0,
-  profile: 0,
-  weekly_activity: [],
-  pending: [],
+interface MCPRuntimeServer {
+  id: string
+  name?: string
+  enabled?: boolean
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  env_keys?: string[]
+  credential_keys?: string[]
+  required_bindings?: string[]
+  ready_on_device?: boolean
 }
 
-function normalizePlatform(value?: string) {
-  return `${value || ''}`.trim().toLowerCase().replace(/[\s_]+/g, '-')
+interface LedgerAsset {
+  id: string
+  name: string
+  type: AssetType
+  path: string
+  hubPath?: string
+  originalPath?: string
+  source: string
+  scope: SyncScope
+  currentStatus: 'ready' | 'hub' | 'pending' | 'warning' | 'conflict'
+  currentLabel: string
+  otherLabel: string
+  updatedAt?: string
+  metadata: Record<string, any>
+  content?: string
+  mimeType?: string
+  detail?: string
+  envKeys?: string[]
+  pathBindings?: string[]
 }
 
-function hasConnectedPlatform(connections: ConnectionResponse[], grants: OAuthGrantResponse[], aliases: string[]) {
-  const normalizedAliases = aliases.map(normalizePlatform)
-  const manual = connections.some((connection) => {
-    const platform = normalizePlatform(connection.platform || connection.name)
-    const name = normalizePlatform(connection.name)
-    return normalizedAliases.includes(platform) || normalizedAliases.includes(name)
+interface DeviceAssetReceipt {
+  asset_id: string
+  asset_type: 'document' | 'skill' | 'mcp'
+  checksum: string
+  availability: 'portable_copy' | 'hub_bundle' | 'portable_definition'
+}
+
+interface DeviceAssetManifest {
+  version: string
+  device_id: string
+  device_name: string
+  generated_at: string
+  assets: DeviceAssetReceipt[]
+}
+
+interface DeviceReceiptSummary {
+  total: number
+  matching: number
+  different: number
+  expectedChecksum: string
+}
+
+const POLICY_PATH = '/projects/private-doc-library/.vola/asset-policies.json'
+const PORTABLE_MCP_PATH = '/projects/private-doc-library/.vola/mcp/servers.json'
+const RUNTIME_MCP_PATH = '/settings/mcp-servers.json'
+const DEVICE_ASSET_MANIFEST_PREFIX = '/projects/private-doc-library/.vola/device-assets/'
+
+const typeOrder: Record<AssetType, number> = { document: 0, skill: 1, mcp: 2, memory: 3 }
+const statusOrder: Record<LedgerAsset['currentStatus'], number> = { conflict: 0, warning: 1, pending: 2, hub: 3, ready: 4 }
+
+function safeJSON<T>(content?: string): T | null {
+  if (!content) return null
+  try {
+    return JSON.parse(content) as T
+  } catch {
+    return null
+  }
+}
+
+function fileName(path: string) {
+  return path.split('/').filter(Boolean).pop() || path
+}
+
+function documentReadPath(asset: LedgerAsset, status?: LocalDocumentReadStatusResponse | null) {
+  if (status?.mode === 'prefer_original' && status.original_exists && status.original_path) return status.original_path
+  return status?.hub_path || asset.hubPath || asset.path
+}
+
+function documentReadMode(status: LocalDocumentReadStatusResponse | null | undefined, tx: (zh: string, en: string) => string) {
+  if (status?.mode === 'prefer_original') return tx('原文', 'original')
+  if (status?.mode === 'hub_fallback') return tx('Hub 副本（原路径不可用）', 'Hub copy (original unavailable)')
+  return tx('Hub 副本', 'Hub copy')
+}
+
+function skillNameFromPath(path: string) {
+  const parts = path.split('/').filter(Boolean)
+  return parts[0] === 'skills' ? parts[1] || '' : ''
+}
+
+function scopeFrom(value: unknown, fallback: SyncScope = 'personal_devices'): SyncScope {
+  if (value === 'local_only' || value === 'personal_devices' || value === 'team') return value
+  if (value === 'hub_cloud') return 'personal_devices'
+  return fallback
+}
+
+function typeLabel(type: AssetType, tx: (zh: string, en: string) => string) {
+  if (type === 'document') return tx('文档', 'Document')
+  if (type === 'skill') return 'Skill'
+  if (type === 'mcp') return 'MCP'
+  return 'Memory'
+}
+
+function scopeLabel(scope: SyncScope, tx: (zh: string, en: string) => string) {
+  if (scope === 'local_only') return tx('仅本机', 'This device')
+  if (scope === 'team') return tx('团队共享', 'Team')
+  return tx('我的设备', 'My devices')
+}
+
+function formatTime(value: string | undefined, locale: string, tx: (zh: string, en: string) => string) {
+  if (!value) return tx('尚未同步', 'Not synced')
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
   })
-  const oauth = grants.some((grant) => {
-    const values = [
-      grant.app?.name,
-      grant.app?.client_id,
-      ...(grant.app?.redirect_uris || []),
-    ].map(normalizePlatform)
-    return values.some((value) => normalizedAliases.includes(value))
-  })
-  return manual || oauth
 }
 
-const brandPaths = {
-  claude: 'm4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z',
-  openai: 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z',
-  cursor: 'M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23',
-  windsurf: 'M23.55 5.067c-1.2038-.002-2.1806.973-2.1806 2.1765v4.8676c0 .972-.8035 1.7594-1.7597 1.7594-.568 0-1.1352-.286-1.4718-.7659l-4.9713-7.1003c-.4125-.5896-1.0837-.941-1.8103-.941-1.1334 0-2.1533.9635-2.1533 2.153v4.8957c0 .972-.7969 1.7594-1.7596 1.7594-.57 0-1.1363-.286-1.4728-.7658L.4076 5.1598C.2822 4.9798 0 5.0688 0 5.2882v4.2452c0 .2147.0656.4228.1884.599l5.4748 7.8183c.3234.462.8006.8052 1.3509.9298 1.3771.313 2.6446-.747 2.6446-2.0977v-4.893c0-.972.7875-1.7593 1.7596-1.7593h.003a1.798 1.798 0 0 1 1.4718.7658l4.9723 7.0994c.4135.5905 1.05.941 1.8093.941 1.1587 0 2.1515-.9645 2.1515-2.153v-4.8948c0-.972.7875-1.7594 1.7596-1.7594h.194a.22.22 0 0 0 .2204-.2202v-4.622a.22.22 0 0 0-.2203-.2203Z',
-  gemini: 'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81',
-  trae: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6H8V9h8v2h-3v6z',
-  codebuddy: 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z',
-  workbuddy: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
+function platformLabel(platform?: string) {
+  if (platform === 'darwin') return 'macOS'
+  if (platform === 'windows') return 'Windows'
+  if (platform === 'linux') return 'Linux'
+  return platform || 'Desktop'
 }
 
-function PlatformIcon({ id }: { id: string }) {
-  if (id === 'browser') {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-        <path d="M7.2 3.5h3.2c.5 0 .9.4.9.9v1.1c0 .7.6 1.3 1.3 1.3s1.3-.6 1.3-1.3V4.4c0-.5.4-.9.9-.9h2c1 0 1.8.8 1.8 1.8v4.1h-1.1c-1 0-1.9.8-1.9 1.9s.8 1.9 1.9 1.9h1.1v5.5c0 1-.8 1.8-1.8 1.8H5.3c-1 0-1.8-.8-1.8-1.8v-5.5h1.2c1 0 1.9-.8 1.9-1.9s-.8-1.9-1.9-1.9H3.5V5.3c0-1 .8-1.8 1.8-1.8h1.9Z" />
-      </svg>
-    )
+function backgroundSyncStateLabel(status: LocalCloudBackgroundStatus | null, tx: (zh: string, en: string) => string) {
+  if (!status?.enabled) return tx('未开启', 'Off')
+  switch (status.state) {
+    case 'checking': return tx('正在检查', 'Checking')
+    case 'current': return tx('没有待恢复变化', 'No pending changes')
+    case 'changes_available': return tx('有差异待确认', 'Differences need review')
+    case 'error': return tx('检查失败', 'Check failed')
+    default: return tx('等待检查', 'Waiting')
   }
-  if (id === 'mcp') {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-        <path fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M7 7h10M7 17h10M8 8l8 8M16 8l-8 8" />
-        <circle cx="6" cy="6" r="3" />
-        <circle cx="18" cy="6" r="3" />
-        <circle cx="6" cy="18" r="3" />
-        <circle cx="18" cy="18" r="3" />
-      </svg>
-    )
-  }
-  if (id === 'claude-code' || id === 'codex') {
-    return (
-      <svg viewBox="0 0 56 24" aria-hidden="true" focusable="false">
-        <rect x="1.5" y="5" width="15" height="14" rx="3" fill="none" stroke="currentColor" strokeWidth="2" />
-        <path d="M5.2 10.2 8 12l-2.8 1.8M9.6 15h3.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-        <path className={id === 'claude-code' ? 'icon-claude' : 'icon-openai'} d={id === 'claude-code' ? brandPaths.claude : brandPaths.openai} transform="translate(28 3.5) scale(.72)" />
-      </svg>
-    )
-  }
-  if (id === 'api') {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-        <path fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" d="M8 7 3 12l5 5M16 7l5 5-5 5" />
-        <path fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" d="m14 4-4 16" />
-      </svg>
-    )
-  }
-  const path = id === 'chatgpt'
-    ? brandPaths.openai
-    : id === 'gemini'
-      ? brandPaths.gemini
-      : brandPaths[id as keyof typeof brandPaths]
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <path d={path} />
-    </svg>
-  )
 }
 
-function formatBytes(value: number) {
-  if (!Number.isFinite(value) || value <= 0) return '0 B'
-  if (value < 1024) return `${value} B`
-  const kib = value / 1024
-  if (kib < 1024) return `${kib.toFixed(kib >= 10 ? 0 : 1)} KiB`
-  const mib = kib / 1024
-  if (mib < 1024) return `${mib.toFixed(mib >= 10 ? 0 : 1)} MiB`
-  const gib = mib / 1024
-  return `${gib.toFixed(gib >= 10 ? 0 : 1)} GiB`
+function backgroundSyncDirectionLabel(status: LocalCloudBackgroundStatus | null, tx: (zh: string, en: string) => string) {
+  switch (status?.direction) {
+    case 'local_changed': return tx('只有本机变化，可以上传到 Hub', 'Only this device changed; upload is safe')
+    case 'cloud_changed': return tx('只有 Hub 变化，请预览后获取', 'Only the Hub changed; preview before downloading')
+    case 'both_changed': return tx('本机与 Hub 都有变化，需要人工选择', 'Both sides changed; manual choice is required')
+    case 'unclassified': return tx('首次发现差异，需要先人工同步一次建立基线', 'First difference detected; sync manually once to establish a baseline')
+    default: return ''
+  }
 }
 
-function entrySize(entry: FileNode) {
-  if (entry.is_dir) return 0
-  return Math.max(0, Number(entry.size || entry.content?.length || 0))
+function AssetIcon({ type }: { type: AssetType }) {
+  if (type === 'skill') return <Cube weight="duotone" />
+  if (type === 'mcp') return <PlugsConnected weight="duotone" />
+  if (type === 'memory') return <Brain weight="duotone" />
+  return <FileText weight="duotone" />
 }
 
-function latestTimestamp(entries: FileNode[]) {
-  let latest = 0
+function StatusDot({ status }: { status: LedgerAsset['currentStatus'] }) {
+  return <span className={`ledger-status-dot is-${status}`} aria-hidden="true" />
+}
+
+function buildSkillStatus(sync: LocalSkillSyncResponse | null) {
+  const result = new Map<string, { status: LedgerAsset['currentStatus']; label: string }>()
+  for (const agent of sync?.agents || []) {
+    for (const change of agent.changes || []) {
+      const skill = skillNameFromPath(change.skill_path || '')
+      if (!skill) continue
+      const current = result.get(skill)
+      if (change.action === 'conflict') result.set(skill, { status: 'conflict', label: 'Conflict' })
+      else if (!current || current.status !== 'conflict') {
+        if (change.action === 'add' || change.action === 'update') result.set(skill, { status: 'pending', label: agent.name })
+        else if (change.action === 'unchanged' && !current) result.set(skill, { status: 'ready', label: agent.name })
+      }
+    }
+  }
+  return result
+}
+
+function mcpServerNeedsDeviceSetup(server: MCPRuntimeServer) {
+  const envKeys = server.env_keys || Object.keys(server.env || {})
+  const credentialKeys = new Set(server.credential_keys || [])
+  const missingCredential = envKeys.some((key) => !credentialKeys.has(key) && !String(server.env?.[key] || '').trim())
+  const hasPortablePath = [server.command, ...(server.args || [])]
+    .some((value) => /\$\{VOLA_MCP_[A-Z0-9_]+\}/.test(String(value || '')))
+  return server.ready_on_device === false || missingCredential || hasPortablePath
+}
+
+function otherDeviceAvailabilityLabel(
+  scope: SyncScope,
+  cloud: LocalCloudStatus | null,
+  otherDevices: number,
+  receipts: DeviceReceiptSummary,
+  assetType: AssetType,
+  tx: (zh: string, en: string) => string,
+) {
+  if (scope === 'local_only') return tx('不跨设备', 'Not synced')
+  if (scope === 'team') return tx('由团队空间分发', 'Distributed by team')
+  if (receipts.matching > 0) {
+    return assetType === 'mcp'
+      ? tx(`${receipts.matching} 台定义一致`, `${receipts.matching} devices have the same definition`)
+      : tx(`${receipts.matching} 台版本一致`, `${receipts.matching} devices have the same version`)
+  }
+  if (receipts.different > 0) {
+    return assetType === 'mcp'
+      ? tx(`${receipts.different} 台定义不同`, `${receipts.different} devices have a different definition`)
+      : tx(`${receipts.different} 台版本待更新`, `${receipts.different} devices need an update`)
+  }
+  if (receipts.total > 0) {
+    return tx(`${receipts.total} 台有历史回执`, `${receipts.total} devices have historical receipts`)
+  }
+  if (!cloud?.connected) return tx('未连接 Hub', 'Hub offline')
+  if (otherDevices > 0) return tx(`可供 ${otherDevices} 台设备获取`, `Ready for ${otherDevices} devices to fetch`)
+  return tx('Hub 可恢复', 'Recoverable from Hub')
+}
+
+function readDeviceAssetManifests(entries: FileNode[]) {
+  const manifests: DeviceAssetManifest[] = []
   for (const entry of entries) {
-    const value = new Date(entry.updated_at || entry.created_at || 0).getTime()
-    if (Number.isFinite(value) && value > latest) latest = value
+    if (entry.is_dir || entry.deleted_at || !entry.path.startsWith(DEVICE_ASSET_MANIFEST_PREFIX)) continue
+    const manifest = safeJSON<DeviceAssetManifest>(entry.content)
+    if (!manifest?.device_id || !Array.isArray(manifest.assets)) continue
+    manifests.push(manifest)
   }
-  return latest
+  return manifests
 }
 
-export default function DashboardPage({ localMode = false }: DashboardPageProps) {
+function deviceReceiptSummary(assetID: string, expectedChecksum: string, currentDeviceID: string, manifests: DeviceAssetManifest[]): DeviceReceiptSummary {
+  const receipts = manifests
+    .filter((manifest) => manifest.device_id !== currentDeviceID)
+    .flatMap((manifest) => manifest.assets.filter((asset) => asset.asset_id === assetID).map((asset) => ({ ...asset, deviceID: manifest.device_id })))
+  const unique = new Map(receipts.map((receipt) => [receipt.deviceID, receipt]))
+  const values = [...unique.values()]
+  const expected = expectedChecksum.trim()
+  return {
+    total: values.length,
+    matching: expected ? values.filter((receipt) => receipt.checksum === expected).length : 0,
+    different: expected ? values.filter((receipt) => receipt.checksum !== expected).length : 0,
+    expectedChecksum: expected,
+  }
+}
+
+function buildLedgerAssets(
+  entries: FileNode[],
+  policies: Record<string, SyncScope>,
+  devices: LocalDeviceLedgerResponse | null,
+  cloud: LocalCloudStatus | null,
+  skillSync: LocalSkillSyncResponse | null,
+  runtimeMCPConfig: LocalMCPServersConfig | null,
+  manifests: DeviceAssetManifest[],
+  tx: (zh: string, en: string) => string,
+) {
+  const assets: LedgerAsset[] = []
+  const otherDevices = Math.max(0, (devices?.devices || []).filter((device) => !device.current).length)
+  const currentDeviceID = devices?.current_device_id || ''
+  const currentManifest = manifests.find((manifest) => manifest.device_id === currentDeviceID)
+  const currentReceiptChecksum = (assetID: string) => currentManifest?.assets.find((receipt) => receipt.asset_id === assetID)?.checksum || ''
+  const skillStatus = buildSkillStatus(skillSync)
+
+  for (const entry of entries) {
+    if (entry.is_dir || entry.deleted_at) continue
+    const path = entry.path
+    if (!path.startsWith('/projects/private-doc-library/')) continue
+    if (path.includes('/.vola/devices/') || path.startsWith(DEVICE_ASSET_MANIFEST_PREFIX) || path === POLICY_PATH || path === PORTABLE_MCP_PATH) continue
+    const metadata = entry.metadata || {}
+    const id = `document:${path}`
+    const originalPath = String(metadata.original_path || metadata.source_path || '')
+    const scope = policies[id] || scopeFrom(metadata.sync_scope || metadata.sync_channel)
+    const receiptSummary = deviceReceiptSummary(id, String(metadata.checksum || currentReceiptChecksum(id)), currentDeviceID, manifests)
+    assets.push({
+      id,
+      name: String(metadata.title || fileName(path)),
+      type: 'document',
+      path,
+      hubPath: path,
+      originalPath: originalPath || undefined,
+      source: originalPath ? tx('本机项目', 'Local project') : tx('Vola 文档库', 'Vola library'),
+      scope,
+      currentStatus: originalPath ? 'ready' : 'hub',
+      currentLabel: originalPath ? tx('原文优先', 'Original preferred') : tx('Hub 副本', 'Hub copy'),
+      otherLabel: otherDeviceAvailabilityLabel(scope, cloud, otherDevices, receiptSummary, 'document', tx),
+      updatedAt: entry.updated_at,
+      metadata,
+      content: entry.content,
+      mimeType: entry.mime_type,
+    })
+  }
+
+  const skills = new Map<string, FileNode>()
+  for (const entry of entries) {
+    if (entry.is_dir || entry.deleted_at || !entry.path.startsWith('/skills/')) continue
+    const name = skillNameFromPath(entry.path)
+    if (!name || name === '_candidates') continue
+    const preferred = skills.get(name)
+    if (!preferred || entry.path.endsWith('/SKILL.md')) skills.set(name, entry)
+  }
+  for (const [name, entry] of skills) {
+    const id = `skill:/skills/${name}`
+    const syncState = skillStatus.get(name)
+    const status = syncState?.status || 'hub'
+    const scope = policies[id] || 'personal_devices'
+    const receiptSummary = deviceReceiptSummary(id, currentReceiptChecksum(id), currentDeviceID, manifests)
+    assets.push({
+      id,
+      name,
+      type: 'skill',
+      path: `/skills/${name}`,
+      hubPath: `/skills/${name}`,
+      source: tx('个人 Skill', 'Personal Skill'),
+      scope,
+      currentStatus: status,
+      currentLabel: status === 'ready'
+        ? tx('已安装', 'Installed')
+        : status === 'conflict'
+          ? tx('目录冲突', 'Folder conflict')
+          : status === 'pending'
+            ? tx('待更新', 'Install pending')
+            : tx('Hub 可用', 'Hub ready'),
+      otherLabel: otherDeviceAvailabilityLabel(scope, cloud, otherDevices, receiptSummary, 'skill', tx),
+      updatedAt: entry.updated_at,
+      metadata: entry.metadata || {},
+      content: entry.content,
+      mimeType: entry.mime_type,
+      detail: syncState?.label,
+    })
+  }
+
+  const runtimeEntry = entries.find((entry) => entry.path === RUNTIME_MCP_PATH && !entry.is_dir)
+  const portableEntry = entries.find((entry) => entry.path === PORTABLE_MCP_PATH && !entry.is_dir)
+  const runtimeServers = runtimeMCPConfig?.servers || safeJSON<{ servers?: MCPRuntimeServer[] }>(runtimeEntry?.content)?.servers || []
+  const portableServers = safeJSON<{ servers?: MCPRuntimeServer[] }>(portableEntry?.content)?.servers || []
+  const serverMap = new Map<string, { server: MCPRuntimeServer; local: boolean }>()
+  for (const server of portableServers) serverMap.set(server.id, { server, local: false })
+  for (const server of runtimeServers) serverMap.set(server.id, { server, local: true })
+  for (const [serverID, value] of serverMap) {
+    const server = value.server
+    const envKeys = server.env_keys || Object.keys(server.env || {})
+    const id = `mcp:${serverID}`
+    const needsSetup = !value.local || mcpServerNeedsDeviceSetup(server)
+    const scope = policies[id] || 'personal_devices'
+    const receiptSummary = deviceReceiptSummary(id, currentReceiptChecksum(id), currentDeviceID, manifests)
+    const needsPerDeviceSetup = envKeys.length > 0 || (server.required_bindings || []).length > 0
+    const mcpOtherLabel = scope === 'local_only' || receiptSummary.total > 0 || !needsPerDeviceSetup
+      ? otherDeviceAvailabilityLabel(scope, cloud, otherDevices, receiptSummary, 'mcp', tx)
+      : tx('需逐台配置', 'Configure per device')
+    assets.push({
+      id,
+      name: server.name || serverID,
+      type: 'mcp',
+      path: RUNTIME_MCP_PATH,
+      hubPath: PORTABLE_MCP_PATH,
+      source: value.local ? tx('当前设备配置', 'Device config') : tx('Hub 定义', 'Hub definition'),
+      scope,
+      currentStatus: needsSetup ? 'warning' : 'ready',
+      currentLabel: needsSetup ? tx('等待路径或凭证', 'Needs setup') : tx('本机已配置', 'Configured'),
+      otherLabel: mcpOtherLabel,
+      updatedAt: value.local ? runtimeEntry?.updated_at : portableEntry?.updated_at,
+      metadata: { secret_policy: 'device_local' },
+      detail: server.command,
+      envKeys,
+      pathBindings: server.required_bindings || [],
+    })
+  }
+
+  for (const entry of entries) {
+    if (entry.is_dir || entry.deleted_at) continue
+    if (!entry.path.startsWith('/memory/') && !entry.path.startsWith('/prompts/') && !entry.path.startsWith('/playbooks/')) continue
+    const id = `memory:${entry.path}`
+    const scope: SyncScope = 'personal_devices'
+    assets.push({
+      id,
+      name: fileName(entry.path),
+      type: 'memory',
+      path: entry.path,
+      hubPath: entry.path,
+      source: tx('Vola Hub', 'Vola Hub'),
+      scope,
+      currentStatus: 'hub',
+      currentLabel: tx('Hub 可用', 'Hub ready'),
+      otherLabel: otherDeviceAvailabilityLabel(scope, cloud, otherDevices, { total: 0, matching: 0, different: 0, expectedChecksum: '' }, 'memory', tx),
+      updatedAt: entry.updated_at,
+      metadata: entry.metadata || {},
+      content: entry.content,
+      mimeType: entry.mime_type,
+    })
+  }
+
+  return assets.sort((a, b) => {
+    const statusDiff = statusOrder[a.currentStatus] - statusOrder[b.currentStatus]
+    if (statusDiff !== 0) return statusDiff
+    const typeDiff = typeOrder[a.type] - typeOrder[b.type]
+    return typeDiff !== 0 ? typeDiff : a.name.localeCompare(b.name)
+  })
+}
+
+export default function DashboardPage({ localMode = false, mode = 'overview' }: DashboardPageProps) {
   const { locale, tx } = useI18n()
-  const [stats, setStats] = useState<DashboardStats>(emptyStats)
-  const [connections, setConnections] = useState<ConnectionResponse[]>([])
-  const [grants, setGrants] = useState<OAuthGrantResponse[]>([])
-  const [treeEntries, setTreeEntries] = useState<FileNode[]>([])
+  const navigate = useNavigate()
+  const [entries, setEntries] = useState<FileNode[]>([])
+  const [cloud, setCloud] = useState<LocalCloudStatus | null>(null)
+  const [backgroundSync, setBackgroundSync] = useState<LocalCloudBackgroundStatus | null>(null)
+  const [devices, setDevices] = useState<LocalDeviceLedgerResponse | null>(null)
+  const [skillSync, setSkillSync] = useState<LocalSkillSyncResponse | null>(null)
+  const [runtimeMCPConfig, setRuntimeMCPConfig] = useState<LocalMCPServersConfig | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [teamNotifications, setTeamNotifications] = useState<any[]>([])
-  const [mcpHealth, setMcpHealth] = useState<Record<string, { status: 'online' | 'offline'; latency_ms: number }>>({})
+  const [query, setQuery] = useState('')
+  const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all')
+  const [selectedID, setSelectedID] = useState('')
+  const [contextAssetIDs, setContextAssetIDs] = useState<string[]>([])
+  const [contextOpen, setContextOpen] = useState(false)
+  const [contextQuestion, setContextQuestion] = useState('')
+  const [contextReadStatuses, setContextReadStatuses] = useState<Record<string, LocalDocumentReadStatusResponse>>({})
+  const [contextLoading, setContextLoading] = useState(false)
+  const [selectedDeviceID, setSelectedDeviceID] = useState('')
+  const [readStatus, setReadStatus] = useState<LocalDocumentReadStatusResponse | null>(null)
+  const [syncOpen, setSyncOpen] = useState(false)
+  const [addOpen, setAddOpen] = useState(false)
+  const [addScope, setAddScope] = useState<SyncScope>('personal_devices')
+  const [addKind, setAddKind] = useState<'' | 'document' | 'skill' | 'mcp'>('')
+  const [syncBusy, setSyncBusy] = useState<'push' | 'pull' | ''>('')
+  const [backgroundBusy, setBackgroundBusy] = useState(false)
+  const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null)
+  const [launchAtLoginBusy, setLaunchAtLoginBusy] = useState(false)
+  const [pullPreview, setPullPreview] = useState<LocalCloudPullPreviewResponse | null>(null)
+  const [message, setMessage] = useState('')
+  const [renameValue, setRenameValue] = useState('')
 
-  const loadOverview = async () => {
+  const load = async () => {
     setError('')
-    const [statsResult, connectionsResult, grantsResult, treeResult, notificationsResult, healthResult] = await Promise.allSettled([
-      api.getStats(),
-      api.getConnections(),
-      api.getOAuthGrants(),
+    const [treeResult, cloudResult, devicesResult, skillResult, backgroundResult, mcpResult] = await Promise.allSettled([
       api.getTreeSnapshot('/'),
-      api.getTree('/settings/personal-update-notifications.json'),
-      api.getLocalMcpHealth(),
+      localMode ? api.getLocalCloudStatus() : Promise.resolve(null),
+      localMode ? api.getLocalDevices() : Promise.resolve(null),
+      localMode ? api.previewLocalSkillSync() : Promise.resolve(null),
+      localMode ? api.getLocalCloudBackground() : Promise.resolve(null),
+      localMode ? api.getLocalMCPServers() : Promise.resolve(null),
     ])
-    if (statsResult.status === 'fulfilled') setStats(statsResult.value || emptyStats)
-    else setError(statsResult.reason?.message || tx('加载概览失败', 'Failed to load overview'))
-    if (connectionsResult.status === 'fulfilled') setConnections(connectionsResult.value || [])
-    if (grantsResult.status === 'fulfilled') setGrants(grantsResult.value || [])
-    if (treeResult.status === 'fulfilled') setTreeEntries(Array.isArray(treeResult.value.entries) ? treeResult.value.entries : [])
-    if (healthResult.status === 'fulfilled') setMcpHealth(healthResult.value || {})
-    
-    if (notificationsResult.status === 'fulfilled') {
-      const node = notificationsResult.value
-      if (node && node.content) {
-        try {
-          const data = JSON.parse(node.content)
-          if (data && Array.isArray(data.notifications)) {
-            setTeamNotifications(data.notifications)
-          } else {
-            setTeamNotifications([])
-          }
-        } catch {
-          setTeamNotifications([])
-        }
-      } else {
-        setTeamNotifications([])
-      }
-    } else {
-      setTeamNotifications([])
-    }
+    if (treeResult.status === 'fulfilled') setEntries(treeResult.value.entries || [])
+    else setError(treeResult.reason?.message || tx('资料台账加载失败。', 'Failed to load the asset ledger.'))
+    if (cloudResult.status === 'fulfilled') setCloud(cloudResult.value)
+    if (devicesResult.status === 'fulfilled') setDevices(devicesResult.value)
+    if (skillResult.status === 'fulfilled') setSkillSync(skillResult.value)
+    if (backgroundResult.status === 'fulfilled') setBackgroundSync(backgroundResult.value)
+    if (mcpResult.status === 'fulfilled') setRuntimeMCPConfig(mcpResult.value)
   }
 
   useEffect(() => {
     let cancelled = false
-    const load = async () => {
-      setLoading(true)
-      await loadOverview()
+    setLoading(true)
+    load().finally(() => {
       if (!cancelled) setLoading(false)
-    }
-    void load()
-
-    const timer = setInterval(() => {
-      api.getLocalMcpHealth()
-        .then((res) => {
-          if (!cancelled && res) setMcpHealth(res)
-        })
-        .catch(() => {})
-    }, 15000)
-
+    })
+    const timer = window.setInterval(() => {
+      if (localMode) void api.heartbeatLocalDevice().catch(() => {})
+    }, 120_000)
     return () => {
       cancelled = true
-      clearInterval(timer)
+      window.clearInterval(timer)
     }
+  }, [localMode])
+
+  useEffect(() => {
+    if (!isTauri) return
+    let cancelled = false
+    import('@tauri-apps/plugin-autostart')
+      .then(({ isEnabled }) => isEnabled())
+      .then((enabled) => { if (!cancelled) setLaunchAtLogin(enabled) })
+      .catch(() => { if (!cancelled) setLaunchAtLogin(null) })
+    return () => { cancelled = true }
   }, [])
 
-  const connectionMethods = useMemo(() => [
-    {
-      id: 'claude',
-      name: 'Claude',
-      description: tx('连接 Claude 到 Vola', 'Connect Claude to Vola'),
-      to: '/setup/mcp',
-      state: { platform: 'claude' },
-      aliases: ['claude', 'claude.ai', 'claude.com', 'claude-web', 'claude-desktop', 'claude-connector'],
-    },
-    {
-      id: 'chatgpt',
-      name: 'ChatGPT',
-      description: tx('连接 ChatGPT App', 'Connect ChatGPT app'),
-      to: '/setup/mcp',
-      state: { platform: 'chatgpt' },
-      aliases: ['chatgpt', 'chatgpt-apps', 'openai'],
-    },
-    {
-      id: 'cursor',
-      name: 'Cursor',
-      description: tx('连接 Cursor 编辑器', 'Connect Cursor editor'),
-      to: '/setup/mcp',
-      state: { platform: 'cursor' },
-      aliases: ['cursor'],
-    },
-    {
-      id: 'windsurf',
-      name: 'Windsurf',
-      description: tx('连接 Windsurf 编辑器', 'Connect Windsurf editor'),
-      to: '/setup/mcp',
-      state: { platform: 'windsurf' },
-      aliases: ['windsurf'],
-    },
-    {
-      id: 'trae',
-      name: 'Trae',
-      description: tx('连接 Trae 编辑器', 'Connect Trae editor'),
-      to: '/setup/mcp',
-      state: { platform: 'trae' },
-      aliases: ['trae', 'trae-agent'],
-    },
-    {
-      id: 'codebuddy',
-      name: 'Codebuddy',
-      description: tx('连接 Codebuddy 客户端', 'Connect Codebuddy client'),
-      to: '/setup/mcp',
-      state: { platform: 'codebuddy' },
-      aliases: ['codebuddy', 'codebuddy-agent'],
-    },
-    {
-      id: 'workbuddy',
-      name: 'Workbuddy',
-      description: tx('连接 Workbuddy 客户端', 'Connect Workbuddy client'),
-      to: '/setup/mcp',
-      state: { platform: 'workbuddy' },
-      aliases: ['workbuddy', 'workbuddy-agent'],
-    },
-    {
-      id: 'claude-code',
-      name: 'Claude Code',
-      description: tx('连接 Claude Code CLI', 'Connect Claude Code CLI'),
-      to: '/setup/cli',
-      state: { cloudPlatform: 'claude' },
-      aliases: ['claude-code', 'claude code'],
-    },
-    {
-      id: 'codex',
-      name: 'Codex',
-      description: tx('连接 Codex CLI', 'Connect Codex CLI'),
-      to: '/setup/cli',
-      state: { cloudPlatform: 'codex' },
-      aliases: ['codex', 'codex-cli'],
-    },
-    {
-      id: 'gemini',
-      name: 'Gemini CLI',
-      description: tx('连接 Gemini CLI', 'Connect Gemini CLI'),
-      to: '/setup/cli',
-      state: { cloudPlatform: 'gemini' },
-      aliases: ['gemini'],
-    },
-    {
-      id: 'mcp',
-      name: tx('其他 MCP 客户端', 'Other MCP Client'),
-      description: tx('连接其他 AI 工具', 'Connect another AI tool'),
-      to: '/setup/mcp',
-      state: { platform: 'claude' },
-      aliases: ['mcp', 'mcp-client', 'other-mcp-client', 'custom', 'other'],
-    },
-    {
-      id: 'api',
-      name: 'REST API / SDK',
-      description: tx('连接自定义 Agent', 'Connect custom agents'),
-      to: '/settings/developer-access',
-      aliases: ['api', 'sdk', 'rest', 'rest-api'],
-    },
-  ], [tx])
+  const policyEntry = entries.find((entry) => entry.path === POLICY_PATH && !entry.is_dir)
+  const policyDocument = safeJSON<{ policies?: Record<string, SyncScope> }>(policyEntry?.content)
+  const policies = policyDocument?.policies || {}
+  const deviceAssetManifests = useMemo(() => readDeviceAssetManifests(entries), [entries])
+  const assets = useMemo(
+    () => buildLedgerAssets(entries, policies, devices, cloud, skillSync, runtimeMCPConfig, deviceAssetManifests, tx),
+    [entries, devices, cloud, skillSync, runtimeMCPConfig, deviceAssetManifests, locale],
+  )
+  const filteredAssets = useMemo(() => {
+    const normalized = query.trim().toLowerCase()
+    return assets.filter((asset) => {
+      if (typeFilter !== 'all' && asset.type !== typeFilter) return false
+      if (!normalized) return true
+      return [asset.name, asset.path, asset.originalPath, asset.source].some((value) => String(value || '').toLowerCase().includes(normalized))
+    })
+  }, [assets, query, typeFilter])
+  const selected = assets.find((asset) => asset.id === selectedID) || filteredAssets[0] || assets[0]
+  const contextAssets = contextAssetIDs.map((id) => assets.find((asset) => asset.id === id)).filter((asset): asset is LedgerAsset => !!asset)
+  const selectableFilteredAssets = filteredAssets.filter((asset) => asset.type !== 'mcp' || asset.currentStatus === 'ready')
+  const visibleContextAssets = selectableFilteredAssets.slice(0, 5)
+  const attentionCount = assets.filter((asset) => ['warning', 'conflict', 'pending'].includes(asset.currentStatus)).length
+  const readyCount = assets.filter((asset) => ['ready', 'hub'].includes(asset.currentStatus)).length
+  const documentCount = assets.filter((asset) => asset.type === 'document').length
+  const skillCount = assets.filter((asset) => asset.type === 'skill').length
+  const mcpCount = assets.filter((asset) => asset.type === 'mcp').length
+  const recentAssets = [...assets]
+    .sort((left, right) => new Date(right.updatedAt || 0).getTime() - new Date(left.updatedAt || 0).getTime())
+    .slice(0, 5)
+  const currentDevice = devices?.devices.find((device) => device.current) || devices?.devices[0]
+  const selectedDevice = devices?.devices.find((device) => device.id === selectedDeviceID) || currentDevice || devices?.devices[0]
+  const selectedDeviceManifest = deviceAssetManifests.find((manifest) => manifest.device_id === selectedDevice?.id)
+  const selectedDeviceReceiptCounts = (selectedDeviceManifest?.assets || []).reduce<Record<'document' | 'skill' | 'mcp', number>>((counts, receipt) => {
+    counts[receipt.asset_type] = (counts[receipt.asset_type] || 0) + 1
+    return counts
+  }, { document: 0, skill: 0, mcp: 0 })
 
-  const storageBytes = useMemo(() => treeEntries.reduce((total, entry) => total + entrySize(entry), 0), [treeEntries])
-  const folderCount = useMemo(() => treeEntries.filter((entry) => entry.is_dir).length, [treeEntries])
-  const lastSyncTime = latestTimestamp(treeEntries)
-  const lastSyncLabel = lastSyncTime
-    ? new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
-        month: 'numeric',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-      }).format(new Date(lastSyncTime))
-    : '-'
-  const pending = Array.isArray(stats.pending) ? stats.pending : []
-  const pendingCount = pending.reduce((total, item) => total + Math.max(0, item.count || 0), 0)
-  const summaryItems = [
-    { label: tx('连接', 'Connections'), value: stats.connections },
-    { label: tx('存储', 'Storage'), value: formatBytes(storageBytes) },
-    { label: tx('上次同步', 'Last sync'), value: lastSyncLabel, compact: true },
-    { label: tx('文件夹', 'Folders'), value: folderCount },
-    { label: tx('待处理', 'Pending'), value: pendingCount },
-  ]
+  useEffect(() => {
+    if (!selected || selected.type !== 'document') {
+      setReadStatus(null)
+      return
+    }
+    let cancelled = false
+    api.getLocalDocumentReadStatus(selected.path)
+      .then((status) => { if (!cancelled) setReadStatus(status) })
+      .catch(() => { if (!cancelled) setReadStatus(null) })
+    return () => { cancelled = true }
+  }, [selected?.id])
 
-  if (teamNotifications.length > 0) {
-    summaryItems.push({
-      label: tx('团队更新', 'Team Updates'),
-      value: (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: '#be2edd', fontWeight: 'bold' }}>
-          {teamNotifications.length}
-          <span style={{
-            display: 'inline-block',
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            backgroundColor: '#be2edd',
-            boxShadow: '0 0 8px #be2edd',
-            animation: 'pulse 1.5s infinite'
-          }} />
-        </span>
-      ),
-      compact: false
-    } as any)
+  useEffect(() => {
+    if (selectedDevice?.current) setRenameValue(selectedDevice.name)
+  }, [selectedDevice?.id, selectedDevice?.name])
+
+  const copyText = async (value: string, success: string) => {
+    if (!value) return
+    await navigator.clipboard.writeText(value)
+    setMessage(success)
+    window.setTimeout(() => setMessage(''), 2200)
   }
 
-  if (loading) return <div className="page-loading">{tx('加载中...', 'Loading...')}</div>
+  const toggleContextAsset = (asset: LedgerAsset) => {
+    if (asset.type === 'mcp' && asset.currentStatus !== 'ready') {
+      setMessage(tx('这个 MCP 尚未完成当前设备配置，不能加入上下文包。', 'This MCP is not configured on this device and cannot be added.'))
+      return
+    }
+    setContextAssetIDs((current) => {
+      if (current.includes(asset.id)) return current.filter((id) => id !== asset.id)
+      if (current.length >= 5) {
+        setMessage(tx('每个上下文包最多选择 5 项资料。', 'A context package can contain at most 5 assets.'))
+        return current
+      }
+      return [...current, asset.id]
+    })
+  }
 
-  const offlineMcps = Object.entries(mcpHealth).filter(([_, info]) => info.status === 'offline')
-  const offlineCount = offlineMcps.length
+  const setFilteredContextSelection = (checked: boolean) => {
+    const visibleIDs = new Set(filteredAssets.map((asset) => asset.id))
+    if (!checked) {
+      setContextAssetIDs((current) => current.filter((id) => !visibleIDs.has(id)))
+      return
+    }
+    setContextAssetIDs(visibleContextAssets.map((asset) => asset.id))
+    if (selectableFilteredAssets.length > 5) setMessage(tx('已选择当前列表前 5 项。', 'Selected the first 5 items in the current list.'))
+  }
+
+  const openContextPackage = async () => {
+    if (contextAssets.length === 0) {
+      setMessage(tx('请先选择 1-5 项资料。', 'Select 1-5 assets first.'))
+      return
+    }
+    setContextOpen(true)
+    setContextLoading(true)
+    const documents = contextAssets.filter((asset) => asset.type === 'document')
+    const results = await Promise.allSettled(documents.map((asset) => api.getLocalDocumentReadStatus(asset.path)))
+    const statuses: Record<string, LocalDocumentReadStatusResponse> = {}
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') statuses[documents[index].id] = result.value
+    })
+    setContextReadStatuses(statuses)
+    setContextLoading(false)
+  }
+
+  const contextPrompt = useMemo(() => {
+    if (contextAssets.length === 0) return ''
+    const lines = [
+      tx('# Vola Agent 上下文包', '# Vola Agent Context Package'),
+      '',
+      tx(`任务：${contextQuestion.trim() || '请先阅读以下资料，再根据我的后续问题回答。'}`, `Task: ${contextQuestion.trim() || 'Read the following sources before answering my next question.'}`),
+      '',
+      tx('## 资料', '## Sources'),
+    ]
+    contextAssets.forEach((asset, index) => {
+      const status = contextReadStatuses[asset.id]
+      const path = asset.type === 'document' ? documentReadPath(asset, status) : asset.path
+      const sourceDevice = String(asset.metadata.source_device_id || asset.metadata.device_name || tx('未记录', 'not recorded'))
+      const checksum = String(asset.metadata.checksum || asset.metadata.sha256 || tx('未记录', 'not recorded'))
+      lines.push(
+        '',
+        `${index + 1}. ${asset.name}`,
+        `   - ${tx('类型', 'Type')}: ${typeLabel(asset.type, tx)}`,
+        `   - ${tx('同步范围', 'Sync scope')}: ${scopeLabel(asset.scope, tx)}`,
+        `   - ${tx('当前设备状态', 'Device status')}: ${asset.currentLabel}`,
+        `   - ${tx('读取路径', 'Read path')}: ${path}`,
+      )
+      if (asset.type === 'document') {
+        lines.push(
+          `   - ${tx('读取模式', 'Read mode')}: ${documentReadMode(status, tx)}`,
+          `   - ${tx('原始来源', 'Original source')}: ${status?.original_path || asset.originalPath || tx('无', 'none')}`,
+          `   - Hub: ${status?.hub_path || asset.hubPath || asset.path}`,
+          `   - ${tx('来源设备', 'Source device')}: ${sourceDevice}`,
+          `   - ${tx('登记 SHA-256', 'Recorded SHA-256')}: ${checksum}`,
+        )
+      } else if (asset.type === 'skill') {
+        lines.push(`   - ${tx('要求', 'Instruction')}: ${tx('读取 SKILL.md 并遵守其中约束。', 'Read SKILL.md and follow its constraints.')}`)
+      } else if (asset.type === 'mcp') {
+        lines.push(`   - ${tx('要求', 'Instruction')}: ${tx('只使用当前设备已配置完成的连接。', 'Use only the connection configured on this device.')}`)
+      }
+    })
+    lines.push(
+      '',
+      tx('## 使用规则', '## Rules'),
+      tx('- 先读取资料，再回答；引用实际使用的路径。', '- Read the sources before answering and cite the paths actually used.'),
+      tx('- 不要自行扩展到未列出的本机路径。', '- Do not expand to local paths not listed here.'),
+      tx('- 不要修改原始文件，除非我明确确认。', '- Do not modify original files without my explicit confirmation.'),
+      tx('- 资料冲突或缺失时停止并说明具体项目。', '- Stop and identify any missing or conflicting source.'),
+    )
+    return lines.join('\n')
+  }, [contextAssets, contextQuestion, contextReadStatuses, locale])
+
+  const saveScope = async (asset: LedgerAsset, scope: SyncScope) => {
+    if (asset.type === 'memory') {
+      setMessage(tx('Memory 当前沿用 Hub 整体同步，暂不支持单项范围。', 'Memory currently follows Hub-wide sync and does not support per-item scope.'))
+      return
+    }
+    if (scope === 'team') {
+      navigate('/team')
+      return
+    }
+    const next = { ...policies, [asset.id]: scope }
+    await api.writeTree(POLICY_PATH, {
+      content: JSON.stringify({ version: 'vola.asset-policies/v1', policies: next }, null, 2) + '\n',
+      mimeType: 'application/json',
+      expectedChecksum: policyEntry?.checksum,
+      metadata: {
+        source: 'vola-device-ledger',
+        asset_type: 'sync_policy',
+        sync_channel: 'vola-cloud',
+        exclude_from_git: true,
+        portable_copy: true,
+      },
+    })
+    setMessage(tx('同步范围已更新。', 'Sync scope updated.'))
+    await load()
+  }
+
+  const runSync = async (direction: 'push' | 'pull') => {
+    if (!cloud?.connected) {
+      navigate('/settings/profile#cloud-account')
+      return
+    }
+    setSyncBusy(direction)
+    setError('')
+    try {
+      if (direction === 'push') {
+        const result = await api.pushLocalCloud()
+        setPullPreview(null)
+        setMessage(result.warning || tx('本机 portable assets 已上传到 Hub。', 'Portable assets uploaded to the Hub.'))
+      } else {
+        if (!pullPreview) {
+          const preview = await api.previewLocalCloudPull()
+          setCloud(preview.status)
+          setPullPreview(preview)
+          return
+        }
+        const fingerprint = pullPreview.preview.fingerprint
+        if (!fingerprint) throw new Error(tx('恢复预览缺少校验指纹，请重新预览。', 'The recovery preview has no fingerprint. Refresh the preview.'))
+        const result = await api.pullLocalCloud({ confirmed: true, expected_fingerprint: fingerprint })
+        const skipped = result.local_only_skipped?.total || 0
+        setMessage(skipped > 0
+          ? tx(`Hub 资产已获取，${skipped} 个“仅本机”历史副本未导入。`, `Hub assets downloaded; ${skipped} historical local-only copies were not imported.`)
+          : tx('Hub 资产已获取到当前电脑。', 'Hub assets downloaded to this device.'))
+        setPullPreview(null)
+      }
+      await load()
+    } catch (err: any) {
+      if (direction === 'pull') setPullPreview(null)
+      setError(err?.message || tx('同步失败。', 'Sync failed.'))
+    } finally {
+      setSyncBusy('')
+    }
+  }
+
+  const updateBackgroundSync = async (
+    enabled: boolean,
+    interval = backgroundSync?.interval_minutes || 15,
+    autoPush = backgroundSync?.auto_push || false,
+  ) => {
+    setBackgroundBusy(true)
+    setError('')
+    try {
+      const status = await api.updateLocalCloudBackground({ enabled, auto_push: enabled ? autoPush : false, interval_minutes: interval })
+      setBackgroundSync(status)
+      setMessage(enabled
+        ? tx('后台同步检查已开启，Vola 隐藏到托盘后仍会继续检查。', 'Background sync checks are on and continue while Vola is hidden in the tray.')
+        : tx('后台同步检查已关闭。', 'Background sync checks are off.'))
+    } catch (err: any) {
+      setError(err?.message || tx('后台同步设置保存失败。', 'Failed to save background sync settings.'))
+    } finally {
+      setBackgroundBusy(false)
+    }
+  }
+
+  const checkBackgroundSyncNow = async () => {
+    setBackgroundBusy(true)
+    setError('')
+    try {
+      const status = await api.checkLocalCloudBackground()
+      setBackgroundSync(status)
+      setMessage(status.state === 'changes_available'
+        ? tx('本机与 Hub 存在差异，请查看恢复预览后决定上传或获取。', 'This device differs from the Hub. Review recovery before choosing upload or download.')
+        : tx('当前设备与 Hub 没有待恢复变化。', 'This device has no pending Hub changes.'))
+    } catch (err: any) {
+      setError(err?.message || tx('后台同步检查失败。', 'Background sync check failed.'))
+    } finally {
+      setBackgroundBusy(false)
+    }
+  }
+
+  const updateLaunchAtLogin = async (enabled: boolean) => {
+    if (!isTauri) return
+    setLaunchAtLoginBusy(true)
+    setError('')
+    try {
+      const { enable, disable, isEnabled } = await import('@tauri-apps/plugin-autostart')
+      if (enabled) await enable()
+      else await disable()
+      setLaunchAtLogin(await isEnabled())
+      setMessage(enabled
+        ? tx('Vola 将在登录系统后隐藏启动并驻留托盘。', 'Vola will start hidden in the tray after system login.')
+        : tx('Vola 已取消登录系统时启动。', 'Vola will no longer start at system login.'))
+    } catch (err: any) {
+      setError(err?.message || tx('开机启动设置失败。', 'Failed to update launch-at-login.'))
+    } finally {
+      setLaunchAtLoginBusy(false)
+    }
+  }
+
+  const renameCurrentDevice = async () => {
+    const value = renameValue.trim()
+    if (!value || !selectedDevice?.current) return
+    await api.renameLocalDevice(value)
+    setMessage(tx('设备名称已更新。', 'Device name updated.'))
+    await load()
+  }
+
+  const copyAgentPrompt = (asset: LedgerAsset) => {
+    const path = asset.type === 'document' ? documentReadPath(asset, readStatus) : asset.path
+    const sourceDevice = String(asset.metadata.source_device_id || asset.metadata.device_name || tx('未记录', 'Not recorded'))
+    const checksum = String(asset.metadata.checksum || asset.metadata.sha256 || tx('未记录', 'Not recorded'))
+    const readMode = asset.type === 'document' ? documentReadMode(readStatus, tx) : asset.currentLabel
+    const prompt = asset.type === 'document'
+      ? tx(
+        `请读取 ${path}。当前读取模式：${readMode}；原始来源：${asset.originalPath || '无'}；Hub 路径：${asset.hubPath || asset.path}；来源设备：${sourceDevice}；登记内容校验：${checksum}。请引用实际读取来源后再回答，不要修改原始文件，除非我明确确认。`,
+        `Read ${path}. Read mode: ${readMode}; original source: ${asset.originalPath || 'none'}; Hub path: ${asset.hubPath || asset.path}; source device: ${sourceDevice}; recorded checksum: ${checksum}. Cite the source actually read before answering. Do not modify the original file unless I explicitly confirm.`,
+      )
+      : asset.type === 'skill'
+        ? tx(`请检查 Vola Skill ${asset.path} 是否已安装到当前 Agent，读取 SKILL.md 后按其中约束执行。`, `Check whether the Vola Skill ${asset.path} is installed for this Agent, then read SKILL.md and follow its constraints.`)
+        : asset.type === 'mcp'
+          ? tx(`请只使用当前设备已配置完成的 MCP “${asset.name}”。如果缺少路径或凭证，请停止并告诉我缺少什么。`, `Use the MCP “${asset.name}” only if it is fully configured on this device. Stop and report any missing path or credential.`)
+          : tx(`请读取 Vola Hub 中的 ${asset.path}，引用来源后再使用。`, `Read ${asset.path} from Vola Hub and cite the source before using it.`)
+    void copyText(prompt, tx('Agent Prompt 已复制。', 'Agent prompt copied.'))
+  }
+
+  const openAddFlow = (path: string) => {
+    const separator = path.includes('?') ? '&' : '?'
+    setAddOpen(false)
+    setAddKind('')
+    navigate(`${path}${separator}scope=${encodeURIComponent(addScope)}`)
+  }
+
+  const openAddDialog = (kind: '' | 'document' | 'skill' | 'mcp' = '') => {
+    setAddKind(kind)
+    setAddOpen(true)
+  }
+
+  const closeAddDialog = () => {
+    setAddOpen(false)
+    setAddKind('')
+  }
+
+  function renderAddDialog() {
+    if (!addOpen) return null
+    return (
+      <div className="ledger-dialog-backdrop" onClick={closeAddDialog}>
+        <section className="ledger-dialog ledger-add-dialog" role="dialog" aria-modal="true" aria-labelledby="add-dialog-title" onClick={(event) => event.stopPropagation()}>
+          <div className="ledger-dialog-head"><div><span>{tx('添加资料', 'Add source')}</span><h3 id="add-dialog-title">{tx('这份资料在哪里使用？', 'Where should this source be available?')}</h3></div><button type="button" aria-label={tx('关闭', 'Close')} onClick={closeAddDialog}><X /></button></div>
+          <div className="ledger-add-scope" role="group" aria-label={tx('同步范围', 'Sync scope')}>
+            <button className={addScope === 'local_only' ? 'is-active' : ''} type="button" onClick={() => setAddScope('local_only')}><DesktopTower /><span><strong>{tx('仅本机', 'This device')}</strong><small>{tx('不上传到 Hub', 'Keep it on this device')}</small></span></button>
+            <button className={addScope === 'personal_devices' ? 'is-active' : ''} type="button" onClick={() => setAddScope('personal_devices')}><Cloud /><span><strong>{tx('我的设备', 'My devices')}</strong><small>{tx('在我的电脑间使用', 'Use across my computers')}</small></span></button>
+            <button className={addScope === 'team' ? 'is-active' : ''} type="button" onClick={() => setAddScope('team')}><Stack /><span><strong>{tx('团队共享', 'Team')}</strong><small>{tx('发布到当前团队空间', 'Publish to the active team')}</small></span></button>
+          </div>
+          <div className="ledger-add-types">
+            {(!addKind || addKind === 'document') && (
+            <button className="ledger-sync-choice" type="button" onClick={() => openAddFlow('/project-docs')}><span><FileText /><strong>{tx('项目 Markdown', 'Project Markdown')}</strong></span><small>{tx('选择明确的项目目录或 Markdown', 'Choose a specific project folder or Markdown source')}</small><ArrowRight /></button>
+            )}
+            {(!addKind || addKind === 'skill') && (
+            <button className="ledger-sync-choice" type="button" onClick={() => openAddFlow('/import/skills?platform=local')}><span><Cube /><strong>{tx('导入 Skill', 'Import Skills')}</strong></span><small>{tx('上传完整的 Skills ZIP', 'Upload a complete Skills ZIP')}</small><ArrowRight /></button>
+            )}
+            {(!addKind || addKind === 'mcp') && (
+            <button className="ledger-sync-choice" type="button" onClick={() => openAddFlow(addScope === 'team' ? '/team' : '/mcp-hub?add=1')}><span><PlugsConnected /><strong>{tx('添加 MCP 定义', 'Add an MCP definition')}</strong></span><small>{addScope === 'team' ? tx('进入团队空间发布 MCP', 'Publish MCP from the team workspace') : tx('定义可同步，路径和凭证留在设备', 'Definitions can sync; paths and credentials stay per device')}</small><ArrowRight /></button>
+            )}
+          </div>
+        </section>
+      </div>
+    )
+  }
+
+  if (loading) return <div className="page-loading">{tx('正在读取设备和资产状态...', 'Loading devices and assets...')}</div>
+
+  if (mode === 'overview') {
+    const nextAction = assets.length === 0
+      ? {
+          title: tx('添加第一份项目资料', 'Add your first project source'),
+          detail: tx('选择一份不适合进入项目 Git 的 Markdown；Vola 不会修改原文件。', 'Choose Markdown that should stay outside project Git. Vola will not modify the source file.'),
+          label: tx('添加项目资料', 'Add project source'),
+          action: () => openAddDialog('document'),
+          tone: 'neutral',
+        }
+      : attentionCount > 0
+      ? {
+          title: tx(`${attentionCount} 项需要处理`, `${attentionCount} items need attention`),
+          detail: tx('检查待安装 Skill、目录冲突或 MCP 的路径和凭证。', 'Review pending Skill installs, folder conflicts, or MCP paths and credentials.'),
+          label: tx('查看待处理项', 'Review items'),
+          action: () => navigate('/library'),
+          tone: 'attention',
+        }
+      : !cloud?.connected && localMode
+        ? {
+            title: tx('当前资料只在这台电脑', 'Sources are available on this device only'),
+            detail: tx('连接 Hub 后，选择“我的设备”的资料可以在其他电脑使用。', 'Connect the Hub to use sources marked My devices on your other computers.'),
+            label: tx('连接 Hub', 'Connect Hub'),
+            action: () => navigate('/settings/profile#cloud-account'),
+            tone: 'neutral',
+          }
+        : {
+            title: tx(`${readyCount} 项资料可用`, `${readyCount} sources are available`),
+            detail: tx('当前没有必须处理的设备配置。', 'No device setup needs attention right now.'),
+            label: tx('打开资料库', 'Open library'),
+            action: () => navigate('/library'),
+            tone: 'ready',
+          }
+    const nextActionIcon = assets.length === 0
+      ? <FileText />
+      : attentionCount > 0
+        ? <WarningCircle />
+        : <CheckCircle />
+
+    return (
+      <div className="workspace-home">
+        <header className="workspace-page-header">
+          <div>
+            <span className="workspace-page-kicker">Vola Hub</span>
+            <h2>{tx('总览', 'Overview')}</h2>
+            <p>{tx('查看资料在当前电脑和其他设备是否可用。', 'See which sources are available on this computer and your other devices.')}</p>
+          </div>
+          <div className="workspace-page-actions">
+            <button className="workspace-icon-button" type="button" aria-label={tx('同步', 'Sync')} title={tx('同步', 'Sync')} onClick={() => setSyncOpen(true)}><ArrowsClockwise /></button>
+            <button className="workspace-primary-button" type="button" onClick={() => openAddDialog()}><Plus />{tx('添加资料', 'Add source')}</button>
+          </div>
+        </header>
+
+        {message && <div className="ledger-inline-message is-success">{message}</div>}
+        {error && <div className="ledger-inline-message is-error">{error}</div>}
+
+        <section className={`workspace-next-action is-${nextAction.tone}`}>
+          <span className="workspace-next-icon">{nextActionIcon}</span>
+          <div><span>{tx('下一步', 'Next')}</span><strong>{nextAction.title}</strong><p>{nextAction.detail}</p></div>
+          <button type="button" onClick={nextAction.action}>{nextAction.label}<ArrowRight /></button>
+        </section>
+
+        <section className="workspace-quick-add" aria-label={tx('添加资料', 'Add source')}>
+          <button type="button" onClick={() => openAddDialog('document')}><FileText /><span><strong>{tx('项目资料', 'Project source')}</strong><small>Markdown</small></span><ArrowRight /></button>
+          <button type="button" onClick={() => openAddDialog('skill')}><Cube /><span><strong>Skill</strong><small>{tx('导入或新建', 'Import or create')}</small></span><ArrowRight /></button>
+          <button type="button" onClick={() => openAddDialog('mcp')}><PlugsConnected /><span><strong>{tx('连接', 'Connection')}</strong><small>MCP</small></span><ArrowRight /></button>
+        </section>
+
+        <div className="workspace-overview-grid">
+          <section className="workspace-assets-summary">
+            <div className="workspace-section-head"><div><h3>{tx('资料', 'Library')}</h3><p>{tx('来源明确、可交给 Agent 的资产。', 'Provenanced assets ready for local Agents.')}</p></div><button type="button" onClick={() => navigate('/library')}>{tx('查看全部', 'View all')}<ArrowRight /></button></div>
+            <div className="workspace-count-strip">
+              <button type="button" onClick={() => navigate('/library')}><strong>{documentCount}</strong><span>{tx('文档', 'Documents')}</span></button>
+              <button type="button" onClick={() => navigate('/skills')}><strong>{skillCount}</strong><span>Skills</span></button>
+              <button type="button" onClick={() => navigate('/mcp-hub')}><strong>{mcpCount}</strong><span>MCP</span></button>
+              <button type="button" onClick={() => navigate('/library')}><strong>{attentionCount}</strong><span>{tx('待处理', 'Attention')}</span></button>
+            </div>
+            <div className="workspace-recent-list">
+              {recentAssets.length > 0 ? recentAssets.map((asset) => (
+                <button key={asset.id} type="button" onClick={() => navigate(asset.type === 'skill' ? '/skills' : asset.type === 'mcp' ? '/mcp-hub' : '/library')}>
+                  <span className={`ledger-table-icon is-${asset.type}`}><AssetIcon type={asset.type} /></span>
+                  <span><strong>{asset.name}</strong><small>{asset.source}</small></span>
+                  <span className="workspace-recent-status"><StatusDot status={asset.currentStatus} />{asset.currentLabel}</span>
+                  <ArrowRight />
+                </button>
+              )) : <div className="workspace-empty-list"><FolderOpen /><span><strong>{tx('还没有资料', 'No sources yet')}</strong><small>{tx('添加一份不适合进入项目 Git 的 Markdown。', 'Add Markdown that should stay outside project Git.')}</small></span></div>}
+            </div>
+          </section>
+
+          <aside className="workspace-device-summary">
+            <div className="workspace-section-head"><div><h3>{tx('当前电脑', 'This computer')}</h3><p>{currentDevice?.name || platformLabel(currentDevice?.platform)}</p></div>{localMode && <button type="button" onClick={() => navigate('/devices')}>{tx('设备', 'Devices')}<ArrowRight /></button>}</div>
+            <dl>
+              <div><dt>{tx('资料总数', 'Total sources')}</dt><dd>{assets.length}</dd></div>
+              <div><dt>Vola Hub</dt><dd className={cloud?.connected ? 'is-ready' : 'is-muted'}>{cloud?.connected ? tx('已连接', 'Connected') : tx('未连接', 'Not connected')}</dd></div>
+              <div><dt>{tx('设备', 'Devices')}</dt><dd>{devices?.devices.length || 1}</dd></div>
+              <div><dt>{tx('最近上传', 'Last upload')}</dt><dd>{formatTime(currentDevice?.last_push_at, locale, tx)}</dd></div>
+            </dl>
+            <button className="workspace-device-action" type="button" onClick={() => setSyncOpen(true)}><ArrowsClockwise />{tx('查看同步状态', 'Review sync status')}</button>
+          </aside>
+        </div>
+
+        {syncOpen && renderSyncDialog()}
+        {renderAddDialog()}
+      </div>
+    )
+  }
+
+  if (mode === 'devices') {
+    return (
+      <div className="ledger-page ledger-device-page">
+        <header className="ledger-page-header">
+          <div>
+            <span className="ledger-eyebrow">Vola Hub</span>
+            <h2>{tx('设备', 'Devices')}</h2>
+            <p>{tx('查看每台电脑最后一次活动、Hub 状态和需要恢复的配置。', 'Review each computer, its Hub activity, and setup that still needs recovery.')}</p>
+          </div>
+          <button className="ledger-primary-button" type="button" onClick={() => setSyncOpen(true)}>
+            <ArrowsClockwise />
+            {tx('同步当前设备', 'Sync this device')}
+          </button>
+        </header>
+        {message && <div className="ledger-inline-message is-success">{message}</div>}
+        {error && <div className="ledger-inline-message is-error">{error}</div>}
+        <div className="ledger-device-layout">
+          <section className="ledger-device-list" aria-label={tx('设备列表', 'Device list')}>
+            <div className="ledger-list-heading">
+              <span>{tx('我的设备', 'My devices')}</span>
+              <small>{devices?.devices.length || 0}</small>
+            </div>
+            {(devices?.devices || []).map((device) => (
+              <button
+                key={device.id}
+                className={`ledger-device-row ${selectedDevice?.id === device.id ? 'is-selected' : ''}`}
+                type="button"
+                onClick={() => setSelectedDeviceID(device.id)}
+              >
+                <span className="ledger-device-icon"><DesktopTower weight="duotone" /></span>
+                <span className="ledger-device-copy">
+                  <strong>{device.name}</strong>
+                  <small>{platformLabel(device.platform)} {device.architecture || ''}</small>
+                </span>
+                <span className={`ledger-device-state ${device.last_error ? 'is-error' : 'is-ready'}`}>
+                  {device.current ? tx('当前设备', 'Current') : formatTime(device.last_seen_at, locale, tx)}
+                </span>
+              </button>
+            ))}
+          </section>
+          <aside className="ledger-inspector ledger-device-inspector">
+            {selectedDevice ? (
+              <>
+                <div className="ledger-inspector-title">
+                  <span className="ledger-asset-icon is-device"><DesktopTower weight="duotone" /></span>
+                  <div>
+                    <span>{selectedDevice.current ? tx('当前设备', 'Current device') : tx('已登记设备', 'Registered device')}</span>
+                    <h3>{selectedDevice.name}</h3>
+                    <p>{platformLabel(selectedDevice.platform)} / {selectedDevice.architecture || tx('未知架构', 'Unknown architecture')}</p>
+                  </div>
+                </div>
+                {selectedDevice.current && (
+                  <div className="ledger-form-row">
+                    <label htmlFor="device-name">{tx('设备名称', 'Device name')}</label>
+                    <div>
+                      <input id="device-name" value={renameValue} onChange={(event) => setRenameValue(event.target.value)} />
+                      <button type="button" onClick={() => { void renameCurrentDevice() }}>{tx('保存', 'Save')}</button>
+                    </div>
+                  </div>
+                )}
+                <div className="ledger-detail-section">
+                  <h4>{tx('活动记录', 'Activity')}</h4>
+                  <dl className="ledger-detail-list">
+                    <div><dt>{tx('最近活动', 'Last seen')}</dt><dd>{formatTime(selectedDevice.last_seen_at, locale, tx)}</dd></div>
+                    <div><dt>{tx('最近上传', 'Last upload')}</dt><dd>{formatTime(selectedDevice.last_push_at, locale, tx)}</dd></div>
+                    <div><dt>{tx('最近获取', 'Last download')}</dt><dd>{formatTime(selectedDevice.last_pull_at, locale, tx)}</dd></div>
+                    {selectedDevice.current && <div><dt>{tx('后台检查', 'Background check')}</dt><dd>{backgroundSyncStateLabel(backgroundSync, tx)}</dd></div>}
+                    {selectedDevice.current && backgroundSync?.last_checked_at && <div><dt>{tx('最近检查', 'Last check')}</dt><dd>{formatTime(backgroundSync.last_checked_at, locale, tx)}</dd></div>}
+                  </dl>
+                </div>
+                <div className="ledger-detail-section">
+                  <h4>{tx('资产回执', 'Asset receipt')}</h4>
+                  {selectedDeviceManifest ? (
+                    <dl className="ledger-detail-list">
+                      <div><dt>{tx('回执时间', 'Receipt time')}</dt><dd>{formatTime(selectedDeviceManifest.generated_at, locale, tx)}</dd></div>
+                      <div><dt>{tx('文档副本', 'Document copies')}</dt><dd>{selectedDeviceReceiptCounts.document}</dd></div>
+                      <div><dt>Skill bundles</dt><dd>{selectedDeviceReceiptCounts.skill}</dd></div>
+                      <div><dt>{tx('MCP 定义', 'MCP definitions')}</dt><dd>{selectedDeviceReceiptCounts.mcp}</dd></div>
+                    </dl>
+                  ) : (
+                    <p className="ledger-policy-note">{tx('这台设备还没有提交资产回执，不能判断逐项可用状态。', 'This device has not submitted an asset receipt, so per-asset availability is unknown.')}</p>
+                  )}
+                </div>
+                <div className="ledger-detail-section">
+                  <h4>{tx('本机能力', 'Device capabilities')}</h4>
+                  <div className="ledger-capability-list">
+                    {(selectedDevice.capabilities || []).map((capability) => <span key={capability}><CheckCircle />{capability}</span>)}
+                  </div>
+                </div>
+                {selectedDevice.last_error && <div className="ledger-warning-box"><WarningCircle />{selectedDevice.last_error}</div>}
+                <div className="ledger-inspector-actions">
+                  <button type="button" onClick={() => setSyncOpen(true)}><ArrowsClockwise />{tx('同步', 'Sync')}</button>
+                  <button type="button" onClick={() => navigate('/sync-backup')}><HardDrives />{tx('恢复与备份', 'Restore & backup')}</button>
+                </div>
+              </>
+            ) : (
+              <div className="ledger-empty-inspector">{tx('同步一次后，其他电脑会出现在这里。', 'Other computers appear here after a sync.')}</div>
+            )}
+          </aside>
+        </div>
+        {syncOpen && renderSyncDialog()}
+      </div>
+    )
+  }
+
+  function renderSyncDialog() {
+    const previewSummary = pullPreview?.preview.summary || {}
+    const previewSkipped = pullPreview?.local_only_skipped?.total || 0
+    return (
+      <div className="ledger-dialog-backdrop" onClick={() => { setSyncOpen(false); setPullPreview(null) }}>
+        <section className="ledger-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-dialog-title" onClick={(event) => event.stopPropagation()}>
+          <div className="ledger-dialog-head">
+            <div><span>Vola Hub</span><h3 id="sync-dialog-title">{tx('同步当前设备', 'Sync this device')}</h3></div>
+            <button type="button" aria-label={tx('关闭', 'Close')} onClick={() => { setSyncOpen(false); setPullPreview(null) }}><X /></button>
+          </div>
+          {cloud?.connected ? (
+            <>
+              <p className="ledger-dialog-note">{tx('当前使用 merge transport。存在本机与云端同时修改时，请分别检查来源和版本，不会执行无提示的后台覆盖。', 'The current transport uses merge mode. Review source and version when both sides changed; Vola does not silently overwrite in the background.')}</p>
+              <div className="ledger-background-sync">
+                <div className="ledger-background-sync-title">
+                  <span>
+                    <strong>{tx('后台同步检查', 'Background sync checks')}</strong>
+                    <small>{tx('托盘驻留期间比较本机与 Hub，写入任一侧前仍需确认', 'Compares this device with the Hub while in the tray; writes still require confirmation')}</small>
+                  </span>
+                  <label className="ledger-switch">
+                    <input
+                      type="checkbox"
+                      checked={!!backgroundSync?.enabled}
+                      disabled={backgroundBusy}
+                      onChange={(event) => { void updateBackgroundSync(event.target.checked) }}
+                    />
+                    <span aria-hidden="true" />
+                  </label>
+                </div>
+                <div className="ledger-background-sync-controls">
+                  <select
+                    aria-label={tx('检查间隔', 'Check interval')}
+                    value={backgroundSync?.interval_minutes || 15}
+                    disabled={backgroundBusy || !backgroundSync?.enabled}
+                    onChange={(event) => { void updateBackgroundSync(true, Number(event.target.value)) }}
+                  >
+                    <option value={5}>{tx('每 5 分钟', 'Every 5 minutes')}</option>
+                    <option value={15}>{tx('每 15 分钟', 'Every 15 minutes')}</option>
+                    <option value={30}>{tx('每 30 分钟', 'Every 30 minutes')}</option>
+                    <option value={60}>{tx('每小时', 'Hourly')}</option>
+                  </select>
+                  <button type="button" disabled={backgroundBusy} onClick={() => { void checkBackgroundSyncNow() }}>
+                    <ArrowsClockwise />{backgroundBusy ? tx('检查中...', 'Checking...') : tx('立即检查', 'Check now')}
+                  </button>
+                </div>
+                {isTauri && (
+                  <div className="ledger-launch-login-row">
+                    <span>
+                      <strong>{tx('登录系统时启动', 'Launch at login')}</strong>
+                      <small>{tx('隐藏启动到托盘，继续后台检查', 'Starts hidden in the tray and continues background checks')}</small>
+                    </span>
+                    <label className="ledger-switch">
+                      <input
+                        type="checkbox"
+                        checked={!!launchAtLogin}
+                        disabled={launchAtLoginBusy || launchAtLogin === null}
+                        onChange={(event) => { void updateLaunchAtLogin(event.target.checked) }}
+                      />
+                      <span aria-hidden="true" />
+                    </label>
+                  </div>
+                )}
+                <div className="ledger-launch-login-row">
+                  <span>
+                    <strong>{tx('安全自动上传', 'Safe automatic upload')}</strong>
+                    <small>{backgroundSync?.baseline_ready
+                      ? tx('仅在 Hub 未变化且只有本机变化时上传', 'Uploads only when the Hub is unchanged and only this device changed')
+                      : tx('完成一次确认上传或恢复后才能开启', 'Complete one confirmed upload or recovery first')}</small>
+                  </span>
+                  <label className="ledger-switch">
+                    <input
+                      type="checkbox"
+                      checked={!!backgroundSync?.auto_push}
+                      disabled={backgroundBusy || !backgroundSync?.enabled || !backgroundSync?.baseline_ready}
+                      onChange={(event) => { void updateBackgroundSync(true, backgroundSync?.interval_minutes || 15, event.target.checked) }}
+                    />
+                    <span aria-hidden="true" />
+                  </label>
+                </div>
+                {backgroundSync?.state === 'changes_available' && (
+                  <p className="is-attention">
+                    {backgroundSyncDirectionLabel(backgroundSync, tx)}<br />
+                    {tx(
+                      `差异：新增 ${backgroundSync.pending_summary.create || 0}、更新 ${backgroundSync.pending_summary.update || 0}、删除 ${backgroundSync.pending_summary.delete || 0}。`,
+                      `Difference: ${backgroundSync.pending_summary.create || 0} create, ${backgroundSync.pending_summary.update || 0} update, ${backgroundSync.pending_summary.delete || 0} delete.`,
+                    )}
+                  </p>
+                )}
+                {backgroundSync?.state === 'current' && <p>{backgroundSync.last_auto_push_at
+                  ? tx(`最近自动上传 ${formatTime(backgroundSync.last_auto_push_at, locale, tx)}`, `Last automatic upload ${formatTime(backgroundSync.last_auto_push_at, locale, tx)}`)
+                  : tx(`最近检查 ${formatTime(backgroundSync.last_checked_at, locale, tx)}`, `Last checked ${formatTime(backgroundSync.last_checked_at, locale, tx)}`)}</p>}
+                {backgroundSync?.last_error && <p className="is-error">{backgroundSync.last_error}<br />{tx(
+                  `下次重试 ${formatTime(backgroundSync.next_check_at, locale, tx)}`,
+                  `Next retry ${formatTime(backgroundSync.next_check_at, locale, tx)}`,
+                )}</p>}
+              </div>
+              {!pullPreview ? (
+                <button className="ledger-sync-choice" type="button" disabled={!!syncBusy} onClick={() => { void runSync('pull') }}>
+                  <span><DownloadSimple /><strong>{syncBusy === 'pull' ? tx('正在读取差异...', 'Reading changes...') : tx('预览从 Hub 获取', 'Preview Hub download')}</strong></span>
+                  <small>{tx('只读取差异，不会修改本机资料', 'Reads changes without modifying local data')}</small>
+                  <ArrowRight />
+                </button>
+              ) : (
+                <div className="ledger-sync-preview">
+                  <div className="ledger-sync-preview-head">
+                    <strong>{tx('本次恢复会影响', 'Recovery impact')}</strong>
+                    <button type="button" disabled={!!syncBusy} onClick={() => setPullPreview(null)}>{tx('重新预览', 'Refresh')}</button>
+                  </div>
+                  <dl>
+                    <div><dt>{tx('新增', 'Create')}</dt><dd>{previewSummary.create || 0}</dd></div>
+                    <div><dt>{tx('更新', 'Update')}</dt><dd>{previewSummary.update || 0}</dd></div>
+                    <div className={(previewSummary.delete || 0) > 0 ? 'is-warning' : ''}><dt>{tx('删除', 'Delete')}</dt><dd>{previewSummary.delete || 0}</dd></div>
+                    <div><dt>{tx('不变', 'Unchanged')}</dt><dd>{previewSummary.skip || 0}</dd></div>
+                    <div className={(previewSummary.conflict || 0) > 0 ? 'is-warning' : ''}><dt>{tx('冲突', 'Conflict')}</dt><dd>{previewSummary.conflict || 0}</dd></div>
+                  </dl>
+                  {previewSkipped > 0 && <p>{tx(`${previewSkipped} 个“仅本机”历史副本会被同步策略跳过。`, `${previewSkipped} historical local-only copies will be skipped by sync policy.`)}</p>}
+                  <button className="ledger-confirm-pull" type="button" disabled={!!syncBusy} onClick={() => { void runSync('pull') }}>
+                    <DownloadSimple />{syncBusy === 'pull' ? tx('正在恢复...', 'Restoring...') : tx('确认恢复到本机', 'Confirm recovery')}
+                  </button>
+                </div>
+              )}
+              <button className="ledger-sync-choice" type="button" disabled={!!syncBusy || !!pullPreview} onClick={() => { void runSync('push') }}>
+                <span><UploadSimple /><strong>{tx('上传本机资产', 'Upload local assets')}</strong></span>
+                <small>{tx('上传前会生成不含凭证值的 MCP portable definition', 'Creates a credential-free MCP portable definition before upload')}</small>
+                <ArrowRight />
+              </button>
+            </>
+          ) : (
+            <div className="ledger-cloud-empty">
+              <Cloud weight="duotone" />
+              <strong>{tx('尚未连接 Vola Hub', 'Vola Hub is not connected')}</strong>
+              <p>{tx('连接同一云账号后，portable assets 才能在多台电脑间使用。', 'Connect the same cloud account to use portable assets across computers.')}</p>
+              <button className="ledger-primary-button" type="button" onClick={() => navigate('/settings/profile#cloud-account')}>{tx('连接云账号', 'Connect cloud account')}</button>
+            </div>
+          )}
+        </section>
+      </div>
+    )
+  }
 
   return (
-    <div className="page home-page dashboard-redesign-page">
-      {error && <div className="alert alert-warn">{error}</div>}
-
-      {teamNotifications.length > 0 && (
-        <div className="alert alert-success team-update-notification-banner" style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          background: 'linear-gradient(135deg, rgba(190, 46, 221, 0.08) 0%, rgba(190, 46, 221, 0.03) 100%)',
-          borderColor: 'rgba(190, 46, 221, 0.3)',
-          color: '#8c11ad',
-          padding: '16px 20px',
-          boxShadow: '0 8px 32px 0 rgba(190, 46, 221, 0.06)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{
-              display: 'inline-block',
-              width: '10px',
-              height: '10px',
-              borderRadius: '50%',
-              backgroundColor: '#be2edd',
-              boxShadow: '0 0 8px #be2edd',
-              animation: 'pulse 1.5s infinite'
-            }} />
-            <span style={{ fontWeight: 500, fontSize: '13px' }}>
-              {tx(
-                `团队共享技能有 ${teamNotifications.length} 个新版本发布，请前往团队资料库一键更新。`,
-                `There are ${teamNotifications.length} updates available for team shared skills. Please update in the Team Library.`
-              )}
-            </span>
-          </div>
-          <Link to="/team" className="btn btn-primary btn-sm" style={{
-            textDecoration: 'none',
-            background: 'linear-gradient(135deg, #be2edd 0%, #e056fd 100%)',
-            border: 'none',
-            borderRadius: '10px',
-            color: '#fff',
-            padding: '6px 16px',
-            fontWeight: 600,
-            fontSize: '12px',
-            boxShadow: '0 4px 12px rgba(190, 46, 221, 0.2)',
-            transition: 'all 0.2s ease',
-            cursor: 'pointer'
-          }}>
-            {tx('立即去更新', 'Update Now')}
-          </Link>
+    <div className="ledger-page">
+      <header className="ledger-page-header">
+        <div>
+          <span className="ledger-eyebrow">{mode === 'library' ? tx('私有资产', 'Private assets') : tx('设备台账', 'Device ledger')}</span>
+          <h2>{mode === 'library' ? tx('资料库', 'Library') : tx('我的设备资料', 'My device assets')}</h2>
+          <p>{mode === 'library'
+            ? tx('统一查看 Markdown、Skill、MCP 和 Memory 的来源与使用范围。', 'Review the source and availability of Markdown, Skills, MCP, and Memory.')
+            : tx('确认哪些资料能在当前电脑使用，哪些仍需要路径、安装或凭证。', 'See what is usable on this computer and what still needs a path, install, or credential.')}</p>
         </div>
+        <div className="ledger-header-actions">
+          <button className="ledger-icon-button" type="button" aria-label={tx('同步', 'Sync')} title={tx('同步', 'Sync')} onClick={() => setSyncOpen(true)}><ArrowsClockwise /></button>
+          <button className="ledger-context-button" type="button" disabled={contextAssets.length === 0} onClick={() => { void openContextPackage() }}><Stack />{contextAssets.length > 0 ? tx(`上下文包 ${contextAssets.length}`, `Context package ${contextAssets.length}`) : tx('上下文包', 'Context package')}</button>
+          <button className="ledger-primary-button" type="button" onClick={() => openAddDialog()}><Plus />{tx('添加资料', 'Add source')}</button>
+        </div>
+      </header>
+
+      {message && <div className="ledger-inline-message is-success">{message}</div>}
+      {error && <div className="ledger-inline-message is-error">{error}</div>}
+
+      <div className="ledger-device-strip">
+        <span><DesktopTower weight="duotone" /><strong>{currentDevice?.name || tx('当前电脑', 'This computer')}</strong></span>
+        <span className={cloud?.connected ? 'is-ready' : 'is-muted'}><Cloud />{cloud?.connected ? tx('Hub 已连接', 'Hub connected') : tx('仅本机', 'Local only')}</span>
+        <span><HardDrives />{tx(`${devices?.devices.length || 1} 台设备`, `${devices?.devices.length || 1} devices`)}</span>
+        <span>{tx('最近上传', 'Last upload')} {formatTime(currentDevice?.last_push_at, locale, tx)}</span>
+      </div>
+
+      {attentionCount > 0 && (
+        <button className="ledger-attention-row" type="button" onClick={() => setTypeFilter('all')}>
+          <WarningCircle weight="fill" />
+          <strong>{tx(`${attentionCount} 项需要处理`, `${attentionCount} items need attention`)}</strong>
+          <span>{tx('包括待安装 Skill、缺少路径或凭证的资料。', 'Includes pending Skill installs and assets missing paths or credentials.')}</span>
+          <ArrowRight />
+        </button>
       )}
 
-      {offlineCount > 0 && (
-        <div className="alert alert-warn team-update-notification-banner" style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          background: 'linear-gradient(135deg, rgba(235, 77, 75, 0.08) 0%, rgba(235, 77, 75, 0.03) 100%)',
-          borderColor: 'rgba(235, 77, 75, 0.3)',
-          color: '#eb4d4b',
-          padding: '16px 20px',
-          boxShadow: '0 8px 32px 0 rgba(235, 77, 75, 0.06)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{
-              display: 'inline-block',
-              width: '10px',
-              height: '10px',
-              borderRadius: '50%',
-              backgroundColor: '#eb4d4b',
-              boxShadow: '0 0 8px #eb4d4b',
-              animation: 'pulse 1.5s infinite'
-            }} />
-            <span style={{ fontWeight: 500, fontSize: '13px' }}>
-              {tx(
-                `检测到有 ${offlineCount} 个共享 HTTP MCP 处于离线状态，这可能会影响您的 AI 客户端正常使用。`,
-                `Detected ${offlineCount} shared HTTP MCP server(s) offline. This might affect your AI assistant.`
-              )}
-            </span>
-          </div>
-          <Link to="/team" className="btn btn-sm" style={{
-            textDecoration: 'none',
-            background: 'linear-gradient(135deg, #eb4d4b 0%, #ff7979 100%)',
-            border: 'none',
-            borderRadius: '10px',
-            color: '#fff',
-            padding: '6px 16px',
-            fontWeight: 600,
-            fontSize: '12px',
-            boxShadow: '0 4px 12px rgba(235, 77, 75, 0.2)',
-            transition: 'all 0.2s ease',
-            cursor: 'pointer'
-          }}>
-            {tx('查看详情', 'View Details')}
-          </Link>
+      <div className="ledger-toolbar">
+        <label className="ledger-search">
+          <MagnifyingGlass />
+          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={tx('搜索名称、路径或来源', 'Search name, path, or source')} />
+        </label>
+        <div className="ledger-segments" role="group" aria-label={tx('资产类型', 'Asset type')}>
+          {(['all', 'document', 'skill', 'mcp', 'memory'] as const).map((type) => (
+            <button key={type} className={typeFilter === type ? 'is-active' : ''} type="button" onClick={() => setTypeFilter(type)}>
+              {type === 'all' ? tx('全部', 'All') : typeLabel(type, tx)}
+            </button>
+          ))}
         </div>
-      )}
+      </div>
 
-      <section className="dashboard-platform-panel" aria-label={tx('连接方式', 'Connection methods')}>
-        <div className="dashboard-section-head">
-          <div>
-            <h3>{tx('连接 Agent 到个人数据 Hub', 'Connect agents to your data hub')}</h3>
-            <p>{tx('连接后，Agent 可以读取被授权的 profile、memory、projects、skills 和 vault 资料。绿色表示当前账户已有这种连接。', 'After connection, agents can read authorized profile, memory, projects, skills, and vault material. Green means this account already has that connection type.')}</p>
-          </div>
-          <Link to="/connections" className="dashboard-card-link">{tx('管理连接', 'Manage connections')}</Link>
-        </div>
-        <div className="dashboard-platform-grid">
-          {connectionMethods.map((method) => {
-            const connected = hasConnectedPlatform(connections, grants, method.aliases)
-            return (
-              <Link key={method.id} to={method.to} state={method.state} className={connected ? 'dashboard-platform-card is-connected' : 'dashboard-platform-card'}>
-                <span className={`dashboard-platform-icon platform-${method.id}`} aria-hidden="true">
-                  <PlatformIcon id={method.id} />
-                </span>
-                <span className="dashboard-platform-copy">
-                  <strong>{method.name}</strong>
-                  <small>{method.description}</small>
-                  <em>{connected ? tx('已连接', 'Connected') : tx('未连接', 'Not connected')}</em>
-                </span>
-              </Link>
-            )
-          })}
-        </div>
-      </section>
+      <div className="ledger-workspace">
+        <section className="ledger-table-wrap">
+          <table className="ledger-table">
+            <thead><tr><th className="ledger-selection-cell"><input type="checkbox" aria-label={tx('选择当前列表前五项', 'Select the first five visible assets')} checked={visibleContextAssets.length > 0 && visibleContextAssets.every((asset) => contextAssetIDs.includes(asset.id))} onChange={(event) => setFilteredContextSelection(event.target.checked)} /></th><th>{tx('名称', 'Name')}</th><th>{tx('类型', 'Type')}</th><th>{tx('范围', 'Scope')}</th><th>{tx('当前设备', 'This device')}</th><th>{tx('其他设备', 'Other devices')}</th><th>{tx('来源', 'Source')}</th></tr></thead>
+            <tbody>
+              {filteredAssets.map((asset) => (
+                <tr
+                  key={asset.id}
+                  className={`${selected?.id === asset.id ? 'is-selected' : ''} ${contextAssetIDs.includes(asset.id) ? 'is-context-selected' : ''}`.trim()}
+                  tabIndex={0}
+                  aria-selected={selected?.id === asset.id}
+                  onClick={() => setSelectedID(asset.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setSelectedID(asset.id)
+                    }
+                  }}
+                >
+                  <td className="ledger-selection-cell" onClick={(event) => event.stopPropagation()}><input type="checkbox" aria-label={tx(`选择 ${asset.name}`, `Select ${asset.name}`)} checked={contextAssetIDs.includes(asset.id)} disabled={asset.type === 'mcp' && asset.currentStatus !== 'ready'} onChange={() => toggleContextAsset(asset)} /></td>
+                  <td><span className={`ledger-table-icon is-${asset.type}`}><AssetIcon type={asset.type} /></span><span><strong>{asset.name}</strong><small>{asset.path}</small></span></td>
+                  <td>{typeLabel(asset.type, tx)}</td>
+                  <td><span className={`ledger-scope is-${asset.scope}`}>{scopeLabel(asset.scope, tx)}</span></td>
+                  <td><span className="ledger-status"><StatusDot status={asset.currentStatus} />{asset.currentLabel}</span></td>
+                  <td>{asset.otherLabel}</td>
+                  <td>{asset.source}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {filteredAssets.length === 0 && <div className="ledger-empty-table"><FolderOpen weight="duotone" /><strong>{tx('没有匹配的资料', 'No matching assets')}</strong><span>{tx('修改搜索条件，或添加一份本机资料。', 'Change the filters or add a local source.')}</span></div>}
+        </section>
 
-      <section className="dashboard-main-grid">
-        <DashboardFileBrowser stats={stats} initialSnapshotEntries={treeEntries} localMode={localMode} onDataChange={() => { void loadOverview() }} />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0px' }}>
-          <aside className="dashboard-summary-panel">
-            <div className="dashboard-section-head compact">
-              <h3>{tx('摘要', 'Summary')}</h3>
-            </div>
-            <div className="dashboard-summary-list">
-              {summaryItems.map((item) => (
-                <div key={item.label} className={item.compact ? 'dashboard-summary-item is-compact' : 'dashboard-summary-item'}>
-                  <span>{item.label}</span>
-                  <strong>{item.value}</strong>
+        <aside className="ledger-inspector">
+          {selected ? (
+            <>
+              <div className="ledger-inspector-title">
+                <span className={`ledger-asset-icon is-${selected.type}`}><AssetIcon type={selected.type} /></span>
+                <div><span>{typeLabel(selected.type, tx)}</span><h3>{selected.name}</h3><p>{selected.source}</p></div>
+              </div>
+              <div className="ledger-inspector-actions">
+                <button type="button" onClick={() => { void copyText(selected.type === 'document' ? documentReadPath(selected, readStatus) : selected.path, tx('路径已复制。', 'Path copied.')) }}><Copy />{tx('复制路径', 'Copy path')}</button>
+                <button
+                  type="button"
+                  onClick={() => copyAgentPrompt(selected)}
+                  disabled={selected.type === 'mcp' && selected.currentStatus !== 'ready'}
+                  title={selected.type === 'mcp' && selected.currentStatus !== 'ready' ? tx('完成当前设备的路径和凭证配置后才能交给 Agent', 'Configure this device before using the MCP with an Agent') : undefined}
+                ><ShieldCheck />{selected.type === 'mcp' && selected.currentStatus !== 'ready' ? tx('MCP 待配置', 'MCP needs setup') : tx('交给 Agent', 'Use with Agent')}</button>
+              </div>
+              <div className="ledger-detail-section">
+                <h4>{tx('来源链', 'Provenance')}</h4>
+                <div className="ledger-provenance">
+                  <div className={readStatus?.original_exists ? 'is-ready' : selected.originalPath ? 'is-warning' : 'is-muted'}><span><Path /></span><p><strong>{tx('原始来源', 'Original source')}</strong><code>{readStatus?.original_path || selected.originalPath || tx('由 Vola Hub 管理', 'Managed by Vola Hub')}</code></p></div>
+                  <ArrowRight />
+                  <div className="is-ready"><span><Cloud /></span><p><strong>Vola Hub</strong><code>{readStatus?.hub_path || selected.hubPath || selected.path}</code></p></div>
+                  <ArrowRight />
+                  <div className={selected.currentStatus === 'warning' || selected.currentStatus === 'conflict' ? 'is-warning' : 'is-ready'}><span><DesktopTower /></span><p><strong>{currentDevice?.name || tx('当前设备', 'This device')}</strong><code>{selected.type === 'document' ? documentReadMode(readStatus, tx) : selected.currentLabel}</code></p></div>
                 </div>
+                {readStatus?.message && <p className="ledger-source-note">{readStatus.message}</p>}
+              </div>
+              <div className="ledger-detail-section">
+                <h4>{tx('同步范围', 'Sync scope')}</h4>
+                {selected.type === 'memory' ? (
+                  <p className="ledger-policy-note">{tx('随 Hub Memory 整体同步', 'Included in Hub-wide Memory sync')}</p>
+                ) : (
+                  <div className="ledger-policy-control">
+                    <button className={selected.scope === 'local_only' ? 'is-active' : ''} type="button" onClick={() => { void saveScope(selected, 'local_only') }}>{tx('仅本机', 'This device')}</button>
+                    <button className={selected.scope === 'personal_devices' ? 'is-active' : ''} type="button" onClick={() => { void saveScope(selected, 'personal_devices') }}>{tx('我的设备', 'My devices')}</button>
+                    <button className={selected.scope === 'team' ? 'is-active' : ''} type="button" onClick={() => { void saveScope(selected, 'team') }}>{tx('团队共享', 'Team')}</button>
+                  </div>
+                )}
+              </div>
+              {selected.type === 'mcp' && (
+                <div className="ledger-detail-section">
+                  <h4>{tx('设备安全边界', 'Per-device security')}</h4>
+                  <div className="ledger-security-list">
+                    <span><Key />{selected.envKeys?.length ? tx(`${selected.envKeys.length} 个环境变量只保留名称`, `${selected.envKeys.length} environment variable names only`) : tx('没有环境变量凭证', 'No environment credentials')}</span>
+                    <span><Path />{selected.pathBindings?.length ? tx(`${selected.pathBindings.length} 个路径需要重新绑定`, `${selected.pathBindings.length} paths need rebinding`) : tx('没有已识别的绝对路径', 'No absolute path detected')}</span>
+                  </div>
+                </div>
+              )}
+              <div className="ledger-detail-section">
+                <h4>{tx('状态', 'Status')}</h4>
+                <dl className="ledger-detail-list">
+                  <div><dt>{tx('当前设备', 'This device')}</dt><dd><StatusDot status={selected.currentStatus} />{selected.currentLabel}</dd></div>
+                  <div><dt>{tx('其他设备', 'Other devices')}</dt><dd>{selected.otherLabel}</dd></div>
+                  <div><dt>{tx('来源设备', 'Source device')}</dt><dd>{String(selected.metadata.source_device_id || selected.metadata.device_name || tx('未记录', 'Not recorded'))}</dd></div>
+                  {selected.metadata.checksum && <div><dt>{tx('登记校验', 'Recorded checksum')}</dt><dd><code>{String(selected.metadata.checksum)}</code></dd></div>}
+                  <div><dt>{tx('最近更新', 'Last updated')}</dt><dd>{formatTime(selected.updatedAt, locale, tx)}</dd></div>
+                  <div><dt>{tx('Git', 'Git')}</dt><dd>{selected.type === 'document' ? tx('portable copy 不进入 Git', 'Portable copy excluded from Git') : tx('由资产策略管理', 'Managed by asset policy')}</dd></div>
+                </dl>
+              </div>
+              <div className="ledger-footer-actions">
+                <button type="button" onClick={() => navigate(selected.type === 'skill' ? '/skills' : selected.type === 'mcp' ? '/mcp-hub' : selected.type === 'document' ? '/project-docs' : '/memory')}>{tx('打开管理页', 'Open manager')}<ArrowRight /></button>
+                <button type="button" onClick={() => setSyncOpen(true)}>{tx('同步到设备', 'Sync to devices')}<ArrowsClockwise /></button>
+              </div>
+            </>
+          ) : (
+            <div className="ledger-empty-inspector">{tx('选择一项资料查看来源和设备状态。', 'Select an asset to inspect its source and device status.')}</div>
+          )}
+        </aside>
+      </div>
+
+      {syncOpen && renderSyncDialog()}
+      {contextOpen && (
+        <div className="ledger-dialog-backdrop" onClick={() => setContextOpen(false)}>
+          <section className="ledger-dialog ledger-context-dialog" role="dialog" aria-modal="true" aria-labelledby="context-dialog-title" onClick={(event) => event.stopPropagation()}>
+            <div className="ledger-dialog-head"><div><span>{tx('交给本机 Agent', 'Use with local Agent')}</span><h3 id="context-dialog-title">{tx('预览上下文包', 'Preview context package')}</h3></div><button type="button" aria-label={tx('关闭', 'Close')} onClick={() => setContextOpen(false)}><X /></button></div>
+            <div className="ledger-context-summary"><Stack /><span><strong>{tx(`${contextAssets.length} 项资料`, `${contextAssets.length} assets`)}</strong><small>{contextAssets.length < 3 ? tx('建议再选择几项关键资料，最多 5 项。', 'Consider selecting 3-5 key assets.') : tx('已按来源和当前设备状态生成。', 'Built from provenance and current-device status.')}</small></span></div>
+            <label className="ledger-context-question" htmlFor="context-question"><span>{tx('这次要解决什么问题？', 'What should the Agent answer?')}</span><input id="context-question" maxLength={1000} value={contextQuestion} onChange={(event) => setContextQuestion(event.target.value)} placeholder={tx('可选：写下问题或任务', 'Optional: enter a question or task')} /></label>
+            <div className="ledger-context-assets">
+              {contextAssets.map((asset) => (
+                <div key={asset.id}><span className={`ledger-table-icon is-${asset.type}`}><AssetIcon type={asset.type} /></span><p><strong>{asset.name}</strong><small>{asset.type === 'document' ? documentReadPath(asset, contextReadStatuses[asset.id]) : asset.path}</small></p><button type="button" aria-label={tx(`移除 ${asset.name}`, `Remove ${asset.name}`)} title={tx('移除', 'Remove')} onClick={() => toggleContextAsset(asset)}><X /></button></div>
               ))}
             </div>
-          </aside>
-
-          <AgentAuditStream />
+            <label className="ledger-context-preview"><span>{contextLoading ? tx('正在确认每份文档的实际读取路径...', 'Resolving the read path for each document...') : tx('Agent Prompt', 'Agent Prompt')}</span><textarea readOnly value={contextPrompt} /></label>
+            <div className="ledger-dialog-actions"><button type="button" onClick={() => { setContextAssetIDs([]); setContextOpen(false) }}>{tx('清空选择', 'Clear selection')}</button><button className="ledger-primary-button" type="button" disabled={contextLoading || !contextPrompt} onClick={() => { void copyText(contextPrompt, tx('上下文包已复制。', 'Context package copied.')) }}><Copy />{tx('复制给 Agent', 'Copy for Agent')}</button></div>
+          </section>
         </div>
-      </section>
+      )}
+      {renderAddDialog()}
     </div>
   )
 }

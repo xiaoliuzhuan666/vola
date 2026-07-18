@@ -6,12 +6,16 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/agi-bar/vola/internal/models"
 	"github.com/agi-bar/vola/internal/services"
+	sqlitestorage "github.com/agi-bar/vola/internal/storage/sqlite"
 	"github.com/google/uuid"
 )
 
@@ -127,6 +131,436 @@ func TestTreeSyntheticConversationBundleGetsBundleContext(t *testing.T) {
 	}
 	if got := child["name"]; got != "conversation.md" {
 		t.Fatalf("child name = %v, want conversation.md", got)
+	}
+}
+
+func TestTreeSnapshotMissingPathReturnsEmptySnapshot(t *testing.T) {
+	fileTree := services.NewFileTreeServiceWithRepo(stubFileTreeRepo{})
+	ts, _ := newTestServerWithFileTree(fileTree)
+	defer ts.Close()
+
+	resp, err := authGet(ts, "/api/tree/snapshot?path=%2Fsettings")
+	if err != nil {
+		t.Fatalf("GET missing tree snapshot: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	body := parseJSON(resp)
+	if got := body["path"]; got != "/settings" {
+		t.Fatalf("path = %v, want /settings", got)
+	}
+	entries, ok := body["entries"].([]interface{})
+	if !ok {
+		t.Fatalf("entries = %T, want array", body["entries"])
+	}
+	if len(entries) != 0 {
+		t.Fatalf("entries length = %d, want 0", len(entries))
+	}
+}
+
+func TestLocalLibraryMarkdownClassificationRecognizesCodexFiles(t *testing.T) {
+	cases := []struct {
+		name     string
+		path     string
+		title    string
+		content  string
+		category string
+		generic  bool
+	}{
+		{
+			name:     "skill markdown",
+			path:     "/Users/demo/.agents/skills/release/SKILL.md",
+			title:    "Release Skill",
+			content:  "# Release Skill\n\nUse when publishing releases.",
+			category: "skill",
+			generic:  true,
+		},
+		{
+			name:     "agent instructions",
+			path:     "/Users/demo/work/project/AGENTS.md",
+			title:    "Agent Instructions",
+			content:  "# Agent Instructions\n\nKeep project rules here.",
+			category: "agent-instructions",
+			generic:  true,
+		},
+		{
+			name:     "codex note",
+			path:     "/Users/demo/.codex/rules/local.md",
+			title:    "Local Rules",
+			content:  "# Local Rules\n\nUser preferences.",
+			category: "codex-note",
+			generic:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			category, generic := classifyLocalMarkdown(tc.path, tc.title, tc.content)
+			if category != tc.category || generic != tc.generic {
+				t.Fatalf("classifyLocalMarkdown() = (%q, %v), want (%q, %v)", category, generic, tc.category, tc.generic)
+			}
+		})
+	}
+}
+
+func TestBuildLocalDocumentPreviewReadsSafeMarkdown(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	path := filepath.Join(root, "agent-review.md")
+	content := "# Agent Review\n\n## Source\n\nUse this as reviewed context.\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write markdown: %v", err)
+	}
+
+	preview, err := buildLocalDocumentPreview(path)
+	if err != nil {
+		t.Fatalf("buildLocalDocumentPreview: %v", err)
+	}
+	if preview.Title != "Agent Review" {
+		t.Fatalf("title = %q, want Agent Review", preview.Title)
+	}
+	if preview.Content != content {
+		t.Fatalf("content = %q, want %q", preview.Content, content)
+	}
+	if preview.SourceMode != "original" || preview.Truncated {
+		t.Fatalf("unexpected preview metadata: %+v", preview)
+	}
+	if len(preview.HeadingItems) == 0 {
+		t.Fatalf("expected heading items: %+v", preview)
+	}
+}
+
+func TestBuildLocalDocumentPreviewSkipsProtectedUserFolders(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "Music", "notes.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir music: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("# Private Media Notes\n"), 0o644); err != nil {
+		t.Fatalf("write markdown: %v", err)
+	}
+
+	_, err := buildLocalDocumentPreview(path)
+	if err == nil {
+		t.Fatal("expected protected folder preview error")
+	}
+	if !strings.Contains(err.Error(), "protected media or app folder") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBuildLocalDocumentPreviewRejectsSymlinkPath(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	target := filepath.Join(root, "target.md")
+	link := filepath.Join(root, "linked.md")
+	if err := os.WriteFile(target, []byte("# Linked\n"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	_, err := buildLocalDocumentPreview(link)
+	if err == nil {
+		t.Fatal("expected symlink preview error")
+	}
+	if !strings.Contains(err.Error(), "symlinked files") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func localPreviewTestTempDir(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", root, err)
+	}
+	return resolved
+}
+
+func TestBuildLocalKnowledgeIndexLinksConceptsAndBacklinks(t *testing.T) {
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "knowledge-app")
+	docsDir := filepath.Join(projectDir, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "package.json"), []byte(`{"name":"knowledge-app"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+	readme := "# Knowledge App\n\ntags: [Vola, MCP]\n\nUse [[MCP Hub]] and [architecture](docs/architecture.md).\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte(readme), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	architecture := "# MCP Hub\n\n## Sync Flow\n\nBack to [home](../README.md). #KnowledgeGraph\n"
+	if err := os.WriteFile(filepath.Join(docsDir, "architecture.md"), []byte(architecture), 0o644); err != nil {
+		t.Fatalf("write architecture: %v", err)
+	}
+
+	index, err := buildLocalKnowledgeIndex(context.Background(), []string{root}, 20, 20)
+	if err != nil {
+		t.Fatalf("buildLocalKnowledgeIndex: %v", err)
+	}
+	if index.Version != localKnowledgeIndexVersion {
+		t.Fatalf("version = %q", index.Version)
+	}
+	if len(index.Documents) != 2 {
+		t.Fatalf("documents = %d, want 2: %+v", len(index.Documents), index.Documents)
+	}
+	if len(index.Tree) != 3 {
+		t.Fatalf("tree sections = %d, want 3", len(index.Tree))
+	}
+	readmePath := filepath.Join(projectDir, "README.md")
+	architecturePath := filepath.Join(docsDir, "architecture.md")
+	var readmeDoc, architectureDoc *localKnowledgeDocument
+	for i := range index.Documents {
+		switch index.Documents[i].Path {
+		case readmePath:
+			readmeDoc = &index.Documents[i]
+		case architecturePath:
+			architectureDoc = &index.Documents[i]
+		}
+	}
+	if readmeDoc == nil || architectureDoc == nil {
+		t.Fatalf("expected readme and architecture docs, got %+v", index.Documents)
+	}
+	hasResolvedArchitectureLink := false
+	for _, link := range readmeDoc.OutgoingLinks {
+		if link.TargetPath == architecturePath && link.Resolved {
+			hasResolvedArchitectureLink = true
+		}
+	}
+	if !hasResolvedArchitectureLink {
+		t.Fatalf("expected README to link to architecture, links=%+v", readmeDoc.OutgoingLinks)
+	}
+	hasReadmeBacklink := false
+	for _, backlink := range architectureDoc.Backlinks {
+		if backlink.SourcePath == readmePath {
+			hasReadmeBacklink = true
+		}
+	}
+	if !hasReadmeBacklink {
+		t.Fatalf("expected architecture backlink from README, backlinks=%+v", architectureDoc.Backlinks)
+	}
+	foundConcept := false
+	for _, concept := range index.Concepts {
+		if concept.Name == "MCP Hub" && concept.Count >= 1 {
+			foundConcept = true
+			break
+		}
+	}
+	if !foundConcept {
+		t.Fatalf("expected MCP Hub concept, concepts=%+v", index.Concepts)
+	}
+	if !strings.Contains(index.Compile.Prompt, readmePath) || !strings.Contains(index.Compile.Prompt, ".vola/index") {
+		t.Fatalf("compile prompt missing expected paths or output dir: %s", index.Compile.Prompt)
+	}
+}
+
+func TestSearchLocalKnowledgeIndexScoresAndFilters(t *testing.T) {
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{
+				Title:       "Release Checklist",
+				Path:        "/tmp/app/docs/release.md",
+				ProjectName: "app",
+				Category:    "project",
+				Summary:     "Steps for shipping a Vola desktop release.",
+				Concepts:    []string{"release", "desktop"},
+				UpdatedAt:   "2026-07-09T10:00:00Z",
+			},
+			{
+				Title:       "Design Notes",
+				Path:        "/tmp/app/docs/design.md",
+				ProjectName: "app",
+				Category:    "design",
+				Summary:     "Visual notes for navigation.",
+				Concepts:    []string{"design"},
+				UpdatedAt:   "2026-07-08T10:00:00Z",
+			},
+		},
+	}
+	results := searchLocalKnowledgeIndex(index, localContextSearchRequest{Query: "desktop release", Project: "app"}, 10)
+	if len(results) != 1 {
+		t.Fatalf("results = %+v", results)
+	}
+	if results[0].Title != "Release Checklist" || results[0].Score <= 0 {
+		t.Fatalf("unexpected top result: %+v", results[0])
+	}
+}
+
+func TestLocalContextFTSSaveAndSearch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{
+				Title:       "Desktop Release Notes",
+				Path:        "/tmp/vola/docs/release.md",
+				ProjectName: "vola",
+				Category:    "project",
+				Summary:     "Desktop release verification and updater notes.",
+				Concepts:    []string{"release", "desktop"},
+				Headings:    []string{"Verification"},
+				UpdatedAt:   "2026-07-09T10:00:00Z",
+				SizeBytes:   128,
+			},
+		},
+	}
+	if err := saveLocalContextFTSIndex(context.Background(), "task-1", index); err != nil {
+		t.Fatalf("save FTS index: %v", err)
+	}
+	results, taskID, err := searchLocalContextFTS(context.Background(), localContextSearchRequest{Query: "desktop release"}, 5)
+	if err != nil {
+		t.Fatalf("search FTS: %v", err)
+	}
+	if taskID != "task-1" {
+		t.Fatalf("taskID = %q, want task-1", taskID)
+	}
+	if len(results) != 1 || results[0].Path != "/tmp/vola/docs/release.md" {
+		t.Fatalf("unexpected FTS results: %+v", results)
+	}
+	if err := services.NewLocalContextService().ClearIndex(context.Background()); err != nil {
+		t.Fatalf("clear FTS index: %v", err)
+	}
+	results, taskID, err = searchLocalContextFTS(context.Background(), localContextSearchRequest{Query: "desktop release"}, 5)
+	if err != nil || len(results) != 0 || taskID != "" {
+		t.Fatalf("cleared FTS remained searchable: taskID=%q results=%+v err=%v", taskID, results, err)
+	}
+}
+
+func TestReadLocalContextSnippetsReadsIndexedMarkdown(t *testing.T) {
+	root := localPreviewTestTempDir(t)
+	docPath := filepath.Join(root, "notes.md")
+	content := "# Notes\n\nFirst line.\n\nThe needle appears in this paragraph with useful context.\n\nLast line.\n"
+	if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+	index := &localKnowledgeIndexResponse{
+		Documents: []localKnowledgeDocument{
+			{Title: "Notes", Path: docPath, Summary: "First line."},
+		},
+	}
+	snippets, warnings := readLocalContextSnippets(index, []string{docPath}, "needle", 80)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %+v", warnings)
+	}
+	if len(snippets) != 1 {
+		t.Fatalf("snippets = %+v", snippets)
+	}
+	if !strings.Contains(snippets[0].Snippet, "needle") {
+		t.Fatalf("snippet does not contain query: %+v", snippets[0])
+	}
+	if snippets[0].StartLine == 0 || snippets[0].EndLine == 0 {
+		t.Fatalf("expected line numbers, got %+v", snippets[0])
+	}
+	if len(snippets[0].ReadChecksum) != 64 || snippets[0].ChecksumScope != "full_file" {
+		t.Fatalf("expected SHA-256 checksum, got %+v", snippets[0])
+	}
+}
+
+func TestLocalKnowledgeGitStatusAndStaging(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	repo := t.TempDir()
+	runGitTestCommand(t, repo, "init")
+	runGitTestCommand(t, repo, "config", "user.email", "test@example.com")
+	runGitTestCommand(t, repo, "config", "user.name", "Vola Test")
+
+	if err := os.WriteFile(filepath.Join(repo, "package.json"), []byte(`{"name":"docs-git-test"}`), 0o644); err != nil {
+		t.Fatalf("write package.json: %v", err)
+	}
+	runGitTestCommand(t, repo, "add", "package.json")
+	runGitTestCommand(t, repo, "commit", "-m", "initial")
+
+	docsDir := filepath.Join(repo, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	docPath := filepath.Join(docsDir, "notes.md")
+	if err := os.WriteFile(docPath, []byte("# Notes\n\nDraft project notes.\n"), 0o644); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+
+	index, err := buildLocalKnowledgeIndex(context.Background(), []string{repo}, 20, 20)
+	if err != nil {
+		t.Fatalf("buildLocalKnowledgeIndex: %v", err)
+	}
+	var doc *localKnowledgeDocument
+	for i := range index.Documents {
+		if index.Documents[i].Path == docPath {
+			doc = &index.Documents[i]
+			break
+		}
+	}
+	if doc == nil {
+		t.Fatalf("expected notes doc in index: %+v", index.Documents)
+	}
+	if !sameGitTestPath(doc.GitRoot, repo) || doc.GitRelativePath != "docs/notes.md" {
+		t.Fatalf("unexpected git location: root=%q rel=%q", doc.GitRoot, doc.GitRelativePath)
+	}
+	if doc.GitTracked || doc.GitStaged || doc.GitIgnored {
+		t.Fatalf("new markdown should start untracked and unstaged: %+v", doc)
+	}
+
+	if err := runLocalLibraryGitStageCommand(context.Background(), repo, []string{"docs/notes.md"}, localLibraryGitActionStage); err != nil {
+		t.Fatalf("stage markdown: %v", err)
+	}
+	staged := inspectLocalKnowledgeGitStatus(context.Background(), docPath)
+	if !staged.GitTracked || !staged.GitStaged || staged.GitIgnored {
+		t.Fatalf("expected staged markdown, got %+v", staged)
+	}
+
+	if err := runLocalLibraryGitStageCommand(context.Background(), repo, []string{"docs/notes.md"}, localLibraryGitActionUnstage); err != nil {
+		t.Fatalf("unstage markdown: %v", err)
+	}
+	unstaged := inspectLocalKnowledgeGitStatus(context.Background(), docPath)
+	if unstaged.GitStaged || unstaged.GitTracked || unstaged.GitIgnored {
+		t.Fatalf("expected markdown back to untracked and unstaged, got %+v", unstaged)
+	}
+}
+
+func runGitTestCommand(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(output))
+	}
+}
+
+func sameGitTestPath(left, right string) bool {
+	left = filepath.Clean(left)
+	right = filepath.Clean(right)
+	if resolved, err := filepath.EvalSymlinks(left); err == nil {
+		left = filepath.Clean(resolved)
+	}
+	if resolved, err := filepath.EvalSymlinks(right); err == nil {
+		right = filepath.Clean(resolved)
+	}
+	return left == right
+}
+
+func TestArchivedAgentProfileRulesSummaryFitsMemoryLimit(t *testing.T) {
+	longPath := "/Users/demo/.codex/plugins/cache/" + strings.Repeat("nested-directory/", 80) + "SKILL.md"
+	rules := make([]sqlitestorage.AgentProfileRule, 0, 40)
+	for i := 0; i < 40; i++ {
+		rules = append(rules, sqlitestorage.AgentProfileRule{
+			Title:       strings.Repeat("Very long imported Codex rule title ", 80),
+			SourcePaths: []string{longPath, longPath + ".backup"},
+		})
+	}
+
+	summary := renderArchivedAgentProfileRulesSummary("codex", "/platforms/codex/agent/profile-rules.md", 512*1024, rules)
+	if len(summary) >= localPlatformProfileContentLimitBytes {
+		t.Fatalf("summary length = %d, want under %d", len(summary), localPlatformProfileContentLimitBytes)
+	}
+	if !strings.Contains(summary, "Full archive: `/platforms/codex/agent/profile-rules.md`") ||
+		!strings.Contains(summary, "...and ") {
+		t.Fatalf("summary should preserve archive pointer and omission marker, got: %s", summary)
 	}
 }
 

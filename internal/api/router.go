@@ -41,8 +41,58 @@ const (
 
 // Server holds the HTTP router and all service dependencies.
 type Server struct {
-	Router                   *chi.Mux
+	Router                    *chi.Mux
+	Storage                   string
+	UserService               *services.UserService
+	TeamService               *services.TeamService
+	AuthService               *services.AuthService
+	ExternalAuthService       *services.ExternalAuthService
+	ConnectionService         *services.ConnectionService
+	FileTreeService           *services.FileTreeService
+	VaultService              *services.VaultService
+	MemoryService             *services.MemoryService
+	ProjectService            *services.ProjectService
+	SummaryService            *services.SummaryService
+	SkillLearningService      *services.SkillLearningService
+	ModelProviderService      *services.ModelProviderService
+	GrowthProposalService     *services.GrowthProposalService
+	RoleService               *services.RoleService
+	InboxService              *services.InboxService
+	DashboardService          *services.DashboardService
+	LocalConversationService  *services.LocalConversationService
+	TokenService              *services.TokenService
+	ImportService             *services.ImportService
+	ExportService             *services.ExportService
+	SyncService               *services.SyncService
+	CollaborationService      *services.CollaborationService
+	WebhookService            *services.WebhookService
+	OAuthService              *services.OAuthService
+	LocalGitSync              *localgitsync.Service
+	BackupService             *backups.Service
+	LocalOwnerID              uuid.UUID
+	Vault                     *vaultpkg.Vault
+	AuthHandler               *auth.Handler
+	Config                    *config.Config
+	JWTSecret                 string
+	GitHubClientID            string
+	GitHubClientSecret        string
+	GitHubAppClientID         string
+	GitHubAppClientSecret     string
+	GitHubAppSlug             string
+	MCPGateway                *mcp.MCPGateway
+	mcpSessionSources         sync.Map
+	localPlatformPreviewJobs  sync.Map
+	localKnowledgeIndexJobs   sync.Map
+	localConversationJobs     sync.Map
+	localConversationJobsMu   sync.Mutex
+	localConversationPreviews sync.Map
+	localCloudSyncMu          sync.Mutex
+	bundleConditionalImportMu sync.Mutex
+}
+
+type ServerDeps struct {
 	Storage                  string
+	Config                   *config.Config
 	UserService              *services.UserService
 	TeamService              *services.TeamService
 	AuthService              *services.AuthService
@@ -59,6 +109,7 @@ type Server struct {
 	RoleService              *services.RoleService
 	InboxService             *services.InboxService
 	DashboardService         *services.DashboardService
+	LocalConversationService *services.LocalConversationService
 	TokenService             *services.TokenService
 	ImportService            *services.ImportService
 	ExportService            *services.ExportService
@@ -70,8 +121,6 @@ type Server struct {
 	BackupService            *backups.Service
 	LocalOwnerID             uuid.UUID
 	Vault                    *vaultpkg.Vault
-	AuthHandler              *auth.Handler
-	Config                   *config.Config
 	JWTSecret                string
 	GitHubClientID           string
 	GitHubClientSecret       string
@@ -79,47 +128,6 @@ type Server struct {
 	GitHubAppClientSecret    string
 	GitHubAppSlug            string
 	MCPGateway               *mcp.MCPGateway
-	mcpSessionSources        sync.Map
-	localPlatformPreviewJobs sync.Map
-}
-
-type ServerDeps struct {
-	Storage               string
-	Config                *config.Config
-	UserService           *services.UserService
-	TeamService           *services.TeamService
-	AuthService           *services.AuthService
-	ExternalAuthService   *services.ExternalAuthService
-	ConnectionService     *services.ConnectionService
-	FileTreeService       *services.FileTreeService
-	VaultService          *services.VaultService
-	MemoryService         *services.MemoryService
-	ProjectService        *services.ProjectService
-	SummaryService        *services.SummaryService
-	SkillLearningService  *services.SkillLearningService
-	ModelProviderService  *services.ModelProviderService
-	GrowthProposalService *services.GrowthProposalService
-	RoleService           *services.RoleService
-	InboxService          *services.InboxService
-	DashboardService      *services.DashboardService
-	TokenService          *services.TokenService
-	ImportService         *services.ImportService
-	ExportService         *services.ExportService
-	SyncService           *services.SyncService
-	CollaborationService  *services.CollaborationService
-	WebhookService        *services.WebhookService
-	OAuthService          *services.OAuthService
-	LocalGitSync          *localgitsync.Service
-	BackupService         *backups.Service
-	LocalOwnerID          uuid.UUID
-	Vault                 *vaultpkg.Vault
-	JWTSecret             string
-	GitHubClientID        string
-	GitHubClientSecret    string
-	GitHubAppClientID     string
-	GitHubAppClientSecret string
-	GitHubAppSlug         string
-	MCPGateway            *mcp.MCPGateway
 }
 
 // NewServer creates a fully wired Server with routes configured.
@@ -179,50 +187,51 @@ func NewServer(
 
 func NewServerWithDeps(deps ServerDeps) *Server {
 	s := &Server{
-		Router:                chi.NewRouter(),
-		Storage:               deps.Storage,
-		UserService:           deps.UserService,
-		TeamService:           deps.TeamService,
-		AuthService:           deps.AuthService,
-		ExternalAuthService:   deps.ExternalAuthService,
-		ConnectionService:     deps.ConnectionService,
-		FileTreeService:       deps.FileTreeService,
-		VaultService:          deps.VaultService,
-		MemoryService:         deps.MemoryService,
-		ProjectService:        deps.ProjectService,
-		SummaryService:        deps.SummaryService,
-		SkillLearningService:  deps.SkillLearningService,
-		ModelProviderService:  deps.ModelProviderService,
-		GrowthProposalService: deps.GrowthProposalService,
-		RoleService:           deps.RoleService,
-		InboxService:          deps.InboxService,
-		DashboardService:      deps.DashboardService,
-		TokenService:          deps.TokenService,
-		ImportService:         deps.ImportService,
-		SyncService:           deps.SyncService,
-		CollaborationService:  deps.CollaborationService,
-		WebhookService:        deps.WebhookService,
-		OAuthService:          deps.OAuthService,
-		LocalGitSync:          deps.LocalGitSync,
-		BackupService:         deps.BackupService,
-		LocalOwnerID:          deps.LocalOwnerID,
-		ExportService:         deps.ExportService,
-		Vault:                 deps.Vault,
-		JWTSecret:             deps.JWTSecret,
-		Config:                deps.Config,
-		GitHubClientID:        deps.GitHubClientID,
-		GitHubClientSecret:    deps.GitHubClientSecret,
-		GitHubAppClientID:     deps.GitHubAppClientID,
-		GitHubAppClientSecret: deps.GitHubAppClientSecret,
-		GitHubAppSlug:         deps.GitHubAppSlug,
-		MCPGateway:            deps.MCPGateway,
+		Router:                   chi.NewRouter(),
+		Storage:                  deps.Storage,
+		UserService:              deps.UserService,
+		TeamService:              deps.TeamService,
+		AuthService:              deps.AuthService,
+		ExternalAuthService:      deps.ExternalAuthService,
+		ConnectionService:        deps.ConnectionService,
+		FileTreeService:          deps.FileTreeService,
+		VaultService:             deps.VaultService,
+		MemoryService:            deps.MemoryService,
+		ProjectService:           deps.ProjectService,
+		SummaryService:           deps.SummaryService,
+		SkillLearningService:     deps.SkillLearningService,
+		ModelProviderService:     deps.ModelProviderService,
+		GrowthProposalService:    deps.GrowthProposalService,
+		RoleService:              deps.RoleService,
+		InboxService:             deps.InboxService,
+		DashboardService:         deps.DashboardService,
+		LocalConversationService: deps.LocalConversationService,
+		TokenService:             deps.TokenService,
+		ImportService:            deps.ImportService,
+		SyncService:              deps.SyncService,
+		CollaborationService:     deps.CollaborationService,
+		WebhookService:           deps.WebhookService,
+		OAuthService:             deps.OAuthService,
+		LocalGitSync:             deps.LocalGitSync,
+		BackupService:            deps.BackupService,
+		LocalOwnerID:             deps.LocalOwnerID,
+		ExportService:            deps.ExportService,
+		Vault:                    deps.Vault,
+		JWTSecret:                deps.JWTSecret,
+		Config:                   deps.Config,
+		GitHubClientID:           deps.GitHubClientID,
+		GitHubClientSecret:       deps.GitHubClientSecret,
+		GitHubAppClientID:        deps.GitHubAppClientID,
+		GitHubAppClientSecret:    deps.GitHubAppClientSecret,
+		GitHubAppSlug:            deps.GitHubAppSlug,
+		MCPGateway:               deps.MCPGateway,
 	}
 	if deps.UserService != nil && deps.AuthService != nil {
 		s.AuthHandler = auth.NewHandler(deps.UserService, deps.AuthService, deps.JWTSecret, deps.GitHubClientID, deps.GitHubClientSecret)
 	}
 	s.setupRoutes()
 	StartMcpHealthChecker(context.Background())
-	StartTeamEventsListener(context.Background())
+	s.StartTeamEventsListener(context.Background())
 	return s
 }
 
@@ -256,6 +265,7 @@ func (s *Server) setupRoutes() {
 	// Health + public config
 	r.Get("/api/health", s.healthCheck)
 	r.Get("/api/config", s.handlePublicConfig)
+	r.Get("/api/public/document-shares/{owner_slug}/{share_id}", s.handlePublicDocumentShare)
 	r.Post("/api/local/owner-token", s.handleBootstrapLocalOwnerToken)
 	// 容错：兼容支持前端可能因 API_BASE 缺 /api 路径发起的直接配置与 owner Token 获取，杜绝返回 SPA 网页 HTML 的崩溃。
 	r.Get("/config", s.handlePublicConfig)
@@ -378,6 +388,7 @@ func (s *Server) setupRoutes() {
 		r.Get("/api/dashboard/stats", s.handleDashboardStats)
 		r.Get("/api/dashboard/activities", s.handleGetDashboardActivities)
 		r.Get("/api/ops/status", s.handleOpsStatus)
+		r.Get("/api/ops/instance-status", s.handleOpsInstanceStatus)
 
 		// Admin account management
 		r.Get("/api/admin/users", s.handleAdminUsersList)
@@ -440,6 +451,20 @@ func (s *Server) setupRoutes() {
 		// Local Git mirror settings
 		r.Get("/api/local/config", s.handleLocalConfigGet)
 		r.Put("/api/local/config", s.handleLocalConfigUpdate)
+		r.Put("/api/local/workspace/active", s.handleLocalWorkspaceActiveUpdate)
+		r.Get("/api/local/cloud/status", s.handleLocalCloudStatus)
+		r.Post("/api/local/cloud/login", s.handleLocalCloudLogin)
+		r.Post("/api/local/cloud/register", s.handleLocalCloudRegister)
+		r.Post("/api/local/cloud/push", s.handleLocalCloudPush)
+		r.Post("/api/local/cloud/pull/preview", s.handleLocalCloudPullPreview)
+		r.Post("/api/local/cloud/pull", s.handleLocalCloudPull)
+		r.Get("/api/local/cloud/background", s.handleLocalCloudBackgroundStatus)
+		r.Put("/api/local/cloud/background", s.handleLocalCloudBackgroundUpdate)
+		r.Post("/api/local/cloud/background/check", s.handleLocalCloudBackgroundCheck)
+		r.Post("/api/local/cloud/disconnect", s.handleLocalCloudDisconnect)
+		r.Get("/api/local/devices", s.handleLocalDeviceLedger)
+		r.Post("/api/local/devices/heartbeat", s.handleLocalDeviceHeartbeat)
+		r.Put("/api/local/devices/current", s.handleLocalDeviceRename)
 		r.Get("/api/local/git-mirror", s.handleLocalGitMirrorGet)
 		r.Put("/api/local/git-mirror", s.handleLocalGitMirrorUpdate)
 		r.Post("/api/local/git-mirror/github/test", s.handleLocalGitMirrorGitHubTest)
@@ -448,8 +473,35 @@ func (s *Server) setupRoutes() {
 		r.Get("/api/local/platform/preview-cache", s.handleLocalPlatformPreviewCache)
 		r.Post("/api/local/platform/preview", s.handleLocalPlatformPreview)
 		r.Post("/api/local/platform/import", s.handleLocalPlatformImport)
+		r.Post("/api/local/conversations/discovery-task", s.handleLocalConversationDiscoveryTaskStart)
+		r.Get("/api/local/conversations/discovery-task/{id}", s.handleLocalConversationDiscoveryTaskGet)
+		r.Get("/api/local/conversations", s.handleLocalConversationsList)
+		r.Get("/api/local/conversations/{id}", s.handleLocalConversationGet)
+		r.Get("/api/local/conversations/{id}/storage-preference-resolution", s.handleLocalConversationStoragePreferenceResolve)
+		r.Patch("/api/local/conversations/{id}/project", s.handleLocalConversationProjectUpdate)
+		r.Patch("/api/local/conversations/{id}/artifacts/{artifact_id}", s.handleLocalConversationArtifactUpdate)
+		r.Put("/api/local/conversations/storage-preferences", s.handleLocalConversationStoragePreferenceSave)
+		r.Delete("/api/local/conversations/storage-preferences", s.handleLocalConversationStoragePreferenceDelete)
+		r.Post("/api/local/conversations/upload-preview", s.handleLocalConversationUploadPreview)
+		r.Post("/api/local/conversations/upload", s.handleLocalConversationUpload)
+		r.Delete("/api/local/conversations/{id}/hub-copy", s.handleLocalConversationHubCopyDelete)
+		r.Post("/api/local/codex/project-docs/import", s.handleLocalCodexProjectDocsImport)
+		r.Get("/api/local/library/roots", s.handleLocalLibraryTrackedRootsGet)
+		r.Put("/api/local/library/roots", s.handleLocalLibraryTrackedRootsUpdate)
+		r.Get("/api/local/library/document-read-status", s.handleLocalDocumentReadStatus)
+		r.Get("/api/local/library/document-preview", s.handleLocalDocumentPreview)
 		r.Post("/api/local/library/scan", s.handleLocalLibraryScan)
+		r.Post("/api/local/library/index", s.handleLocalKnowledgeIndex)
+		r.Post("/api/local/library/index-task", s.handleLocalKnowledgeIndexTaskStart)
+		r.Get("/api/local/library/index-task/latest", s.handleLocalKnowledgeIndexTaskLatest)
+		r.Get("/api/local/library/index-task/{id}", s.handleLocalKnowledgeIndexTaskGet)
+		r.Post("/api/local/library/index-task/{id}/cancel", s.handleLocalKnowledgeIndexTaskCancel)
+		r.Get("/api/local/library/index-task/{id}/page", s.handleLocalKnowledgeIndexTaskPage)
+		r.Post("/api/local/library/context/search", s.handleLocalContextSearch)
+		r.Post("/api/local/library/context/read-snippets", s.handleLocalContextReadSnippets)
+		r.Post("/api/local/library/git-stage", s.handleLocalLibraryGitStage)
 		r.Post("/api/local/library/import", s.handleLocalLibraryImport)
+		r.Post("/api/local/library/upload", s.handleLocalLibraryUpload)
 		r.Get("/api/local/codex-console", s.handleLocalCodexConsole)
 		r.Post("/api/local/codex-console/memory-sync", s.handleLocalCodexConsoleMemorySync)
 		r.Post("/api/local/codex-console/memory-review", s.handleLocalCodexConsoleMemoryReview)
@@ -465,6 +517,11 @@ func (s *Server) setupRoutes() {
 		r.Post("/api/local/mcp/clients/register", s.handleLocalMCPClientsRegister)
 		r.Post("/api/local/mcp/clients/unregister", s.handleLocalMCPClientsUnregister)
 		r.Get("/api/local/mcp/health", s.handleLocalMcpHealth)
+		r.Get("/api/local/mcp/servers", s.handleLocalMCPServersGet)
+		r.Get("/api/local/mcp/portable", s.handleLocalMCPPortableGet)
+		r.Put("/api/local/mcp/servers", s.handleLocalMCPServersUpdate)
+		r.Get("/api/local/tools/status", s.handleLocalToolsStatus)
+		r.Post("/api/local/platform/connection/refresh", s.handleLocalPlatformConnectionRefresh)
 
 		// GPT Setup
 		r.Get("/api/gpt/setup", s.handleGPTSetup)
@@ -565,6 +622,7 @@ func (s *Server) setupRoutes() {
 		r.Post("/agent/import/bulk", s.handleAgentImportBulk)
 		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/preview", s.handleAgentPreviewBundle)
 		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/bundle", s.handleAgentImportBundle)
+		r.With(MaxBodySizeMiddleware(50<<20)).Post("/agent/import/bundle/conditional", s.handleAgentConditionalImportBundle)
 		r.Post("/agent/import/session", s.handleAgentStartSyncSession)
 		r.With(MaxBodySizeMiddleware(8<<20)).Put("/agent/import/session/{id}/parts/{index}", s.handleAgentUploadSyncPart)
 		r.Get("/agent/import/session/{id}", s.handleAgentGetSyncSession)
@@ -874,6 +932,7 @@ func (s *Server) handlePublicConfig(w http.ResponseWriter, r *http.Request) {
 		"github_app_enabled":                      s.GitHubAppClientID != "",
 		"github_app_slug":                         s.GitHubAppSlug,
 		"billing_enabled":                         s.billingEnabled(),
+		"public_registration_enabled":             s.publicRegistrationEnabled(),
 		"system_settings_enabled":                 s.systemSettingsEnabled(),
 		"git_mirror_manual_sync_cooldown_seconds": s.gitMirrorManualSyncCooldownSeconds(),
 	}
@@ -904,6 +963,13 @@ func (s *Server) billingEnabled() bool {
 		return false
 	}
 	return s.Config.EnableBilling
+}
+
+func (s *Server) publicRegistrationEnabled() bool {
+	if s.Config == nil {
+		return false
+	}
+	return s.Config.EnablePublicRegistration
 }
 
 // ---------------------------------------------------------------------------

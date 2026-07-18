@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	bundleModeMerge  = "merge"
-	bundleModeMirror = "mirror"
+	bundleModeMerge             = "merge"
+	bundleModeMirror            = "mirror"
+	bundlePrivateDocumentPrefix = "/projects/private-doc-library"
 )
 
 type validatedBundleBlob struct {
@@ -41,6 +42,26 @@ type validatedBundleMemoryItem struct {
 	source    string
 	createdAt time.Time
 	expiresAt *time.Time
+}
+
+type validatedBundleDocumentFile struct {
+	path        string
+	content     string
+	contentType string
+	kind        string
+	metadata    map[string]interface{}
+}
+
+type preparedBundlePreview struct {
+	mode                 string
+	profile              map[string]string
+	memory               []validatedBundleMemoryItem
+	skills               map[string]validatedBundleSkill
+	skillNames           []string
+	documents            map[string]validatedBundleDocumentFile
+	documentPaths        []string
+	deletedSkillNames    []string
+	deletedDocumentPaths []string
 }
 
 func normalizeBundleMode(mode string) string {
@@ -165,6 +186,80 @@ func (s *ImportService) ImportBundle(ctx context.Context, userID uuid.UUID, bund
 	}
 	sort.Strings(skillNames)
 
+	validatedDocuments := make([]validatedBundleDocumentFile, 0, len(bundle.Documents))
+	documentPaths := make([]string, 0, len(bundle.Documents))
+	declaredDocumentPaths := make(map[string]struct{}, len(bundle.Documents))
+	for rawPath, doc := range bundle.Documents {
+		cleanPath, err := cleanBundleDocumentPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := declaredDocumentPaths[cleanPath]; exists {
+			return nil, fmt.Errorf("import.ImportBundle: duplicate document %q", cleanPath)
+		}
+		contentType := strings.TrimSpace(doc.ContentType)
+		if contentType == "" {
+			contentType = contentTypeFromExt(cleanPath)
+		}
+		kind := strings.TrimSpace(doc.Kind)
+		if kind == "" {
+			kind = "project_file"
+		}
+		metadata := cloneMetadataMap(doc.Metadata)
+		if EntrySourceFromMetadata(metadata) == "" {
+			metadata = WithSourceMetadata(metadata, firstNonEmpty(bundle.Source, "bundle-import"))
+		}
+		validatedDocuments = append(validatedDocuments, validatedBundleDocumentFile{
+			path:        cleanPath,
+			content:     doc.Content,
+			contentType: contentType,
+			kind:        kind,
+			metadata:    metadata,
+		})
+		documentPaths = append(documentPaths, cleanPath)
+		declaredDocumentPaths[cleanPath] = struct{}{}
+	}
+	sort.Strings(documentPaths)
+
+	deletedSkillNames := make([]string, 0, len(bundle.DeletedSkills))
+	deletedSkillSet := make(map[string]struct{}, len(bundle.DeletedSkills))
+	for _, rawSkillName := range bundle.DeletedSkills {
+		skillName := strings.TrimSpace(rawSkillName)
+		if err := validateSlug(skillName, 128); err != nil {
+			return nil, fmt.Errorf("import.ImportBundle: invalid deleted skill name %q: %w", rawSkillName, err)
+		}
+		if _, writesSameSkill := validatedSkills[skillName]; writesSameSkill {
+			return nil, fmt.Errorf("import.ImportBundle: skill %q cannot be written and deleted in the same bundle", skillName)
+		}
+		if _, exists := deletedSkillSet[skillName]; exists {
+			continue
+		}
+		deletedSkillSet[skillName] = struct{}{}
+		deletedSkillNames = append(deletedSkillNames, skillName)
+	}
+	sort.Strings(deletedSkillNames)
+
+	deletedDocumentPaths := make([]string, 0, len(bundle.DeletedDocuments))
+	deletedDocumentSet := make(map[string]struct{}, len(bundle.DeletedDocuments))
+	for _, rawDocumentPath := range bundle.DeletedDocuments {
+		documentPath, err := cleanBundleDocumentPath(rawDocumentPath)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(documentPath, "/.vola/") {
+			return nil, fmt.Errorf("import.ImportBundle: control document %q cannot be explicitly deleted", documentPath)
+		}
+		if _, writesSameDocument := declaredDocumentPaths[documentPath]; writesSameDocument {
+			return nil, fmt.Errorf("import.ImportBundle: document %q cannot be written and deleted in the same bundle", documentPath)
+		}
+		if _, exists := deletedDocumentSet[documentPath]; exists {
+			continue
+		}
+		deletedDocumentSet[documentPath] = struct{}{}
+		deletedDocumentPaths = append(deletedDocumentPaths, documentPath)
+	}
+	sort.Strings(deletedDocumentPaths)
+
 	for category, content := range normalizedProfile {
 		if err := s.memory.UpsertProfile(ctx, userID, category, content, "bundle-import"); err != nil {
 			return nil, err
@@ -236,7 +331,92 @@ func (s *ImportService) ImportBundle(ctx context.Context, userID uuid.UUID, bund
 		result.SkillsWritten++
 	}
 
+	documentByPath := make(map[string]validatedBundleDocumentFile, len(validatedDocuments))
+	for _, doc := range validatedDocuments {
+		documentByPath[doc.path] = doc
+	}
+	for _, docPath := range documentPaths {
+		doc := documentByPath[docPath]
+		if _, err := s.fileTree.WriteEntry(ctx, userID, doc.path, doc.content, doc.contentType, models.FileTreeWriteOptions{
+			Kind:          doc.kind,
+			Metadata:      doc.metadata,
+			MinTrustLevel: models.TrustLevelWork,
+		}); err != nil {
+			return nil, err
+		}
+		result.FilesWritten++
+	}
+
+	for _, skillName := range deletedSkillNames {
+		deleted, err := s.deleteBundleEntryTree(ctx, userID, path.Join("/skills", skillName))
+		if err != nil {
+			return nil, err
+		}
+		result.FilesDeleted += deleted
+	}
+	for _, documentPath := range deletedDocumentPaths {
+		deleted, err := s.deleteBundleEntryTree(ctx, userID, documentPath)
+		if err != nil {
+			return nil, err
+		}
+		result.FilesDeleted += deleted
+	}
+
+	if mode == bundleModeMirror && len(bundle.Documents) > 0 {
+		snapshot, err := s.fileTree.Snapshot(ctx, userID, bundlePrivateDocumentPrefix, models.TrustLevelFull)
+		if err != nil && !errors.Is(err, ErrEntryNotFound) {
+			return nil, err
+		}
+		if snapshot != nil {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory || entry.DeletedAt != nil {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if strings.Contains(publicPath, "/.vola/") {
+					continue
+				}
+				if _, explicitlyDeleted := deletedDocumentSet[publicPath]; explicitlyDeleted {
+					continue
+				}
+				if _, ok := declaredDocumentPaths[publicPath]; ok {
+					continue
+				}
+				if err := s.fileTree.Delete(ctx, userID, entry.Path); err != nil {
+					return nil, err
+				}
+				result.FilesDeleted++
+			}
+		}
+	}
+
 	return result, nil
+}
+
+func (s *ImportService) deleteBundleEntryTree(ctx context.Context, userID uuid.UUID, entryPath string) (int, error) {
+	snapshot, err := s.fileTree.Snapshot(ctx, userID, entryPath, models.TrustLevelFull)
+	if err != nil {
+		if errors.Is(err, ErrEntryNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	deleted := 0
+	for _, entry := range snapshot.Entries {
+		if !entry.IsDirectory && entry.DeletedAt == nil {
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.fileTree.Delete(ctx, userID, entryPath); err != nil {
+		if errors.Is(err, ErrEntryNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return deleted, nil
 }
 
 func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bundle models.Bundle) (*models.BundlePreviewResult, error) {
@@ -247,24 +427,24 @@ func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bun
 		return nil, fmt.Errorf("import.PreviewBundle: memory service not configured")
 	}
 
-	mode, normalizedProfile, validatedMemory, validatedSkills, skillNames, err := prepareBundlePreview(bundle)
+	prepared, err := prepareBundlePreview(bundle)
 	if err != nil {
 		return nil, err
 	}
 
 	preview := &models.BundlePreviewResult{
 		Version: bundle.Version,
-		Mode:    mode,
-		Skills:  make(map[string]models.BundleSkillPreview, len(validatedSkills)),
+		Mode:    prepared.mode,
+		Skills:  make(map[string]models.BundleSkillPreview, len(prepared.skills)+len(prepared.deletedSkillNames)),
 	}
 
-	profileCategories := make([]string, 0, len(normalizedProfile))
-	for category := range normalizedProfile {
+	profileCategories := make([]string, 0, len(prepared.profile))
+	for category := range prepared.profile {
 		profileCategories = append(profileCategories, category)
 	}
 	sort.Strings(profileCategories)
 	for _, category := range profileCategories {
-		action, err := s.previewTextPath(ctx, userID, hubpath.ProfilePath(category), normalizedProfile[category], "text/markdown")
+		action, err := s.previewTextPath(ctx, userID, hubpath.ProfilePath(category), prepared.profile[category], "text/markdown")
 		if err != nil {
 			return nil, err
 		}
@@ -277,7 +457,7 @@ func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bun
 		applyBundlePreviewAction(&preview.Summary, action)
 	}
 
-	for _, item := range validatedMemory {
+	for _, item := range prepared.memory {
 		scratchPath := importedScratchPath(item)
 		existing, _, blobExists, err := s.loadPreviewEntry(ctx, userID, scratchPath)
 		if err != nil {
@@ -293,8 +473,8 @@ func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bun
 		applyBundlePreviewAction(&preview.Summary, action)
 	}
 
-	for _, skillName := range skillNames {
-		skill := validatedSkills[skillName]
+	for _, skillName := range prepared.skillNames {
+		skill := prepared.skills[skillName]
 		skillRoot := path.Join("/skills", skillName)
 		snapshot, err := s.fileTree.Snapshot(ctx, userID, skillRoot, models.TrustLevelFull)
 		if err != nil {
@@ -365,7 +545,7 @@ func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bun
 			applyBundlePreviewAction(&preview.Summary, action)
 		}
 
-		if mode == bundleModeMirror {
+		if prepared.mode == bundleModeMirror {
 			existingPaths := sortedEntryKeys(existing)
 			for _, relPath := range existingPaths {
 				if _, ok := declared[relPath]; ok {
@@ -384,6 +564,88 @@ func (s *ImportService) PreviewBundle(ctx context.Context, userID uuid.UUID, bun
 		preview.Skills[skillName] = skillPreview
 	}
 
+	for _, documentPath := range prepared.documentPaths {
+		document := prepared.documents[documentPath]
+		action, err := s.previewTextPath(ctx, userID, document.path, document.content, document.contentType)
+		if err != nil {
+			return nil, err
+		}
+		preview.Documents = append(preview.Documents, models.BundlePreviewEntry{
+			Path:   document.path,
+			Action: action,
+			Kind:   document.kind,
+		})
+		applyBundlePreviewAction(&preview.Summary, action)
+	}
+
+	for _, skillName := range prepared.deletedSkillNames {
+		skillRoot := path.Join("/skills", skillName)
+		snapshot, err := s.fileTree.Snapshot(ctx, userID, skillRoot, models.TrustLevelFull)
+		skillPreview := models.BundleSkillPreview{}
+		if err != nil {
+			if !errors.Is(err, ErrEntryNotFound) {
+				return nil, err
+			}
+			skillPreview.Files = append(skillPreview.Files, models.BundlePreviewEntry{Path: skillRoot, Action: "skip", Kind: "skill"})
+			applyBundlePreviewAction(&skillPreview.Summary, "skip")
+			applyBundlePreviewAction(&preview.Summary, "skip")
+		} else {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory || entry.DeletedAt != nil {
+					continue
+				}
+				skillPreview.Files = append(skillPreview.Files, models.BundlePreviewEntry{Path: hubpath.NormalizePublic(entry.Path), Action: "delete", Kind: "file"})
+				applyBundlePreviewAction(&skillPreview.Summary, "delete")
+				applyBundlePreviewAction(&preview.Summary, "delete")
+			}
+		}
+		preview.Skills[skillName] = skillPreview
+	}
+
+	for _, documentPath := range prepared.deletedDocumentPaths {
+		entry, _, _, err := s.loadPreviewEntry(ctx, userID, documentPath)
+		if err != nil {
+			return nil, err
+		}
+		action := "skip"
+		if entry != nil {
+			action = "delete"
+		}
+		preview.Documents = append(preview.Documents, models.BundlePreviewEntry{Path: documentPath, Action: action, Kind: "document"})
+		applyBundlePreviewAction(&preview.Summary, action)
+	}
+
+	if prepared.mode == bundleModeMirror && len(prepared.documents) > 0 {
+		explicitlyDeleted := make(map[string]struct{}, len(prepared.deletedDocumentPaths))
+		for _, documentPath := range prepared.deletedDocumentPaths {
+			explicitlyDeleted[documentPath] = struct{}{}
+		}
+		snapshot, err := s.fileTree.Snapshot(ctx, userID, bundlePrivateDocumentPrefix, models.TrustLevelFull)
+		if err != nil && !errors.Is(err, ErrEntryNotFound) {
+			return nil, err
+		}
+		if snapshot != nil {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory || entry.DeletedAt != nil {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if strings.Contains(publicPath, "/.vola/") {
+					continue
+				}
+				if _, deleted := explicitlyDeleted[publicPath]; deleted {
+					continue
+				}
+				if _, declared := prepared.documents[publicPath]; declared {
+					continue
+				}
+				preview.Documents = append(preview.Documents, models.BundlePreviewEntry{Path: publicPath, Action: "delete", Kind: "document"})
+				applyBundlePreviewAction(&preview.Summary, "delete")
+			}
+		}
+	}
+	sort.Slice(preview.Documents, func(i, j int) bool { return preview.Documents[i].Path < preview.Documents[j].Path })
+
 	return preview, nil
 }
 
@@ -396,6 +658,7 @@ func (s *ExportService) ExportBundle(ctx context.Context, userID uuid.UUID) (*mo
 		Profile:   map[string]string{},
 		Skills:    map[string]models.BundleSkill{},
 		Memory:    []models.BundleMemoryItem{},
+		Documents: map[string]models.BundleDocumentFile{},
 	}
 
 	if s.Memory != nil {
@@ -476,25 +739,59 @@ func (s *ExportService) ExportBundle(ctx context.Context, userID uuid.UUID) (*mo
 		}
 	}
 
+	if s.FileTree != nil {
+		snapshot, err := s.FileTree.Snapshot(ctx, userID, bundlePrivateDocumentPrefix, models.TrustLevelFull)
+		if err != nil && !errors.Is(err, ErrEntryNotFound) {
+			return nil, err
+		}
+		if snapshot != nil {
+			for _, entry := range snapshot.Entries {
+				if entry.IsDirectory {
+					continue
+				}
+				publicPath := hubpath.NormalizePublic(entry.Path)
+				if _, ok, err := s.FileTree.ReadBlobByEntryID(ctx, entry.ID); err != nil {
+					return nil, err
+				} else if ok {
+					continue
+				}
+				metadata := cloneMetadataMap(entry.Metadata)
+				if _, ok := metadata["sync_channel"]; !ok {
+					metadata["sync_channel"] = "vola-cloud"
+				}
+				if _, ok := metadata["exclude_from_git"]; !ok {
+					metadata["exclude_from_git"] = true
+				}
+				bundle.Documents[publicPath] = models.BundleDocumentFile{
+					Content:     entry.Content,
+					ContentType: entry.ContentType,
+					Kind:        entry.Kind,
+					Metadata:    metadata,
+				}
+			}
+		}
+	}
+
+	bundle.Stats = recalculateBundleStats(*bundle)
 	bundle.Stats.TotalSkills = len(bundle.Skills)
 	return bundle, nil
 }
 
-func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []validatedBundleMemoryItem, map[string]validatedBundleSkill, []string, error) {
+func prepareBundlePreview(bundle models.Bundle) (*preparedBundlePreview, error) {
 	if bundle.Version != models.BundleVersionV1 {
-		return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: unsupported bundle version %q", bundle.Version)
+		return nil, fmt.Errorf("import.PreviewBundle: unsupported bundle version %q", bundle.Version)
 	}
 
 	mode := normalizeBundleMode(bundle.Mode)
 	if mode == "" {
-		return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: invalid mode %q", bundle.Mode)
+		return nil, fmt.Errorf("import.PreviewBundle: invalid mode %q", bundle.Mode)
 	}
 
 	normalizedProfile := make(map[string]string, len(bundle.Profile))
 	for category, content := range bundle.Profile {
 		category = strings.TrimSpace(category)
 		if category == "" {
-			return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: profile category is required")
+			return nil, fmt.Errorf("import.PreviewBundle: profile category is required")
 		}
 		normalizedProfile[category] = content
 	}
@@ -502,11 +799,11 @@ func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []va
 	validatedMemory := make([]validatedBundleMemoryItem, 0, len(bundle.Memory))
 	for idx, item := range bundle.Memory {
 		if strings.TrimSpace(item.Content) == "" {
-			return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: memory[%d] content is required", idx)
+			return nil, fmt.Errorf("import.PreviewBundle: memory[%d] content is required", idx)
 		}
 		createdAt, expiresAt, err := parseBundleMemoryTimes(item)
 		if err != nil {
-			return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: memory[%d]: %w", idx, err)
+			return nil, fmt.Errorf("import.PreviewBundle: memory[%d]: %w", idx, err)
 		}
 		validatedMemory = append(validatedMemory, validatedBundleMemoryItem{
 			content:   item.Content,
@@ -521,7 +818,7 @@ func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []va
 	skillNames := make([]string, 0, len(bundle.Skills))
 	for skillName, skill := range bundle.Skills {
 		if err := validateSlug(skillName, 128); err != nil {
-			return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: invalid skill name %q: %w", skillName, err)
+			return nil, fmt.Errorf("import.PreviewBundle: invalid skill name %q: %w", skillName, err)
 		}
 
 		normalized := validatedBundleSkill{
@@ -533,13 +830,13 @@ func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []va
 		for relPath, content := range skill.Files {
 			cleanPath, err := cleanBundleRelativePath(relPath)
 			if err != nil {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
 			}
 			if _, exists := normalized.textFiles[cleanPath]; exists {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: duplicate file %q", skillName, cleanPath)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: duplicate file %q", skillName, cleanPath)
 			}
 			if _, exists := normalized.binaryFiles[cleanPath]; exists {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: file %q declared as both text and binary", skillName, cleanPath)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: file %q declared as both text and binary", skillName, cleanPath)
 			}
 			normalized.textFiles[cleanPath] = content
 			if cleanPath == "SKILL.md" {
@@ -550,20 +847,20 @@ func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []va
 		for relPath, blob := range skill.BinaryFiles {
 			cleanPath, err := cleanBundleRelativePath(relPath)
 			if err != nil {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
 			}
 			if cleanPath == "SKILL.md" {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: SKILL.md must be a text file", skillName)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: SKILL.md must be a text file", skillName)
 			}
 			if _, exists := normalized.textFiles[cleanPath]; exists {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: file %q declared as both text and binary", skillName, cleanPath)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: file %q declared as both text and binary", skillName, cleanPath)
 			}
 			if _, exists := normalized.binaryFiles[cleanPath]; exists {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: duplicate file %q", skillName, cleanPath)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: duplicate file %q", skillName, cleanPath)
 			}
 			data, contentType, err := decodeBundleBlob(cleanPath, blob)
 			if err != nil {
-				return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
+				return nil, fmt.Errorf("import.PreviewBundle: skill %q: %w", skillName, err)
 			}
 			normalized.binaryFiles[cleanPath] = validatedBundleBlob{
 				data:        data,
@@ -572,14 +869,87 @@ func prepareBundlePreview(bundle models.Bundle) (string, map[string]string, []va
 		}
 
 		if !hasSkillDoc {
-			return "", nil, nil, nil, nil, fmt.Errorf("import.PreviewBundle: skill %q missing SKILL.md", skillName)
+			return nil, fmt.Errorf("import.PreviewBundle: skill %q missing SKILL.md", skillName)
 		}
 
 		validatedSkills[skillName] = normalized
 		skillNames = append(skillNames, skillName)
 	}
 	sort.Strings(skillNames)
-	return mode, normalizedProfile, validatedMemory, validatedSkills, skillNames, nil
+
+	validatedDocuments := make(map[string]validatedBundleDocumentFile, len(bundle.Documents))
+	documentPaths := make([]string, 0, len(bundle.Documents))
+	for rawPath, document := range bundle.Documents {
+		cleanPath, err := cleanBundleDocumentPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := validatedDocuments[cleanPath]; exists {
+			return nil, fmt.Errorf("import.PreviewBundle: duplicate document %q", cleanPath)
+		}
+		contentType := strings.TrimSpace(document.ContentType)
+		if contentType == "" {
+			contentType = contentTypeFromExt(cleanPath)
+		}
+		kind := strings.TrimSpace(document.Kind)
+		if kind == "" {
+			kind = "project_file"
+		}
+		validatedDocuments[cleanPath] = validatedBundleDocumentFile{path: cleanPath, content: document.Content, contentType: contentType, kind: kind}
+		documentPaths = append(documentPaths, cleanPath)
+	}
+	sort.Strings(documentPaths)
+
+	deletedSkillNames := make([]string, 0, len(bundle.DeletedSkills))
+	deletedSkillSet := make(map[string]struct{}, len(bundle.DeletedSkills))
+	for _, rawSkillName := range bundle.DeletedSkills {
+		skillName := strings.TrimSpace(rawSkillName)
+		if err := validateSlug(skillName, 128); err != nil {
+			return nil, fmt.Errorf("import.PreviewBundle: invalid deleted skill name %q: %w", rawSkillName, err)
+		}
+		if _, writesSameSkill := validatedSkills[skillName]; writesSameSkill {
+			return nil, fmt.Errorf("import.PreviewBundle: skill %q cannot be written and deleted in the same bundle", skillName)
+		}
+		if _, exists := deletedSkillSet[skillName]; exists {
+			continue
+		}
+		deletedSkillSet[skillName] = struct{}{}
+		deletedSkillNames = append(deletedSkillNames, skillName)
+	}
+	sort.Strings(deletedSkillNames)
+
+	deletedDocumentPaths := make([]string, 0, len(bundle.DeletedDocuments))
+	deletedDocumentSet := make(map[string]struct{}, len(bundle.DeletedDocuments))
+	for _, rawDocumentPath := range bundle.DeletedDocuments {
+		documentPath, err := cleanBundleDocumentPath(rawDocumentPath)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(documentPath, "/.vola/") {
+			return nil, fmt.Errorf("import.PreviewBundle: control document %q cannot be explicitly deleted", documentPath)
+		}
+		if _, writesSameDocument := validatedDocuments[documentPath]; writesSameDocument {
+			return nil, fmt.Errorf("import.PreviewBundle: document %q cannot be written and deleted in the same bundle", documentPath)
+		}
+		if _, exists := deletedDocumentSet[documentPath]; exists {
+			continue
+		}
+		deletedDocumentSet[documentPath] = struct{}{}
+		deletedDocumentPaths = append(deletedDocumentPaths, documentPath)
+	}
+	sort.Strings(deletedDocumentPaths)
+
+	return &preparedBundlePreview{
+		mode:                 mode,
+		profile:              normalizedProfile,
+		memory:               validatedMemory,
+		skills:               validatedSkills,
+		skillNames:           skillNames,
+		documents:            validatedDocuments,
+		documentPaths:        documentPaths,
+		deletedSkillNames:    deletedSkillNames,
+		deletedDocumentPaths: deletedDocumentPaths,
+	}, nil
 }
 
 func (s *ImportService) loadPreviewEntry(ctx context.Context, userID uuid.UUID, fullPath string) (*models.FileTreeEntry, []byte, bool, error) {
@@ -694,6 +1064,30 @@ func cleanBundleRelativePath(relPath string) (string, error) {
 		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
 	return cleaned, nil
+}
+
+func cleanBundleDocumentPath(rawPath string) (string, error) {
+	publicPath := hubpath.NormalizePublic(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
+	prefix := strings.TrimSuffix(bundlePrivateDocumentPrefix, "/") + "/"
+	if publicPath == bundlePrivateDocumentPrefix || !strings.HasPrefix(publicPath, prefix) {
+		return "", fmt.Errorf("import.ImportBundle: document path %q must be under %s", rawPath, bundlePrivateDocumentPrefix)
+	}
+	cleaned := path.Clean(publicPath)
+	if cleaned == "." || cleaned == "/" || strings.Contains(cleaned, "/../") {
+		return "", fmt.Errorf("import.ImportBundle: invalid document path %q", rawPath)
+	}
+	return cleaned, nil
+}
+
+func cloneMetadataMap(meta map[string]interface{}) map[string]interface{} {
+	if len(meta) == 0 {
+		return map[string]interface{}{}
+	}
+	cloned := make(map[string]interface{}, len(meta))
+	for key, value := range meta {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func decodeBundleBlob(relPath string, blob models.BundleBlobFile) ([]byte, string, error) {

@@ -60,6 +60,9 @@ func normalizeCLIConfig(cfg *CLIConfig) {
 	if cfg.Local.Connections == nil {
 		cfg.Local.Connections = map[string]LocalConnection{}
 	}
+	if cfg.Local.CloudSync.IntervalMinutes <= 0 {
+		cfg.Local.CloudSync.IntervalMinutes = 15
+	}
 	if strings.TrimSpace(cfg.CurrentTarget) == "" && strings.TrimSpace(cfg.CurrentProfile) != "" {
 		cfg.CurrentTarget = ProfileTarget(cfg.CurrentProfile)
 	}

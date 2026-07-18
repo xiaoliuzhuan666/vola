@@ -2,10 +2,12 @@ package platforms
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/agi-bar/vola/internal/models"
 	"github.com/agi-bar/vola/internal/runtimecfg"
 )
 
@@ -139,6 +141,101 @@ func TestParseCodexSessionFileSkipsOversizedConversation(t *testing.T) {
 	}
 	if scanned.SkippedPath != sessionPath {
 		t.Fatalf("expected skipped path, got %q", scanned.SkippedPath)
+	}
+}
+
+func TestParseCodexSessionFileKeepsOversizedConversationMetadata(t *testing.T) {
+	sessionPath := filepath.Join(t.TempDir(), "rollout-2026-07-18T10-00-00-session-large.jsonl")
+	metadata := `{"timestamp":"2026-07-18T10:00:00Z","type":"session_meta","payload":{"id":"session-large","timestamp":"2026-07-18T10:00:00Z","cwd":"/Users/demo/workspace/vola","originator":"Codex Desktop","source":"desktop","model_provider":"openai"}}` + "\n"
+	writeFixtureFile(t, sessionPath, metadata+strings.Repeat("x", codexSessionConversationMaxBytes))
+	titles := map[string]codexSessionIndexEntry{
+		"session-large": {ID: "session-large", ThreadName: "Large Codex task", UpdatedAt: "2026-07-18T10:30:00Z"},
+	}
+
+	scanned, ok, err := parseCodexSessionFile(sessionPath, false, titles)
+	if err != nil {
+		t.Fatalf("parseCodexSessionFile: %v", err)
+	}
+	if !ok || scanned.Conversation != nil {
+		t.Fatalf("expected metadata-only oversized session, got ok=%v session=%+v", ok, scanned)
+	}
+	if scanned.Summary.ID != "session-large" || scanned.Summary.ThreadName != "Large Codex task" {
+		t.Fatalf("expected source id and indexed title, got %+v", scanned.Summary)
+	}
+	if scanned.Summary.CWD != "/Users/demo/workspace/vola" || scanned.Summary.UpdatedAt != "2026-07-18T10:30:00Z" {
+		t.Fatalf("expected workspace and updated time from metadata, got %+v", scanned.Summary)
+	}
+	if scanned.SkippedPath != sessionPath {
+		t.Fatalf("expected skipped path, got %q", scanned.SkippedPath)
+	}
+}
+
+func TestReadCodexThreadCatalogUsesReadOnlyMetadata(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "state_5.sqlite")
+	db, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("open fixture catalog: %v", err)
+	}
+	_, err = db.Exec(`CREATE TABLE threads (
+		id TEXT PRIMARY KEY,
+		rollout_path TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		recency_at INTEGER NOT NULL DEFAULT 0,
+		model_provider TEXT NOT NULL,
+		cwd TEXT NOT NULL,
+		title TEXT NOT NULL,
+		archived INTEGER NOT NULL DEFAULT 0,
+		thread_source TEXT NOT NULL DEFAULT 'user'
+	)`)
+	if err != nil {
+		t.Fatalf("create fixture catalog: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO threads (id, rollout_path, created_at, updated_at, recency_at, model_provider, cwd, title, archived, thread_source)
+		VALUES ('session-catalog', '/tmp/session-catalog.jsonl', 1784336400, 1784340000, 1784343600, 'openai', '/Users/demo/workspace/vola', 'Catalog title', 0, 'subagent')`)
+	if err != nil {
+		t.Fatalf("insert fixture catalog: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create fixture spawn edges: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id, status) VALUES ('parent-session', 'session-catalog', 'open')`); err != nil {
+		t.Fatalf("insert fixture spawn edge: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close fixture catalog: %v", err)
+	}
+
+	catalog, err := readCodexThreadCatalog(context.Background(), databasePath)
+	if err != nil {
+		t.Fatalf("readCodexThreadCatalog: %v", err)
+	}
+	entry, ok := catalog["session-catalog"]
+	if !ok {
+		t.Fatalf("expected catalog entry, got %+v", catalog)
+	}
+	if entry.Title != "Catalog title" || entry.CWD != "/Users/demo/workspace/vola" || entry.UpdatedAt != formatCodexCatalogTime(1784343600) {
+		t.Fatalf("unexpected catalog entry: %+v", entry)
+	}
+	if entry.ThreadKind != models.ConversationThreadSubagent || entry.ParentID != "parent-session" {
+		t.Fatalf("expected subagent parent metadata, got %+v", entry)
+	}
+}
+
+func TestMergeCodexThreadCatalogKeepsCatalogOnlyRollout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	rolloutPath := filepath.Join(home, ".codex", "sessions", "2026", "07", "18", "catalog-only.jsonl")
+	writeFixtureFile(t, rolloutPath, `{"type":"event_msg","payload":{}}`+"\n")
+
+	items := mergeCodexThreadCatalog(nil, map[string]codexThreadCatalogEntry{
+		"catalog-only": {
+			ID: "catalog-only", RolloutPath: rolloutPath, Title: "Catalog only task", ThreadKind: models.ConversationThreadUser,
+			CWD: "/Users/demo/workspace/vola", StartedAt: "2026-07-18T10:00:00Z", UpdatedAt: "2026-07-18T10:30:00Z",
+		},
+	})
+	if len(items) != 1 || items[0].ID != "catalog-only" || items[0].FilePath != rolloutPath {
+		t.Fatalf("expected catalog-only rollout metadata, got %+v", items)
 	}
 }
 

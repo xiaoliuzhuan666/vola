@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -57,6 +58,53 @@ func TestBuildSQLiteAppProvidesHTTPAndMCP(t *testing.T) {
 	app.HTTPHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/health status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestBuildSQLiteAppUsesLargerLocalStorageQuota(t *testing.T) {
+	previousQuota, hadQuota := os.LookupEnv("USER_STORAGE_QUOTA_BYTES")
+	if err := os.Unsetenv("USER_STORAGE_QUOTA_BYTES"); err != nil {
+		t.Fatalf("Unsetenv: %v", err)
+	}
+	t.Cleanup(func() {
+		if hadQuota {
+			_ = os.Setenv("USER_STORAGE_QUOTA_BYTES", previousQuota)
+		} else {
+			_ = os.Unsetenv("USER_STORAGE_QUOTA_BYTES")
+		}
+	})
+	ctx := context.Background()
+	app, err := Build(ctx, Options{
+		Storage:       "sqlite",
+		SQLitePath:    filepath.Join(t.TempDir(), "vola.db"),
+		PublicBaseURL: "http://127.0.0.1:42690",
+		RunMigrations: false,
+	})
+	if err != nil {
+		t.Fatalf("Build sqlite app: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	if app.Config.UserStorageQuotaBytes != defaultLocalUserStorageQuotaBytes {
+		t.Fatalf("UserStorageQuotaBytes = %d, want %d", app.Config.UserStorageQuotaBytes, defaultLocalUserStorageQuotaBytes)
+	}
+}
+
+func TestBuildSQLiteAppRespectsStorageQuotaEnv(t *testing.T) {
+	t.Setenv("USER_STORAGE_QUOTA_BYTES", "200MB")
+	ctx := context.Background()
+	app, err := Build(ctx, Options{
+		Storage:       "sqlite",
+		SQLitePath:    filepath.Join(t.TempDir(), "vola.db"),
+		PublicBaseURL: "http://127.0.0.1:42690",
+		RunMigrations: false,
+	})
+	if err != nil {
+		t.Fatalf("Build sqlite app: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	const want = 200 * 1024 * 1024
+	if app.Config.UserStorageQuotaBytes != want {
+		t.Fatalf("UserStorageQuotaBytes = %d, want %d", app.Config.UserStorageQuotaBytes, want)
 	}
 }
 

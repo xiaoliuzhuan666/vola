@@ -12,7 +12,8 @@ function detectTauriRuntime() {
   if (typeof window === "undefined") return false;
   const protocol = window.location?.protocol || "";
   const hostname = window.location?.hostname || "";
-  return !!(window as any).__TAURI_INTERNALS__ || protocol === "tauri:" || hostname === "tauri.localhost";
+  const runtime = window as any;
+  return !!runtime.__TAURI__ || !!runtime.__TAURI_INTERNALS__ || protocol === "tauri:" || hostname === "tauri.localhost";
 }
 
 export const isTauri = detectTauriRuntime();
@@ -23,6 +24,16 @@ type TauriInvoke = <T>(command: string, args?: Record<string, unknown>) => Promi
 type AuthStorageKey = "token" | "refresh_token";
 let memoryAccessToken = "";
 let localOwnerTokenPromise: Promise<string | null> | null = null;
+
+export interface CliToolsInstallResult {
+  source_path: string;
+  install_dir: string;
+  commands: string[];
+  command_paths: string[];
+  path_updated: boolean;
+  rc_file?: string | null;
+  shell_reload_command?: string | null;
+}
 
 function sanitizeAuthValue(value?: string | null) {
   if (!value) return null;
@@ -75,6 +86,24 @@ function getGlobalTauriInvoke(): TauriInvoke | null {
   if (typeof window === "undefined") return null;
   const tauri = (window as any).__TAURI__;
   return tauri?.core?.invoke || tauri?.invoke || null;
+}
+
+export async function installCliTools(): Promise<CliToolsInstallResult> {
+  if (!isTauri) {
+    throw new Error("CLI installer is only available in the Vola desktop app.");
+  }
+  const globalInvoke = getGlobalTauriInvoke();
+  const invoke = globalInvoke || (await import('@tauri-apps/api/core')).invoke;
+  return invoke<CliToolsInstallResult>("install_cli_tools");
+}
+
+export async function pickLocalDirectory(): Promise<string | null> {
+  if (!isTauri) {
+    throw new Error("Directory picker is only available in the Vola desktop app.");
+  }
+  const globalInvoke = getGlobalTauriInvoke();
+  const invoke = globalInvoke || (await import('@tauri-apps/api/core')).invoke;
+  return invoke<string | null>("pick_directory");
 }
 
 async function resolveTauriApiBase() {
@@ -198,6 +227,144 @@ export interface AuthResponse {
   user: any;
 }
 
+export interface LocalCloudQuota {
+  storage_quota_bytes?: number | null;
+  effective_storage_quota_bytes: number;
+  storage_used_bytes: number;
+}
+
+export interface LocalCloudStatus {
+  connected: boolean;
+  api_base?: string;
+  profile?: string;
+  auth_mode?: string;
+  account?: any;
+  quota?: LocalCloudQuota | null;
+  updated_at?: string;
+  error?: string;
+}
+
+export interface LocalCloudPushResponse {
+  status: LocalCloudStatus;
+  bundle_stats: {
+    total_skills?: number;
+    total_files?: number;
+    total_bytes?: number;
+    binary_files?: number;
+    profile_items?: number;
+    memory_items?: number;
+    document_files?: number;
+  };
+  import_result?: {
+    version?: string;
+    mode?: string;
+    skills_written?: number;
+    files_written?: number;
+    files_deleted?: number;
+    profile_categories?: number;
+    memory_imported?: number;
+  };
+  confirmed?: boolean;
+  warning?: string;
+}
+
+export interface LocalCloudPullResponse {
+  status: LocalCloudStatus;
+  bundle_stats: {
+    total_skills?: number;
+    total_files?: number;
+    total_bytes?: number;
+    binary_files?: number;
+    profile_items?: number;
+    memory_items?: number;
+    document_files?: number;
+  };
+  import_result?: {
+    version?: string;
+    mode?: string;
+    skills_written?: number;
+    files_written?: number;
+    files_deleted?: number;
+    profile_categories?: number;
+    memory_imported?: number;
+  };
+  local_only_skipped?: {
+    total: number;
+    documents: number;
+    skills: number;
+    mcp: number;
+  };
+}
+
+export interface LocalCloudPullPreviewResponse {
+  status: LocalCloudStatus;
+  bundle_stats: LocalCloudPullResponse["bundle_stats"];
+  preview: BundlePreviewResult;
+  local_only_skipped?: LocalCloudPullResponse["local_only_skipped"];
+}
+
+export interface LocalCloudBackgroundStatus {
+  enabled: boolean;
+  auto_push: boolean;
+  interval_minutes: number;
+  state: "disabled" | "waiting" | "checking" | "current" | "changes_available" | "error" | string;
+  direction?: "current" | "unclassified" | "cloud_changed" | "local_changed" | "both_changed" | string;
+  baseline_ready: boolean;
+  last_checked_at?: string;
+  last_auto_push_at?: string;
+  next_check_at?: string;
+  last_error?: string;
+  consecutive_failures?: number;
+  pending_fingerprint?: string;
+  pending_summary: {
+    create?: number;
+    update?: number;
+    delete?: number;
+    skip?: number;
+    conflict?: number;
+  };
+  local_only_skipped?: number;
+}
+
+export interface LocalDeviceRecord {
+  version: string;
+  id: string;
+  name: string;
+  platform: string;
+  architecture?: string;
+  current?: boolean;
+  last_seen_at: string;
+  last_push_at?: string;
+  last_pull_at?: string;
+  last_error?: string;
+  capabilities?: string[];
+}
+
+export interface LocalDeviceLedgerResponse {
+  version: string;
+  current_device_id: string;
+  storage_path: string;
+  devices: LocalDeviceRecord[];
+}
+
+export interface LocalMCPServerConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  env_keys?: string[];
+  credential_keys?: string[];
+  required_bindings?: string[];
+  ready_on_device?: boolean;
+}
+
+export interface LocalMCPServersConfig {
+  version: string;
+  servers: LocalMCPServerConfig[];
+}
+
 export interface Session {
   id: string;
   user_id: string;
@@ -280,6 +447,7 @@ export interface PublicConfig {
   github_app_enabled?: boolean;
   github_app_slug?: string;
   billing_enabled?: boolean;
+  public_registration_enabled?: boolean;
   storage?: string;
   local_mode?: boolean;
   system_settings_enabled?: boolean;
@@ -331,6 +499,30 @@ export interface LocalLibraryScanRequest {
   roots?: string[];
   max_markdown?: number;
   max_projects?: number;
+}
+
+export interface LocalLibraryTrackedRootInput {
+  path: string;
+  label?: string;
+  disabled?: boolean;
+  exclude_patterns?: string[];
+}
+
+export interface LocalLibraryTrackedRoot {
+  path: string;
+  label?: string;
+  disabled?: boolean;
+  exclude_patterns?: string[];
+  added_at?: string;
+  last_scanned_at?: string;
+  last_projects?: number;
+  last_markdown?: number;
+  last_error?: string;
+  exists: boolean;
+}
+
+export interface LocalLibraryTrackedRootsRequest {
+  roots: LocalLibraryTrackedRootInput[];
 }
 
 export interface LocalLibraryRoot {
@@ -394,6 +586,329 @@ export interface LocalLibraryImportResponse {
   paths: string[];
   stats: LocalLibraryStats;
   warnings?: string[];
+}
+
+export interface LocalLibraryTrackedRootsResponse {
+  version: string;
+  generated_at: string;
+  project_name: string;
+  roots: LocalLibraryTrackedRoot[];
+  warnings?: string[];
+}
+
+export interface LocalKnowledgeHeading {
+  level: number;
+  text: string;
+  anchor: string;
+}
+
+export interface LocalKnowledgeLink {
+  source_path?: string;
+  kind: string;
+  text: string;
+  target: string;
+  target_path?: string;
+  resolved: boolean;
+}
+
+export interface LocalKnowledgeBacklink {
+  source_path: string;
+  source_title: string;
+  kind: string;
+  text: string;
+}
+
+export interface LocalKnowledgeDocument {
+  id: string;
+  title: string;
+  path: string;
+  project_name?: string;
+  project_path?: string;
+  category: string;
+  generic_candidate: boolean;
+  sensitive_candidate: boolean;
+  size_bytes: number;
+  updated_at?: string;
+  score: number;
+  headings?: string[];
+  heading_items?: LocalKnowledgeHeading[];
+  concepts?: string[];
+  outgoing_links?: LocalKnowledgeLink[];
+  backlinks?: LocalKnowledgeBacklink[];
+  excerpt?: string;
+  summary?: string;
+  suggested_output_path?: string;
+  git_root?: string;
+  git_relative_path?: string;
+  git_tracked: boolean;
+  git_ignored: boolean;
+  git_staged: boolean;
+  git_worktree_status?: string;
+  git_index_status?: string;
+  git_error?: string;
+}
+
+export interface LocalKnowledgeDocumentGitStatus {
+  path: string;
+  git_root?: string;
+  git_relative_path?: string;
+  git_tracked: boolean;
+  git_ignored: boolean;
+  git_staged: boolean;
+  git_worktree_status?: string;
+  git_index_status?: string;
+  git_error?: string;
+}
+
+export interface LocalLibraryGitStageRequest {
+  paths: string[];
+  action: "stage" | "unstage";
+}
+
+export interface LocalLibraryGitStageResponse {
+  version: string;
+  updated_at: string;
+  action: "stage" | "unstage";
+  files: LocalKnowledgeDocumentGitStatus[];
+  warnings?: string[];
+}
+
+export interface LocalKnowledgeConcept {
+  name: string;
+  slug: string;
+  category: string;
+  count: number;
+  document_paths: string[];
+  related?: string[];
+}
+
+export interface LocalKnowledgeTreeNode {
+  id: string;
+  kind: string;
+  label: string;
+  path?: string;
+  count?: number;
+  children?: LocalKnowledgeTreeNode[];
+}
+
+export interface LocalKnowledgeCompilePlan {
+  output_dir: string;
+  source_dirs: string[];
+  steps: string[];
+  prompt: string;
+  source_paths: string[];
+}
+
+export interface LocalKnowledgeIndexResponse {
+  version: string;
+  generated_at: string;
+  roots: LocalLibraryRoot[];
+  stats: LocalLibraryStats;
+  projects: LocalLibraryProjectCandidate[];
+  documents: LocalKnowledgeDocument[];
+  concepts: LocalKnowledgeConcept[];
+  links: LocalKnowledgeLink[];
+  tree: LocalKnowledgeTreeNode[];
+  compile: LocalKnowledgeCompilePlan;
+  warnings?: string[];
+}
+
+export type LocalKnowledgeIndexTaskStatus = "queued" | "running" | "canceling" | "done" | "failed" | "canceled";
+
+export interface LocalKnowledgeIndexTaskProgress {
+  percent: number;
+  title: string;
+  detail: string;
+}
+
+export interface LocalKnowledgeIndexTaskResponse {
+  version: string;
+  id: string;
+  status: LocalKnowledgeIndexTaskStatus;
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+  progress: LocalKnowledgeIndexTaskProgress;
+  roots?: string[];
+  root_count: number;
+  max_markdown?: number;
+  max_projects?: number;
+  document_count: number;
+  project_count: number;
+  concept_count: number;
+  warning_count: number;
+  stats?: LocalLibraryStats;
+  error?: string;
+  done: boolean;
+  failed: boolean;
+  canceled: boolean;
+}
+
+export interface LocalKnowledgeIndexTaskPageResponse {
+  version: string;
+  task: LocalKnowledgeIndexTaskResponse;
+  offset: number;
+  limit: number;
+  total: number;
+  next_offset?: number;
+  index: LocalKnowledgeIndexResponse;
+}
+
+export interface LocalContextSearchRequest {
+  query: string;
+  limit?: number;
+  project?: string;
+  category?: string;
+}
+
+export interface LocalContextSearchResult {
+  path: string;
+  title: string;
+  project_name?: string;
+  project_path?: string;
+  category?: string;
+  score: number;
+  snippet?: string;
+  concepts?: string[];
+  headings?: string[];
+  updated_at?: string;
+  size_bytes?: number;
+}
+
+export interface LocalContextSearchResponse {
+  version: string;
+  generated_at: string;
+  query: string;
+  task_id?: string;
+  results: LocalContextSearchResult[];
+  warning?: string;
+}
+
+export interface LocalContextReadSnippetsRequest {
+  paths: string[];
+  query?: string;
+  max_chars?: number;
+}
+
+export interface LocalContextSnippetResult {
+  path: string;
+  title: string;
+  snippet: string;
+  start_line?: number;
+  end_line?: number;
+  truncated: boolean;
+  source_mode: string;
+  read_checksum: string;
+  checksum_scope: 'full_file' | 'read_prefix';
+  warning?: string;
+}
+
+export interface LocalContextReadSnippetsResponse {
+  version: string;
+  generated_at: string;
+  query?: string;
+  task_id?: string;
+  snippets: LocalContextSnippetResult[];
+  warnings?: string[];
+}
+
+export interface LocalDocumentLibraryUploadRequest {
+  paths: string[];
+  destination_root?: string;
+  team_id?: string;
+  share_to_team?: boolean;
+  create_public_share?: boolean;
+  share_title?: string;
+  expires_in_days?: number;
+  allow_sensitive?: boolean;
+  max_files?: number;
+}
+
+export interface LocalDocumentUploadedFile {
+  title: string;
+  source_path: string;
+  hub_path: string;
+  index_source_path?: string;
+  index_doc_path?: string;
+  team_path?: string;
+  project_name?: string;
+  project_path?: string;
+  size_bytes: number;
+  sha1: string;
+  sensitive_candidate?: boolean;
+  git_root?: string;
+  git_relative_path?: string;
+  git_tracked: boolean;
+  git_ignored: boolean;
+  git_staged: boolean;
+  git_worktree_status?: string;
+  git_index_status?: string;
+  git_error?: string;
+}
+
+export interface LocalDocumentPublicShareResponse {
+  id: string;
+  title: string;
+  url: string;
+  expires_at?: string;
+}
+
+export interface LocalDocumentLibraryUploadResponse {
+  version: string;
+  generated_at: string;
+  destination_root: string;
+  team_id?: string;
+  team_root?: string;
+  files: LocalDocumentUploadedFile[];
+  index_path?: string;
+  evolution_path?: string;
+  wiki_root_path?: string;
+  wiki_index_path?: string;
+  wiki_log_path?: string;
+  wiki_readme_path?: string;
+  public_share?: LocalDocumentPublicShareResponse;
+  codex_prompt: string;
+  thinking_prompt: string;
+  warnings?: string[];
+}
+
+export interface LocalDocumentReadStatusSuggestion {
+  path: string;
+  label?: string;
+  reason?: string;
+  project_name?: string;
+}
+
+export interface LocalDocumentReadStatusResponse {
+  path: string;
+  title?: string;
+  mode: string;
+  source_of_truth?: string;
+  portable_read_policy?: string;
+  original_path?: string;
+  hub_path?: string;
+  project_name?: string;
+  project_path?: string;
+  original_exists: boolean;
+  hub_exists: boolean;
+  message?: string;
+  suggestions?: LocalDocumentReadStatusSuggestion[];
+}
+
+export interface LocalDocumentPreviewResponse {
+  version: string;
+  generated_at: string;
+  path: string;
+  title: string;
+  source_mode: string;
+  content: string;
+  excerpt?: string;
+  headings?: string[];
+  heading_items?: LocalKnowledgeHeading[];
+  size_bytes: number;
+  updated_at?: string;
+  truncated: boolean;
+  sensitive_candidate?: boolean;
 }
 
 export function normalizeDashboardStats(stats?: Partial<DashboardStats> | null): DashboardStats {
@@ -807,6 +1322,22 @@ export interface LocalSkillSyncResponse {
   blocked?: boolean;
 }
 
+export interface LocalPlatformConnectionRefreshResponse {
+  platform: string;
+  name: string;
+  refreshed: boolean;
+  connection: {
+    transport?: string;
+    config_path?: string;
+    entrypoint_type?: string;
+    entrypoint_path?: string;
+    managed_paths?: string[];
+    chat_usage?: string[];
+    connected_at?: string;
+    last_platform_url?: string;
+  };
+}
+
 export interface SkillConversionRequest {
   source_path: string;
   source_platform?: "claude-code" | "codex";
@@ -920,6 +1451,8 @@ export interface TeamSkillPublication {
   skill_path: string;
   status: "draft" | "published" | "archived" | string;
   visibility: "private" | "team" | string;
+  version?: string;
+  release_note?: string;
   note?: string;
   review_status?: "requested" | "approved" | "changes_requested" | string;
   review_note?: string;
@@ -941,6 +1474,40 @@ export interface TeamSkillPublicationsResponse {
   storage_path: string;
   updated_at?: string;
   publications: TeamSkillPublication[];
+}
+
+export interface LocalToolStatusPlatform {
+  id: string;
+  name: string;
+  installed: boolean;
+  connected: boolean;
+  config_path?: string;
+  entrypoint_installed: boolean;
+  entrypoint_path?: string;
+  auto_sync_supported: boolean;
+  export_supported: boolean;
+  sync_mode: string;
+  status_label: string;
+  next_action: string;
+  reasons?: string[];
+  chat_usage?: string[];
+}
+
+export interface LocalToolResourceRecommendation {
+  id: string;
+  title: string;
+  category: string;
+  preview_only: boolean;
+  description: string;
+  steps?: string[];
+  platforms?: string[];
+}
+
+export interface LocalToolStatusResponse {
+  version: string;
+  generated_at: string;
+  platforms: LocalToolStatusPlatform[];
+  resource_recommendations: LocalToolResourceRecommendation[];
 }
 
 export interface TeamSkillSubscriptionStatus {
@@ -1184,6 +1751,7 @@ export interface LocalGitSyncInfo {
   commit_created?: boolean;
   push_attempted?: boolean;
   push_succeeded?: boolean;
+  sensitive_history_paths?: string[];
 }
 
 export interface RequestEnvelope<T> {
@@ -1273,6 +1841,38 @@ export interface OpsStatus {
   public_url?: string;
   git_mirror: OpsGitMirrorStatus;
   backup: OpsBackupStatus;
+  checks: OpsCheck[];
+  docs: Array<{ title: string; path: string }>;
+}
+
+export interface OpsInstanceUserState {
+  user_id: string;
+  user_slug: string;
+  display_name?: string;
+  status: OpsStatusLevel;
+  git_mirror: OpsGitMirrorStatus;
+  backup: OpsBackupStatus;
+  checks: OpsCheck[];
+  has_git_backup: boolean;
+  has_external_backup: boolean;
+  has_remote_artifact: boolean;
+}
+
+export interface OpsInstanceStatus {
+  status: OpsStatusLevel;
+  generated_at: string;
+  storage?: string;
+  local_mode: boolean;
+  public_url?: string;
+  users_total: number;
+  users_with_git_backup: number;
+  users_with_external_backup: number;
+  users_with_remote_backup_artifact: number;
+  users_with_critical_backup_status: number;
+  latest_git_push_at?: string;
+  latest_external_backup_at?: string;
+  latest_external_backup_object?: string;
+  subjects: OpsInstanceUserState[];
   checks: OpsCheck[];
   docs: Array<{ title: string; path: string }>;
 }
@@ -1653,6 +2253,75 @@ export const api = {
   getLocalMcpHealth: (): Promise<Record<string, { status: "online" | "offline"; latency_ms: number; last_check: string }>> =>
     request<Record<string, { status: "online" | "offline"; latency_ms: number; last_check: string }>>("/local/mcp/health"),
 
+  getLocalToolsStatus: (): Promise<LocalToolStatusResponse> =>
+    request<LocalToolStatusResponse>("/local/tools/status"),
+
+  getLocalCloudStatus: (): Promise<LocalCloudStatus> =>
+    request<LocalCloudStatus>("/local/cloud/status"),
+
+  loginLocalCloud: (data: LoginRequest): Promise<LocalCloudStatus> =>
+    request<LocalCloudStatus>("/local/cloud/login", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  registerLocalCloud: (data: RegisterRequest): Promise<LocalCloudStatus> =>
+    request<LocalCloudStatus>("/local/cloud/register", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  pushLocalCloud: (): Promise<LocalCloudPushResponse> =>
+    request<LocalCloudPushResponse>("/local/cloud/push", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  previewLocalCloudPull: (): Promise<LocalCloudPullPreviewResponse> =>
+    request<LocalCloudPullPreviewResponse>("/local/cloud/pull/preview", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  pullLocalCloud: (data: { confirmed: true; expected_fingerprint: string }): Promise<LocalCloudPullResponse> =>
+    request<LocalCloudPullResponse>("/local/cloud/pull", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  getLocalCloudBackground: (): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background"),
+
+  updateLocalCloudBackground: (data: { enabled: boolean; auto_push: boolean; interval_minutes: number }): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  checkLocalCloudBackground: (): Promise<LocalCloudBackgroundStatus> =>
+    request<LocalCloudBackgroundStatus>("/local/cloud/background/check", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  disconnectLocalCloud: (): Promise<LocalCloudStatus> =>
+    request<LocalCloudStatus>("/local/cloud/disconnect", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getLocalDevices: (): Promise<LocalDeviceLedgerResponse> =>
+    request<LocalDeviceLedgerResponse>("/local/devices"),
+  heartbeatLocalDevice: (): Promise<LocalDeviceRecord> =>
+    request<LocalDeviceRecord>("/local/devices/heartbeat", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  renameLocalDevice: (name: string): Promise<LocalDeviceRecord> =>
+    request<LocalDeviceRecord>("/local/devices/current", {
+      method: "PUT",
+      body: JSON.stringify({ name }),
+    }),
+
   getSessions: (): Promise<Session[]> => request<Session[]>("/auth/sessions"),
 
   revokeSession: (id: string): Promise<void> =>
@@ -1718,6 +2387,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ client_id: clientId }),
     }),
+  getLocalMCPServers: (): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/servers"),
+  getLocalMCPPortableServers: (): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/portable"),
+  updateLocalMCPServers: (config: LocalMCPServersConfig): Promise<LocalMCPServersConfig> =>
+    request<LocalMCPServersConfig>("/local/mcp/servers", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
+  refreshLocalPlatformConnection: (platform: string): Promise<LocalPlatformConnectionRefreshResponse> =>
+    request("/local/platform/connection/refresh", {
+      method: "POST",
+      body: JSON.stringify({ platform }),
+    }),
 
   // Connections
   getConnections: () =>
@@ -1777,13 +2460,67 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  getLocalLibraryRoots: () =>
+    request<LocalLibraryTrackedRootsResponse>("/local/library/roots"),
+  updateLocalLibraryRoots: (data: LocalLibraryTrackedRootsRequest) =>
+    request<LocalLibraryTrackedRootsResponse>("/local/library/roots", {
+      method: "PUT",
+      body: JSON.stringify(data || { roots: [] }),
+    }),
+  getLocalDocumentReadStatus: (path: string) =>
+    request<LocalDocumentReadStatusResponse>(`/local/library/document-read-status?path=${encodeURIComponent(path)}`),
+  getLocalDocumentPreview: (path: string) =>
+    request<LocalDocumentPreviewResponse>(`/local/library/document-preview?path=${encodeURIComponent(path)}`),
   scanLocalLibrary: (data?: LocalLibraryScanRequest) =>
     request<LocalLibraryScanResponse>("/local/library/scan", {
       method: "POST",
       body: JSON.stringify(data || {}),
     }),
+  indexLocalLibrary: (data?: LocalLibraryScanRequest) =>
+    request<LocalKnowledgeIndexResponse>("/local/library/index", {
+      method: "POST",
+      body: JSON.stringify(data || {}),
+    }),
+  startLocalLibraryIndexTask: (data?: LocalLibraryScanRequest) =>
+    request<LocalKnowledgeIndexTaskResponse>("/local/library/index-task", {
+      method: "POST",
+      body: JSON.stringify(data || {}),
+    }),
+  getLatestLocalLibraryIndexTask: () =>
+    request<LocalKnowledgeIndexTaskResponse>("/local/library/index-task/latest"),
+  getLocalLibraryIndexTask: (id: string) =>
+    request<LocalKnowledgeIndexTaskResponse>(`/local/library/index-task/${encodeURIComponent(id)}`),
+  cancelLocalLibraryIndexTask: (id: string) =>
+    request<LocalKnowledgeIndexTaskResponse>(`/local/library/index-task/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getLocalLibraryIndexTaskPage: (id: string, offset = 0, limit = 120) =>
+    request<LocalKnowledgeIndexTaskPageResponse>(
+      `/local/library/index-task/${encodeURIComponent(id)}/page?offset=${encodeURIComponent(String(offset))}&limit=${encodeURIComponent(String(limit))}`,
+    ),
+  searchLocalContext: (data: LocalContextSearchRequest) =>
+    request<LocalContextSearchResponse>("/local/library/context/search", {
+      method: "POST",
+      body: JSON.stringify(data || { query: "" }),
+    }),
+  readLocalContextSnippets: (data: LocalContextReadSnippetsRequest) =>
+    request<LocalContextReadSnippetsResponse>("/local/library/context/read-snippets", {
+      method: "POST",
+      body: JSON.stringify(data || { paths: [] }),
+    }),
+  updateLocalLibraryGitStage: (data: LocalLibraryGitStageRequest) =>
+    request<LocalLibraryGitStageResponse>("/local/library/git-stage", {
+      method: "POST",
+      body: JSON.stringify(data || { paths: [], action: "stage" }),
+    }),
   importLocalLibrary: (data?: LocalLibraryScanRequest) =>
     request<LocalLibraryImportResponse>("/local/library/import", {
+      method: "POST",
+      body: JSON.stringify(data || {}),
+    }),
+  uploadLocalDocuments: (data: LocalDocumentLibraryUploadRequest) =>
+    request<LocalDocumentLibraryUploadResponse>("/local/library/upload", {
       method: "POST",
       body: JSON.stringify(data || {}),
     }),
@@ -1889,6 +2626,8 @@ export const api = {
     skill_path: string;
     status: string;
     visibility: string;
+    version?: string;
+    release_note?: string;
     note?: string;
   }) =>
     request<TeamSkillPublicationsResponse>(`/teams/${encodeURIComponent(teamID)}/skill-publications`, {
@@ -2411,6 +3150,12 @@ export const api = {
       body: JSON.stringify(req),
     }),
 
+  updateLocalActiveWorkspace: (req: { active_team_id: string }): Promise<void> =>
+    request<void>("/local/workspace/active", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+
   getLocalGitMirror: (): Promise<GitMirrorSettings> =>
     request<GitMirrorSettings>("/local/git-mirror"),
 
@@ -2464,9 +3209,76 @@ export const api = {
       method: "POST",
       body: JSON.stringify(req),
     }),
+  startLocalConversationDiscovery: (req: LocalConversationDiscoveryRequest): Promise<LocalConversationDiscoveryStatus> =>
+    request<LocalConversationDiscoveryStatus>("/local/conversations/discovery-task", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  getLocalConversationDiscovery: (jobID: string): Promise<LocalConversationDiscoveryStatus> =>
+    request<LocalConversationDiscoveryStatus>(`/local/conversations/discovery-task/${encodeURIComponent(jobID)}`),
+  listLocalConversations: (filter: LocalConversationListFilter = {}): Promise<LocalConversationListResponse> => {
+    const params = new URLSearchParams()
+    if (filter.platform) params.set("platform", filter.platform)
+    if (filter.project) params.set("project", filter.project)
+    if (filter.kind) params.set("kind", filter.kind)
+    if (filter.limit) params.set("limit", String(filter.limit))
+    if (filter.cursor) params.set("cursor", filter.cursor)
+    const query = params.toString()
+    return request<LocalConversationListResponse>(`/local/conversations${query ? `?${query}` : ""}`)
+  },
+  getLocalConversation: (id: string, includeContent = false): Promise<LocalConversationDetail> =>
+    request<LocalConversationDetail>(`/local/conversations/${encodeURIComponent(id)}${includeContent ? "?include_content=true" : ""}`),
+  updateLocalConversationArtifact: (
+    conversationID: string,
+    artifactID: string,
+    req: LocalConversationArtifactUpdateRequest,
+  ): Promise<LocalConversationArtifact> =>
+    request<LocalConversationArtifact>(`/local/conversations/${encodeURIComponent(conversationID)}/artifacts/${encodeURIComponent(artifactID)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    }),
+  updateLocalConversationProject: (conversationID: string, req: LocalConversationProjectUpdateRequest): Promise<LocalConversation> =>
+    request<LocalConversation>(`/local/conversations/${encodeURIComponent(conversationID)}/project`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    }),
+  saveLocalConversationStoragePreference: (req: ConversationStoragePreferenceRequest): Promise<ConversationStoragePreference> =>
+    request<ConversationStoragePreference>("/local/conversations/storage-preferences", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  deleteLocalConversationStoragePreference: (req: ConversationStoragePreferenceDeleteRequest): Promise<{ deleted: boolean }> =>
+    request<{ deleted: boolean }>("/local/conversations/storage-preferences", {
+      method: "DELETE",
+      body: JSON.stringify(req),
+    }),
+  resolveLocalConversationStoragePreference: (conversationID: string): Promise<ConversationStoragePreferenceResolution> =>
+    request<ConversationStoragePreferenceResolution>(`/local/conversations/${encodeURIComponent(conversationID)}/storage-preference-resolution`),
+  previewLocalConversationUpload: (req: LocalConversationUploadPreviewRequest): Promise<LocalConversationUploadPreview> =>
+    request<LocalConversationUploadPreview>("/local/conversations/upload-preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  applyLocalConversationUpload: (previewToken: string): Promise<RequestEnvelope<LocalConversationUploadResult>> =>
+    requestEnvelope<LocalConversationUploadResult>("/local/conversations/upload", {
+      method: "POST",
+      body: JSON.stringify({ preview_token: previewToken }),
+    }),
+  deleteLocalConversationHubCopy: (conversationID: string): Promise<RequestEnvelope<LocalConversationUploadResult>> =>
+    requestEnvelope<LocalConversationUploadResult>(`/local/conversations/${encodeURIComponent(conversationID)}/hub-copy`, {
+      method: "DELETE",
+    }),
+  importCodexProjectDocs: (req?: {
+    max_markdown?: number;
+    max_projects?: number;
+  }): Promise<RequestEnvelope<LocalCodexProjectDocsImportResponse>> =>
+    requestEnvelope<LocalCodexProjectDocsImportResponse>("/local/codex/project-docs/import", {
+      method: "POST",
+      body: JSON.stringify(req || {}),
+    }),
 
-  getCodexConsole: (): Promise<CodexConsoleResponse> =>
-    request<CodexConsoleResponse>("/local/codex-console"),
+  getCodexConsole: (signal?: AbortSignal): Promise<CodexConsoleResponse> =>
+    request<CodexConsoleResponse>("/local/codex-console", { signal }),
   saveCodexConsoleArtifacts: (data: CodexConsoleArtifactRegistrySaveRequest = {}): Promise<CodexConsoleArtifactRegistrySaveResponse> =>
     request<CodexConsoleArtifactRegistrySaveResponse>("/local/codex-console/artifacts/save", {
       method: "POST",
@@ -2533,6 +3345,9 @@ export const api = {
 
   getOpsStatus: (): Promise<OpsStatus> =>
     request<OpsStatus>("/ops/status"),
+
+  getOpsInstanceStatus: (): Promise<OpsInstanceStatus> =>
+    request<OpsInstanceStatus>("/ops/instance-status"),
 
   testGitMirrorGitHubTokenGeneric: (
     req: GitMirrorGitHubTestRequest,
@@ -2819,6 +3634,218 @@ export interface LocalPlatformImportSummary {
   agent?: LocalPlatformAgentImportResult;
 }
 
+export type ConversationStoragePolicy = "ASK" | "LOCAL_INDEX_ONLY" | "HUB_INDEX" | "HUB_FULL";
+export type ConversationArtifactReviewStatus = "candidate" | "confirmed" | "rejected";
+
+export interface LocalConversationDiscoveryRequest {
+  platforms?: Array<"codex" | "claude-code">;
+  since_days?: number;
+  project_names?: string[];
+  include_artifact_analysis?: boolean;
+}
+
+export interface LocalConversationDiscoveryStatus {
+  job_id: string;
+  state: "running" | "done" | "failed";
+  platforms: string[];
+  since_days: number;
+  discovered: number;
+  confirmed_artifacts: number;
+  candidate_artifacts: number;
+  kind_counts: Record<string, number>;
+  platform_states: Record<string, string>;
+  platform_errors?: Record<string, string>;
+  started_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface LocalConversation {
+  id: string;
+  platform: "codex" | "claude-code" | string;
+  source_conversation_id: string;
+  title: string;
+  project_name?: string;
+  project_root?: string;
+  project_origin: "source" | "hub" | "user" | string;
+  source_path?: string;
+  started_at?: string;
+  updated_at?: string;
+  message_count: number;
+  model?: string;
+  thread_kind: "user" | "subagent" | "automation" | string;
+  parent_source_conversation_id?: string;
+  summary?: string;
+  content_available: boolean;
+  source_checksum?: string;
+  storage_policy: ConversationStoragePolicy;
+  policy_origin: string;
+  effective_policy: ConversationStoragePolicy;
+  effective_policy_origin: string;
+  has_conversation_override: boolean;
+  hub_bundle_path?: string;
+  hub_content_available: boolean;
+  import_origin: string;
+  scan_status: "active" | "missing" | "unsupported" | "error" | string;
+  last_scanned_at: string;
+  created_at: string;
+  synthetic_id: boolean;
+  confirmed_artifact_count: number;
+  candidate_artifact_count: number;
+  document_count: number;
+  skill_count: number;
+}
+
+export interface LocalConversationArtifact {
+  id: string;
+  conversation_id: string;
+  artifact_type: "markdown" | "skill" | "decision" | "report" | "other" | string;
+  relationship: "created" | "updated" | "generated" | "referenced" | string;
+  source_path: string;
+  hub_path?: string;
+  display_name: string;
+  project_name?: string;
+  evidence_type: string;
+  evidence_ref?: string;
+  confidence: number;
+  review_status: ConversationArtifactReviewStatus;
+  reviewed_by: "user" | "system" | string;
+  checksum?: string;
+  available: boolean;
+  detected_at: string;
+  updated_at: string;
+}
+
+export interface LocalConversationDetail {
+  conversation: LocalConversation;
+  confirmed_artifacts: LocalConversationArtifact[];
+  candidate_artifacts: LocalConversationArtifact[];
+  rejected_artifacts: LocalConversationArtifact[];
+  local_indexed: boolean;
+  hub_uploaded: boolean;
+  transcript?: string;
+  content_source?: "hub" | "local" | string;
+}
+
+export interface LocalConversationListFilter {
+  platform?: string;
+  project?: string;
+  kind?: "user" | "subagent" | "automation" | string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface LocalConversationListResponse {
+  items: LocalConversation[];
+  next_cursor?: string;
+}
+
+export interface LocalConversationArtifactUpdateRequest {
+  review_status: ConversationArtifactReviewStatus;
+  relationship: string;
+  project_name?: string;
+}
+
+export interface LocalConversationProjectUpdateRequest {
+  project_name: string;
+  project_root: string;
+}
+
+export interface ConversationStoragePreferenceRequest {
+  scope_type: "account" | "platform" | "project" | "conversation";
+  scope_key: string;
+  platform?: string;
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+}
+
+export interface ConversationStoragePreference extends ConversationStoragePreferenceRequest {
+  id: string;
+  updated_at: string;
+}
+
+export type ConversationStoragePreferenceDeleteRequest = Omit<ConversationStoragePreferenceRequest, "policy">;
+
+export interface ConversationStoragePreferenceLevel {
+  scope_type: "account" | "platform" | "project" | "conversation";
+  scope_key: string;
+  platform?: string;
+  policy: ConversationStoragePolicy;
+  configured: boolean;
+}
+
+export interface ConversationStoragePreferenceResolution {
+  conversation_id: string;
+  effective_policy: ConversationStoragePolicy;
+  effective_origin: "account" | "platform" | "project" | "conversation" | "ask" | string;
+  hub_copy_policy: ConversationStoragePolicy;
+  hub_copy: {
+    mode: "none" | "index" | "full" | "partial" | "unknown" | string;
+    root_path?: string;
+    index_available: boolean;
+    full_content_available: boolean;
+    verification: "cached" | "verified" | string;
+  };
+  needs_apply: boolean;
+  levels: ConversationStoragePreferenceLevel[];
+}
+
+export interface LocalConversationUploadPreviewRequest {
+  conversation_ids: string[];
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+}
+
+export interface LocalConversationUploadPreviewItem {
+  conversation_id: string;
+  title: string;
+  platform: string;
+  current_policy: ConversationStoragePolicy;
+  target_policy: Exclude<ConversationStoragePolicy, "ASK">;
+  hub_root?: string;
+  message_count: number;
+  artifact_count: number;
+  content_bytes: number;
+  blocked_reason?: string;
+}
+
+export interface LocalConversationUploadPreview {
+  preview_token: string;
+  revision: string;
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+  items: LocalConversationUploadPreviewItem[];
+  add_paths: string[];
+  update_paths: string[];
+  delete_paths: string[];
+  message_count: number;
+  artifact_count: number;
+  content_bytes: number;
+  sensitive_findings?: string[];
+  blocked: number;
+  expires_at: string;
+}
+
+export interface LocalConversationUploadResult {
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+  uploaded: number;
+  deleted: number;
+  paths: string[];
+  local_indexed: boolean;
+  hub_uploaded: boolean;
+}
+
+export interface LocalCodexProjectDocsImportResponse {
+  platform: string;
+  imported_at: string;
+  status?: string;
+  message?: string;
+  tracked_roots: LocalLibraryTrackedRoot[];
+  added_roots: LocalLibraryTrackedRoot[];
+  skipped_roots?: string[];
+  codex_import: LocalPlatformImportSummary;
+  local_library_scan?: LocalLibraryScanResponse;
+  knowledge_index?: LocalKnowledgeIndexResponse;
+  warnings?: string[];
+}
+
 export interface CodexConsoleWorkspace {
   name: string;
   threads: number;
@@ -2885,8 +3912,12 @@ export interface CodexConsoleAutomation {
   name: string;
   kind?: string;
   status?: string;
+  health?: string;
   schedule?: string;
   prompt?: string;
+  last_run_at?: string;
+  next_run_at?: string;
+  last_error?: string;
   source_path?: string;
 }
 
@@ -2920,10 +3951,18 @@ export interface CodexConsoleArtifact {
   name: string;
   kind: string;
   role?: string;
+  review_status?: string;
+  review_note?: string;
+  reviewed_at?: string;
+  marked_at?: string;
   thread_id?: string;
   thread_title?: string;
   project?: string;
+  artifact_path?: string;
   source_path?: string;
+  preview_kind?: string;
+  open_status?: string;
+  open_reason?: string;
   detail?: string;
   handoff_note?: string;
   agent_instruction?: string;
@@ -2935,12 +3974,14 @@ export interface CodexConsoleArtifactRegistrySummary {
   saved_at?: string;
   artifact_count?: number;
   project_count?: number;
+  reviewed_count?: number;
   project_summaries?: CodexConsoleArtifactProjectSummary[];
 }
 
 export interface CodexConsoleArtifactProjectSummary {
   project: string;
   artifact_count: number;
+  reviewed_count?: number;
   roles?: CodexConsoleArtifactRoleCount[];
   primary_artifacts?: CodexConsoleArtifactHandoff[];
 }
@@ -2954,12 +3995,25 @@ export interface CodexConsoleArtifactHandoff {
   id: string;
   name: string;
   role?: string;
+  review_status?: string;
+  review_note?: string;
+  reviewed_at?: string;
+  artifact_path?: string;
+  preview_kind?: string;
+  open_status?: string;
   handoff_note?: string;
   agent_instruction?: string;
 }
 
+export interface CodexConsoleArtifactReviewRequest {
+  review_status?: string;
+  review_note?: string;
+}
+
 export interface CodexConsoleArtifactRegistrySaveRequest {
   overwrite?: boolean;
+  artifact_marks?: Record<string, string>;
+  artifact_reviews?: Record<string, CodexConsoleArtifactReviewRequest>;
 }
 
 export interface CodexConsoleArtifactRegistrySaveResponse {
@@ -2968,6 +4022,7 @@ export interface CodexConsoleArtifactRegistrySaveResponse {
   saved_at?: string;
   artifact_count: number;
   project_count: number;
+  reviewed_count?: number;
   message?: string;
 }
 
@@ -3138,7 +4193,7 @@ export interface CodexConsoleMemoryConflictHint {
 export interface CodexConsoleMemorySyncRequest {
   ids?: string[];
   all?: boolean;
-  target?: "profile" | "project";
+  target?: "profile" | "project" | "people";
   project?: string;
   content_overrides?: Record<string, string>;
 }
@@ -3299,6 +4354,7 @@ export interface BundlePreviewResult {
   summary: Record<string, number>;
   profile?: Array<{ path: string; action: string; kind?: string }>;
   memory?: Array<{ path: string; action: string; kind?: string }>;
+  documents?: Array<{ path: string; action: string; kind?: string }>;
   skills?: Record<
     string,
     {
@@ -3370,6 +4426,7 @@ export interface GitMirrorSettings {
   github_app_user_authorized_at?: string;
   github_app_user_refresh_expires_at?: string;
   message?: string;
+  sensitive_history_paths?: string[];
 }
 
 export interface LocalConfigFile {
