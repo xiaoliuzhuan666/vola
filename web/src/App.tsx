@@ -33,6 +33,7 @@ const DataFileEditorPage = lazy(() => import('./pages/data/DataFileEditorPage'))
 const DataSkillsPage = lazy(() => import('./pages/data/DataSkillsPage'))
 const DataMemoryPage = lazy(() => import('./pages/data/DataMemoryPage'))
 const DataConversationsPage = lazy(() => import('./pages/data/DataConversationsPage'))
+const RecentConversationsPage = lazy(() => import('./pages/data/RecentConversationsPage'))
 const GrowthProposalsPage = lazy(() => import('./pages/GrowthProposalsPage'))
 const ClaudeImportPage = lazy(() => import('./pages/ClaudeImportPage'))
 const SystemSettingsPage = lazy(() => import('./pages/SystemSettingsPage'))
@@ -417,6 +418,7 @@ function App() {
       isProjectDocsPage ? 'Project Docs' :
       path.startsWith('/codex-console') ? 'Codex Console' :
       path.startsWith('/setup') ? 'Setup Guide' :
+      path.startsWith('/data/conversations/recent') ? 'Recent Conversations' :
       path.startsWith('/data/conversations') ? 'Conversations' :
       path.startsWith('/data/projects') || path.startsWith('/projects') ? 'Projects' :
       path.startsWith('/data') ? 'Data Explorer' :
@@ -766,8 +768,9 @@ function App() {
               <Route path="files/*" element={<LegacyDataFilesRedirect />} />
               <Route path="projects" element={<ProjectsPage />} />
               <Route path="projects/:projectName" element={<ProjectsPage />} />
-              <Route path="conversations" element={<DataConversationsPage />} />
-              <Route path="conversations/*" element={<DataConversationsPage />} />
+              <Route path="conversations" element={<DataConversationsPage localMode={localMode} />} />
+              <Route path="conversations/recent" element={localMode ? <RecentConversationsPage /> : <Navigate to="/data/conversations" replace />} />
+              <Route path="conversations/*" element={<DataConversationsPage localMode={localMode} />} />
               <Route path="skills" element={<Navigate to="/skills" replace />} />
               <Route path="skills/:bundleKey" element={<Navigate to="/skills" replace />} />
               <Route path="memory" element={<Navigate to="/memory" replace />} />

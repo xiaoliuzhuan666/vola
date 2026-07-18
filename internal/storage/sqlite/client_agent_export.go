@@ -180,6 +180,21 @@ type NormalizedPart struct {
 	MimeType      string `json:"mime_type,omitempty"`
 }
 
+// NormalizeLocalConversation exposes the same normalization used by Hub imports
+// without writing anything to the FileTree. Local discovery uses it only for
+// artifact analysis and a later, user-confirmed upload can reuse the result.
+func NormalizeLocalConversation(convo ClaudeConversation, platform string) NormalizedConversation {
+	platform = strings.TrimSpace(platform)
+	if platform == "codex" {
+		return buildNormalizedConversationFromCodexConversation(convo, platform, "")
+	}
+	return buildNormalizedConversationFromClaudeConversation(convo, platform, "")
+}
+
+func RenderNormalizedConversationMarkdown(convo NormalizedConversation) string {
+	return renderNormalizedConversationMarkdown(convo)
+}
+
 type AgentImportResult struct {
 	Platform          string   `json:"platform"`
 	ProfileCategories int      `json:"profile_categories"`

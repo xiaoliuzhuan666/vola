@@ -23,7 +23,7 @@ function summaryFor(node: FileNode, tx: (zh: string, en: string) => string) {
   return tx('可复用为记忆、项目上下文或跨 Agent 提示。', 'Ready to reuse as memory, project context, or a replay prompt.')
 }
 
-export default function DataConversationsPage() {
+export default function DataConversationsPage({ localMode = false }: { localMode?: boolean }) {
   const { locale, tx } = useI18n()
   const [items, setItems] = useState<FileNode[]>([])
   const [selected, setSelected] = useState<FileNode | null>(null)
@@ -128,6 +128,7 @@ export default function DataConversationsPage() {
           </p>
         </div>
         <div className="page-actions">
+          {localMode ? <Link to="/data/conversations/recent" className="btn">{tx('最近对话与产物', 'Recent conversations & artifacts')}</Link> : null}
           <Link to="/imports/claude-export" className="btn btn-primary">{tx('导入会话', 'Import conversations')}</Link>
         </div>
       </div>

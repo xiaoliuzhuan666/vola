@@ -792,6 +792,9 @@ func previewClaudeStructuredData(value interface{}, limit int) (string, bool) {
 	if value == nil {
 		return "", false
 	}
+	if text, ok := value.(string); ok {
+		return truncateClaudeText(text, limit)
+	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return truncateClaudeText(strings.TrimSpace(fmt.Sprint(value)), limit)

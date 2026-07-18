@@ -3209,6 +3209,65 @@ export const api = {
       method: "POST",
       body: JSON.stringify(req),
     }),
+  startLocalConversationDiscovery: (req: LocalConversationDiscoveryRequest): Promise<LocalConversationDiscoveryStatus> =>
+    request<LocalConversationDiscoveryStatus>("/local/conversations/discovery-task", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  getLocalConversationDiscovery: (jobID: string): Promise<LocalConversationDiscoveryStatus> =>
+    request<LocalConversationDiscoveryStatus>(`/local/conversations/discovery-task/${encodeURIComponent(jobID)}`),
+  listLocalConversations: (filter: LocalConversationListFilter = {}): Promise<LocalConversationListResponse> => {
+    const params = new URLSearchParams()
+    if (filter.platform) params.set("platform", filter.platform)
+    if (filter.project) params.set("project", filter.project)
+    if (filter.kind) params.set("kind", filter.kind)
+    if (filter.limit) params.set("limit", String(filter.limit))
+    if (filter.cursor) params.set("cursor", filter.cursor)
+    const query = params.toString()
+    return request<LocalConversationListResponse>(`/local/conversations${query ? `?${query}` : ""}`)
+  },
+  getLocalConversation: (id: string, includeContent = false): Promise<LocalConversationDetail> =>
+    request<LocalConversationDetail>(`/local/conversations/${encodeURIComponent(id)}${includeContent ? "?include_content=true" : ""}`),
+  updateLocalConversationArtifact: (
+    conversationID: string,
+    artifactID: string,
+    req: LocalConversationArtifactUpdateRequest,
+  ): Promise<LocalConversationArtifact> =>
+    request<LocalConversationArtifact>(`/local/conversations/${encodeURIComponent(conversationID)}/artifacts/${encodeURIComponent(artifactID)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    }),
+  updateLocalConversationProject: (conversationID: string, req: LocalConversationProjectUpdateRequest): Promise<LocalConversation> =>
+    request<LocalConversation>(`/local/conversations/${encodeURIComponent(conversationID)}/project`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    }),
+  saveLocalConversationStoragePreference: (req: ConversationStoragePreferenceRequest): Promise<ConversationStoragePreference> =>
+    request<ConversationStoragePreference>("/local/conversations/storage-preferences", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  deleteLocalConversationStoragePreference: (req: ConversationStoragePreferenceDeleteRequest): Promise<{ deleted: boolean }> =>
+    request<{ deleted: boolean }>("/local/conversations/storage-preferences", {
+      method: "DELETE",
+      body: JSON.stringify(req),
+    }),
+  resolveLocalConversationStoragePreference: (conversationID: string): Promise<ConversationStoragePreferenceResolution> =>
+    request<ConversationStoragePreferenceResolution>(`/local/conversations/${encodeURIComponent(conversationID)}/storage-preference-resolution`),
+  previewLocalConversationUpload: (req: LocalConversationUploadPreviewRequest): Promise<LocalConversationUploadPreview> =>
+    request<LocalConversationUploadPreview>("/local/conversations/upload-preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  applyLocalConversationUpload: (previewToken: string): Promise<RequestEnvelope<LocalConversationUploadResult>> =>
+    requestEnvelope<LocalConversationUploadResult>("/local/conversations/upload", {
+      method: "POST",
+      body: JSON.stringify({ preview_token: previewToken }),
+    }),
+  deleteLocalConversationHubCopy: (conversationID: string): Promise<RequestEnvelope<LocalConversationUploadResult>> =>
+    requestEnvelope<LocalConversationUploadResult>(`/local/conversations/${encodeURIComponent(conversationID)}/hub-copy`, {
+      method: "DELETE",
+    }),
   importCodexProjectDocs: (req?: {
     max_markdown?: number;
     max_projects?: number;
@@ -3573,6 +3632,204 @@ export interface LocalPlatformImportSummary {
   mode: "agent" | "files" | "all";
   files?: LocalPlatformFilesImportResult;
   agent?: LocalPlatformAgentImportResult;
+}
+
+export type ConversationStoragePolicy = "ASK" | "LOCAL_INDEX_ONLY" | "HUB_INDEX" | "HUB_FULL";
+export type ConversationArtifactReviewStatus = "candidate" | "confirmed" | "rejected";
+
+export interface LocalConversationDiscoveryRequest {
+  platforms?: Array<"codex" | "claude-code">;
+  since_days?: number;
+  project_names?: string[];
+  include_artifact_analysis?: boolean;
+}
+
+export interface LocalConversationDiscoveryStatus {
+  job_id: string;
+  state: "running" | "done" | "failed";
+  platforms: string[];
+  since_days: number;
+  discovered: number;
+  confirmed_artifacts: number;
+  candidate_artifacts: number;
+  kind_counts: Record<string, number>;
+  platform_states: Record<string, string>;
+  platform_errors?: Record<string, string>;
+  started_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface LocalConversation {
+  id: string;
+  platform: "codex" | "claude-code" | string;
+  source_conversation_id: string;
+  title: string;
+  project_name?: string;
+  project_root?: string;
+  project_origin: "source" | "hub" | "user" | string;
+  source_path?: string;
+  started_at?: string;
+  updated_at?: string;
+  message_count: number;
+  model?: string;
+  thread_kind: "user" | "subagent" | "automation" | string;
+  parent_source_conversation_id?: string;
+  summary?: string;
+  content_available: boolean;
+  source_checksum?: string;
+  storage_policy: ConversationStoragePolicy;
+  policy_origin: string;
+  effective_policy: ConversationStoragePolicy;
+  effective_policy_origin: string;
+  has_conversation_override: boolean;
+  hub_bundle_path?: string;
+  hub_content_available: boolean;
+  import_origin: string;
+  scan_status: "active" | "missing" | "unsupported" | "error" | string;
+  last_scanned_at: string;
+  created_at: string;
+  synthetic_id: boolean;
+  confirmed_artifact_count: number;
+  candidate_artifact_count: number;
+  document_count: number;
+  skill_count: number;
+}
+
+export interface LocalConversationArtifact {
+  id: string;
+  conversation_id: string;
+  artifact_type: "markdown" | "skill" | "decision" | "report" | "other" | string;
+  relationship: "created" | "updated" | "generated" | "referenced" | string;
+  source_path: string;
+  hub_path?: string;
+  display_name: string;
+  project_name?: string;
+  evidence_type: string;
+  evidence_ref?: string;
+  confidence: number;
+  review_status: ConversationArtifactReviewStatus;
+  reviewed_by: "user" | "system" | string;
+  checksum?: string;
+  available: boolean;
+  detected_at: string;
+  updated_at: string;
+}
+
+export interface LocalConversationDetail {
+  conversation: LocalConversation;
+  confirmed_artifacts: LocalConversationArtifact[];
+  candidate_artifacts: LocalConversationArtifact[];
+  rejected_artifacts: LocalConversationArtifact[];
+  local_indexed: boolean;
+  hub_uploaded: boolean;
+  transcript?: string;
+  content_source?: "hub" | "local" | string;
+}
+
+export interface LocalConversationListFilter {
+  platform?: string;
+  project?: string;
+  kind?: "user" | "subagent" | "automation" | string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface LocalConversationListResponse {
+  items: LocalConversation[];
+  next_cursor?: string;
+}
+
+export interface LocalConversationArtifactUpdateRequest {
+  review_status: ConversationArtifactReviewStatus;
+  relationship: string;
+  project_name?: string;
+}
+
+export interface LocalConversationProjectUpdateRequest {
+  project_name: string;
+  project_root: string;
+}
+
+export interface ConversationStoragePreferenceRequest {
+  scope_type: "account" | "platform" | "project" | "conversation";
+  scope_key: string;
+  platform?: string;
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+}
+
+export interface ConversationStoragePreference extends ConversationStoragePreferenceRequest {
+  id: string;
+  updated_at: string;
+}
+
+export type ConversationStoragePreferenceDeleteRequest = Omit<ConversationStoragePreferenceRequest, "policy">;
+
+export interface ConversationStoragePreferenceLevel {
+  scope_type: "account" | "platform" | "project" | "conversation";
+  scope_key: string;
+  platform?: string;
+  policy: ConversationStoragePolicy;
+  configured: boolean;
+}
+
+export interface ConversationStoragePreferenceResolution {
+  conversation_id: string;
+  effective_policy: ConversationStoragePolicy;
+  effective_origin: "account" | "platform" | "project" | "conversation" | "ask" | string;
+  hub_copy_policy: ConversationStoragePolicy;
+  hub_copy: {
+    mode: "none" | "index" | "full" | "partial" | "unknown" | string;
+    root_path?: string;
+    index_available: boolean;
+    full_content_available: boolean;
+    verification: "cached" | "verified" | string;
+  };
+  needs_apply: boolean;
+  levels: ConversationStoragePreferenceLevel[];
+}
+
+export interface LocalConversationUploadPreviewRequest {
+  conversation_ids: string[];
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+}
+
+export interface LocalConversationUploadPreviewItem {
+  conversation_id: string;
+  title: string;
+  platform: string;
+  current_policy: ConversationStoragePolicy;
+  target_policy: Exclude<ConversationStoragePolicy, "ASK">;
+  hub_root?: string;
+  message_count: number;
+  artifact_count: number;
+  content_bytes: number;
+  blocked_reason?: string;
+}
+
+export interface LocalConversationUploadPreview {
+  preview_token: string;
+  revision: string;
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+  items: LocalConversationUploadPreviewItem[];
+  add_paths: string[];
+  update_paths: string[];
+  delete_paths: string[];
+  message_count: number;
+  artifact_count: number;
+  content_bytes: number;
+  sensitive_findings?: string[];
+  blocked: number;
+  expires_at: string;
+}
+
+export interface LocalConversationUploadResult {
+  policy: Exclude<ConversationStoragePolicy, "ASK">;
+  uploaded: number;
+  deleted: number;
+  paths: string[];
+  local_indexed: boolean;
+  hub_uploaded: boolean;
 }
 
 export interface LocalCodexProjectDocsImportResponse {

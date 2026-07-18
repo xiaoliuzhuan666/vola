@@ -111,6 +111,7 @@ func newTestHTTPServerWithConfig(t *testing.T, cfg *config.Config, gitOpts ...lo
 	exportSvc := services.NewExportService(fileTreeSvc, memorySvc, projectSvc, vaultSvc, inboxSvc, roleSvc, userSvc)
 	syncSvc := services.NewSyncServiceWithRepo(sqlitestorage.NewSyncRepo(store), importSvc, exportSvc, fileTreeSvc, memorySvc)
 	dashboardSvc := services.NewDashboardServiceWithRepo(sqlitestorage.NewDashboardRepo(store))
+	localConversationSvc := services.NewLocalConversationService(sqlitestorage.NewLocalConversationRepo(store))
 	localGitSyncSvc := localgitsync.New(store, v, gitOpts...)
 	backupSvc := backups.NewService(store, exportSvc, vaultSvc)
 	tokenGen := func(userID uuid.UUID, slug string) (string, error) {
@@ -120,34 +121,35 @@ func newTestHTTPServerWithConfig(t *testing.T, cfg *config.Config, gitOpts ...lo
 	oauthSvc := services.NewOAuthServiceWithRepo(sqlitestorage.NewOAuthRepo(store), cfg.JWTSecret)
 
 	s := NewServerWithDeps(ServerDeps{
-		Storage:               "sqlite",
-		Config:                cfg,
-		LocalOwnerID:          user.ID,
-		UserService:           userSvc,
-		TeamService:           teamSvc,
-		AuthService:           authSvc,
-		ConnectionService:     connSvc,
-		FileTreeService:       fileTreeSvc,
-		VaultService:          vaultSvc,
-		MemoryService:         memorySvc,
-		ProjectService:        projectSvc,
-		SkillLearningService:  skillLearningSvc,
-		ModelProviderService:  modelProviderSvc,
-		GrowthProposalService: growthProposalSvc,
-		RoleService:           roleSvc,
-		InboxService:          inboxSvc,
-		DashboardService:      dashboardSvc,
-		TokenService:          tokenSvc,
-		ImportService:         importSvc,
-		ExportService:         exportSvc,
-		SyncService:           syncSvc,
-		OAuthService:          oauthSvc,
-		LocalGitSync:          localGitSyncSvc,
-		BackupService:         backupSvc,
-		Vault:                 v,
-		JWTSecret:             cfg.JWTSecret,
-		GitHubClientID:        cfg.GithubClientID,
-		GitHubClientSecret:    cfg.GithubClientSecret,
+		Storage:                  "sqlite",
+		Config:                   cfg,
+		LocalOwnerID:             user.ID,
+		UserService:              userSvc,
+		TeamService:              teamSvc,
+		AuthService:              authSvc,
+		ConnectionService:        connSvc,
+		FileTreeService:          fileTreeSvc,
+		VaultService:             vaultSvc,
+		MemoryService:            memorySvc,
+		ProjectService:           projectSvc,
+		SkillLearningService:     skillLearningSvc,
+		ModelProviderService:     modelProviderSvc,
+		GrowthProposalService:    growthProposalSvc,
+		RoleService:              roleSvc,
+		InboxService:             inboxSvc,
+		DashboardService:         dashboardSvc,
+		LocalConversationService: localConversationSvc,
+		TokenService:             tokenSvc,
+		ImportService:            importSvc,
+		ExportService:            exportSvc,
+		SyncService:              syncSvc,
+		OAuthService:             oauthSvc,
+		LocalGitSync:             localGitSyncSvc,
+		BackupService:            backupSvc,
+		Vault:                    v,
+		JWTSecret:                cfg.JWTSecret,
+		GitHubClientID:           cfg.GithubClientID,
+		GitHubClientSecret:       cfg.GithubClientSecret,
 	})
 	ts := httptest.NewServer(s.Router)
 	t.Cleanup(ts.Close)

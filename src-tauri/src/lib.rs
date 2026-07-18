@@ -71,6 +71,15 @@ fn get_api_base(state: tauri::State<'_, BackendProcess>) -> String {
     DEFAULT_API_BASE.to_string()
 }
 
+#[tauri::command]
+async fn pick_directory() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Select a project folder")
+        .pick_folder()
+        .await
+        .map(|folder| folder.path().to_string_lossy().into_owned())
+}
+
 fn read_runtime_api_base(path: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let val = serde_json::from_str::<serde_json::Value>(&content).ok()?;
@@ -420,7 +429,11 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_api_base, install_cli_tools])
+        .invoke_handler(tauri::generate_handler![
+            get_api_base,
+            install_cli_tools,
+            pick_directory
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |handle, event| match event {

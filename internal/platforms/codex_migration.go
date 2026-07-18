@@ -62,6 +62,8 @@ type codexSessionIndexEntry struct {
 type codexSessionSummary struct {
 	ID            string
 	ThreadName    string
+	ThreadKind    string
+	ParentID      string
 	CWD           string
 	StartedAt     string
 	UpdatedAt     string
@@ -93,6 +95,8 @@ type codexScannedSession struct {
 const codexJSONLScannerMaxToken = 16 << 20
 const codexSessionConversationMaxBytes = 16 << 20
 const codexProjectMetadataSessionLimit = 120
+
+var errCodexSessionMetadataComplete = errors.New("codex session metadata complete")
 
 func enrichCodexPayload(payload sqlite.AgentExportPayload) (sqlite.AgentExportPayload, []string, error) {
 	scan, err := scanLocalCodexMigration()
@@ -375,7 +379,7 @@ func scanCodexSessionMetadataDirectory(out *[]codexSessionSummary, root string, 
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || strings.ToLower(filepath.Ext(d.Name())) != ".jsonl" {
+		if d.Type()&os.ModeSymlink != 0 || d.IsDir() || strings.ToLower(filepath.Ext(d.Name())) != ".jsonl" {
 			return nil
 		}
 		count++
@@ -406,7 +410,8 @@ func parseCodexSessionMetadataFile(path string, archived bool, titles map[string
 		summary.ThreadName = strings.TrimSpace(indexEntry.ThreadName)
 		summary.UpdatedAt = strings.TrimSpace(indexEntry.UpdatedAt)
 	}
-	if err := scanCodexJSONLLinesWithMax(file, 256*1024, func(line string) error {
+	foundMetadata := false
+	err = scanCodexJSONLLinesWithMax(io.LimitReader(file, 1<<20), 256*1024, func(line string) error {
 		var envelope map[string]interface{}
 		if err := json.Unmarshal([]byte(line), &envelope); err != nil {
 			return nil
@@ -420,6 +425,7 @@ func parseCodexSessionMetadataFile(path string, archived bool, titles map[string
 		if payload == nil {
 			return nil
 		}
+		foundMetadata = true
 		if id := strings.TrimSpace(fmt.Sprint(payload["id"])); id != "" {
 			summary.ID = id
 		}
@@ -432,8 +438,9 @@ func parseCodexSessionMetadataFile(path string, archived bool, titles map[string
 		summary.Source = strings.TrimSpace(fmt.Sprint(payload["source"]))
 		summary.CLI = strings.TrimSpace(fmt.Sprint(payload["cli_version"]))
 		summary.ModelProvider = strings.TrimSpace(fmt.Sprint(payload["model_provider"]))
-		return nil
-	}); err != nil {
+		return errCodexSessionMetadataComplete
+	})
+	if err != nil && !errors.Is(err, errCodexSessionMetadataComplete) {
 		return codexSessionSummary{}, false, err
 	}
 	if indexEntry, ok := titles[summary.ID]; ok {
@@ -447,7 +454,7 @@ func parseCodexSessionMetadataFile(path string, archived bool, titles map[string
 	if summary.ThreadName == "" {
 		summary.ThreadName = summary.ID
 	}
-	if strings.TrimSpace(summary.CWD) == "" {
+	if !foundMetadata {
 		return codexSessionSummary{}, false, nil
 	}
 	return summary, true, nil
@@ -1002,7 +1009,7 @@ func scanCodexSessionDirectory(out *[]codexScannedSession, root string, archived
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.IsDir() || strings.ToLower(filepath.Ext(info.Name())) != ".jsonl" {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() || strings.ToLower(filepath.Ext(info.Name())) != ".jsonl" {
 			return nil
 		}
 		count++
@@ -1019,18 +1026,25 @@ func scanCodexSessionDirectory(out *[]codexScannedSession, root string, archived
 }
 
 func parseCodexSessionFile(path string, archived bool, titles map[string]codexSessionIndexEntry) (codexScannedSession, bool, error) {
-	if info, err := os.Stat(path); err == nil && info.Size() > codexSessionConversationMaxBytes {
-		summary := codexSessionSummary{
-			ID:       strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
-			FilePath: path,
-			Archived: archived,
+	info, err := os.Lstat(path)
+	if err != nil {
+		return codexScannedSession{}, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return codexScannedSession{}, false, nil
+	}
+	if info.Size() > codexSessionConversationMaxBytes {
+		summary, ok, metadataErr := parseCodexSessionMetadataFile(path, archived, titles)
+		if metadataErr != nil {
+			return codexScannedSession{}, false, metadataErr
 		}
-		if indexEntry, ok := titles[summary.ID]; ok {
-			summary.ThreadName = strings.TrimSpace(indexEntry.ThreadName)
-			summary.UpdatedAt = strings.TrimSpace(indexEntry.UpdatedAt)
-		}
-		if summary.ThreadName == "" {
-			summary.ThreadName = summary.ID
+		if !ok {
+			summary = codexSessionSummary{
+				ID:         strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+				ThreadName: strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+				FilePath:   path,
+				Archived:   archived,
+			}
 		}
 		return codexScannedSession{Summary: summary, SkippedPath: path}, true, nil
 	}

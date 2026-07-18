@@ -39,6 +39,7 @@ import {
   type Team,
 } from "../api";
 import { useI18n } from "../i18n";
+import ProjectDocsWorkspace from "../components/ProjectDocsWorkspace";
 
 const MarkdownPreview = lazy(() => import("@uiw/react-markdown-preview/nohighlight"));
 
@@ -320,6 +321,45 @@ function isRecommendedMarkdown(doc: LocalKnowledgeDocument) {
   const category = classifyMarkdownCandidate(doc);
   if (category === "important" || category === "project" || category === "handoff") return true;
   return (doc.score || 0) >= 0.72 && !doc.sensitive_candidate;
+}
+
+function recommendedLocalContextPaths(docs: LocalKnowledgeDocument[]) {
+  const visible = docs.filter((doc) => !doc.sensitive_candidate);
+  const candidates = [...visible].sort((left, right) => {
+    const categoryPriority = (doc: LocalKnowledgeDocument) => {
+      switch (classifyMarkdownCandidate(doc)) {
+        case "important": return 4;
+        case "project": return 3;
+        case "handoff": return 2;
+        case "docs": return 1;
+        default: return 0;
+      }
+    };
+    const recommendedDiff = Number(isRecommendedMarkdown(right)) - Number(isRecommendedMarkdown(left));
+    if (recommendedDiff !== 0) return recommendedDiff;
+    const priorityDiff = categoryPriority(right) - categoryPriority(left);
+    if (priorityDiff !== 0) return priorityDiff;
+    const scoreDiff = (right.score || 0) - (left.score || 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    const rightUpdated = Date.parse(right.updated_at || "");
+    const leftUpdated = Date.parse(left.updated_at || "");
+    return (Number.isNaN(rightUpdated) ? 0 : rightUpdated) - (Number.isNaN(leftUpdated) ? 0 : leftUpdated);
+  });
+  const selected: LocalKnowledgeDocument[] = [];
+  const projectCounts = new Map<string, number>();
+  candidates.forEach((doc) => {
+    if (selected.length >= 5) return;
+    const projectKey = doc.project_path || doc.project_name || dirnameFromPath(doc.path);
+    const count = projectCounts.get(projectKey) || 0;
+    if (count >= 3) return;
+    selected.push(doc);
+    projectCounts.set(projectKey, count + 1);
+  });
+  candidates.forEach((doc) => {
+    if (selected.length >= 5 || selected.some((item) => item.path === doc.path)) return;
+    selected.push(doc);
+  });
+  return selected.map((doc) => doc.path);
 }
 
 function buildLocalContextPrompt(
@@ -1253,6 +1293,11 @@ export default function CodexConsolePage() {
     return (localKnowledgeIndex?.documents || []).filter((doc) => selected.has(doc.path));
   }, [localKnowledgeIndex?.documents, selectedLocalContextPaths]);
 
+  const standaloneRecommendedPaths = useMemo(
+    () => recommendedLocalContextPaths(localKnowledgeIndex?.documents || []),
+    [localKnowledgeIndex?.documents],
+  );
+
   const activeLocalContextDoc = useMemo(
     () => selectedKnowledgeDocument(localKnowledgeIndex, activeLocalContextPath) || localContextDocs[0] || null,
     [activeLocalContextPath, localContextDocs, localKnowledgeIndex],
@@ -1451,12 +1496,16 @@ export default function CodexConsolePage() {
     window.setTimeout(() => setCopied(""), 1400);
   };
 
+  const clearLocalDocumentUploadResult = () => {
+    if (!localDocumentUpload) return;
+    setLocalDocumentUpload(null);
+    setMemorySyncMessage("");
+    setNoticeTarget("");
+  };
+
   const applyLocalContextIndexSelection = (index: LocalKnowledgeIndexResponse) => {
-    const recommended = index.documents
-      .filter((doc) => !doc.sensitive_candidate && isRecommendedMarkdown(doc))
-      .slice(0, 40)
-      .map((doc) => doc.path);
-    const recommendedPaths = Array.from(new Set(recommended));
+    clearLocalDocumentUploadResult();
+    const recommendedPaths = Array.from(new Set(recommendedLocalContextPaths(index.documents)));
     setSelectedLocalContextPaths(recommendedPaths);
     setActiveLocalContextPath(recommendedPaths[0] || index.documents[0]?.path || "");
     return recommendedPaths;
@@ -1738,10 +1787,18 @@ export default function CodexConsolePage() {
   };
 
   const toggleLocalContextPath = (path: string) => {
-    setSelectedLocalContextPaths((current) => {
-      if (current.includes(path)) return current.filter((item) => item !== path);
-      return [...current, path];
-    });
+    clearLocalDocumentUploadResult();
+    if (selectedLocalContextPaths.includes(path)) {
+      setSelectedLocalContextPaths((current) => current.filter((item) => item !== path));
+      setLocalContextError("");
+      return;
+    }
+    if (selectedLocalContextPaths.length >= 5) {
+      setLocalContextError(tx("一次最多选择 5 篇资料。先取消一篇，再选择其他资料。", "Choose up to 5 files at a time. Deselect one before choosing another."));
+      return;
+    }
+    setSelectedLocalContextPaths((current) => current.includes(path) ? current : [...current, path].slice(0, 5));
+    setLocalContextError("");
   };
 
   const updateLocalContextReviewDecision = (path: string, decision: LocalContextReviewDecision) => {
@@ -1768,15 +1825,16 @@ export default function CodexConsolePage() {
   };
 
   const selectRecommendedLocalContext = () => {
-    const recommended = localContextDocs
-      .filter((doc) => isRecommendedMarkdown(doc))
-      .slice(0, 40)
-      .map((doc) => doc.path);
+    clearLocalDocumentUploadResult();
+    const recommended = recommendedLocalContextPaths(localContextDocs);
     setSelectedLocalContextPaths(Array.from(new Set(recommended)));
+    setLocalContextError("");
   };
 
   const selectVisibleLocalContext = () => {
-    setSelectedLocalContextPaths(Array.from(new Set(localContextDocs.slice(0, 80).map((doc) => doc.path))));
+    clearLocalDocumentUploadResult();
+    setSelectedLocalContextPaths(Array.from(new Set(localContextDocs.slice(0, 5).map((doc) => doc.path))));
+    setLocalContextError("");
   };
 
   const persistLocalDocumentScope = async (result: LocalDocumentLibraryUploadResponse, scope: LocalDocumentSyncScope) => {
@@ -1814,6 +1872,10 @@ export default function CodexConsolePage() {
     const docsToSave = explicitDocs?.length ? explicitDocs : selectedLocalContextDocs;
     if (!docsToSave.length) {
       setLocalContextError(tx("先选择要保存的 Markdown。", "Select Markdown files to save first."));
+      return;
+    }
+    if (docsToSave.length > 5) {
+      setLocalContextError(tx("一次最多保存 5 篇项目资料。", "Save up to 5 project files at a time."));
       return;
     }
     if (localDocumentShareToTeam && !localDocumentTeamID) {
@@ -2287,6 +2349,74 @@ export default function CodexConsolePage() {
     ? tx("选择项目目录，保存来源明确且不进入项目 Git 的 Markdown 副本。", "Choose project folders and save provenanced Markdown copies outside project Git.")
     : tx("把最近 Codex 工作整理成待确认项、交接材料和可复用提示词。", "Turn recent Codex work into review items, handoff context, and reusable prompts.");
   const showLocalContextDetail = view !== "context_index" || !!localKnowledgeIndex || !!activeLocalContextDoc || selectedLocalContextDocs.length > 0 || !!localDocumentUpload;
+
+  if (standaloneProjectDocs) {
+    const importNotice = codexProjectDocsImport?.knowledge_index
+      ? tx(
+          `本次自动登记 ${codexProjectDocsImport.added_roots.length} 个目录，当前索引 ${codexProjectDocsImport.knowledge_index.documents.length} 个 Markdown。`,
+          `This run registered ${codexProjectDocsImport.added_roots.length} project folders and indexed ${codexProjectDocsImport.knowledge_index.documents.length} Markdown files.`,
+        )
+      : "";
+    return (
+      <div className="page project-docs-page">
+        <ProjectDocsWorkspace
+          index={localKnowledgeIndex}
+          trackedRoots={localContextTrackedRoots}
+          recommendedPaths={standaloneRecommendedPaths}
+          selectedPaths={selectedLocalContextPaths}
+          activePath={activeLocalContextDoc?.path || ""}
+          teams={teams}
+          selectedTeamID={localDocumentTeamID}
+          syncScope={localDocumentScope}
+          createPublicShare={localDocumentPublicShare}
+          uploadResult={localDocumentUpload}
+          scanning={localContextScanning}
+          taskStatus={localContextTaskStatus}
+          taskCanceling={localContextTaskCanceling}
+          uploading={localDocumentUploading}
+          progress={localContextProgress}
+          error={localContextError}
+          notice={memorySyncMessage}
+          importNotice={importNotice}
+          activeReadStatus={activeDocumentReadStatus}
+          activeReadStatusLoading={activeDocumentReadStatusLoading}
+          preview={activeDocumentPreview}
+          previewLoading={activeDocumentPreviewLoading}
+          previewError={activeDocumentPreviewError}
+          agentPrompt={localDocumentUpload?.codex_prompt || selectedLocalContextPrompt}
+          copied={copied}
+          locale={locale}
+          tx={tx}
+          onPickRoot={pickTrackedRootDirectory}
+          onImportCodex={importCodexProjectDocs}
+          onScan={scanLocalContextIndex}
+          onCancelScan={() => void cancelLocalContextIndexTask()}
+          onTogglePath={toggleLocalContextPath}
+          onOpenPath={openLocalKnowledgePath}
+          onClearSelection={() => {
+            clearLocalDocumentUploadResult();
+            setSelectedLocalContextPaths([]);
+            setLocalContextError("");
+          }}
+          onTeamChange={(teamID) => {
+            clearLocalDocumentUploadResult();
+            setLocalDocumentTeamID(teamID);
+          }}
+          onSyncScopeChange={(scope) => {
+            clearLocalDocumentUploadResult();
+            setLocalDocumentScope(scope);
+          }}
+          onCreatePublicShareChange={(enabled) => {
+            clearLocalDocumentUploadResult();
+            setLocalDocumentPublicShare(enabled);
+          }}
+          onSave={() => void saveSelectedLocalDocuments()}
+          onCopyAgentPrompt={() => void copyText("local-context-prompt", localDocumentUpload?.codex_prompt || selectedLocalContextPrompt)}
+          onCopySelectedPaths={() => void copyText("local-context-paths", selectedLocalContextDocs.map((doc) => doc.path).join("\n"))}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="page codex-console-page">

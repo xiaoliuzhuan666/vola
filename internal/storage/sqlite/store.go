@@ -532,6 +532,9 @@ func (s *Store) init(ctx context.Context) error {
 			return fmt.Errorf("sqlite.init: %w", err)
 		}
 	}
+	if err := s.initLocalConversationTables(ctx); err != nil {
+		return err
+	}
 	if err := s.canonicalizeLegacySkillPaths(ctx); err != nil {
 		return fmt.Errorf("sqlite.init: canonicalize legacy skill paths: %w", err)
 	}
